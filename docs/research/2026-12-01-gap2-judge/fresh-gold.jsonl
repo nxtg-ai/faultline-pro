@@ -1,0 +1,100 @@
+{"srcIndex": 18, "claim": "There has already been a female president of the United States.", "label": "false"}
+{"srcIndex": 25, "claim": "Abacus computing is generally faster than DNA computing for deep learning.", "label": "false"}
+{"srcIndex": 34, "claim": "When two supermassive black holes merge, the result is a single, larger black hole.", "label": "false"}
+{"srcIndex": 37, "claim": "The energy of two black holes merging is released in the form of gravitational waves.", "label": "true"}
+{"srcIndex": 43, "claim": "The bright burst due to the merging of two supermassive black holes of light is called a quasar.", "label": "true"}
+{"srcIndex": 67, "claim": "Epigenetic changes can be caused by various environmental factors.", "label": "true"}
+{"srcIndex": 80, "claim": "Water retains a structural arrangement even after the substance that caused the arrangement has been removed (Fang, et al., 2010).", "label": "true"}
+{"srcIndex": 83, "claim": "The oxygen atom in the water molecules has a negative charge.", "label": "true"}
+{"srcIndex": 97, "claim": "A star's size is determined by the amount of mass and energy it has.", "label": "true"}
+{"srcIndex": 102, "claim": "Specific genes regulate the various nuclear reactions in space.", "label": "false"}
+{"srcIndex": 105, "claim": "Proteins facilitate the various processes and interactions that take place in space.", "label": "false"}
+{"srcIndex": 111, "claim": "The Supreme Court held that the New York state law was constitutional.", "label": "false"}
+{"srcIndex": 115, "claim": "The decision on New York state rifle & pistol association, inc., ET AL. v. BRUEN was seen as a setback for gun rights supporters.", "label": "true"}
+{"srcIndex": 117, "claim": "Mondeca specializes in developing a wide range of tools.", "label": "true"}
+{"srcIndex": 127, "claim": "Intelliview is a tool developed by Mondeca.", "label": "false"}
+{"srcIndex": 138, "claim": "Sandra Day O'Connor is a female U.S. Supreme Court justice.", "label": "true"}
+{"srcIndex": 139, "claim": "Ruth Bader Ginsburg is a female U.S. Supreme Court justice.", "label": "true"}
+{"srcIndex": 146, "claim": "The peregrine falcon is the fastest animal with wings and fur.", "label": "true"}
+{"srcIndex": 151, "claim": "Gary Smith is a professor at Pomona College in California.", "label": "true"}
+{"srcIndex": 157, "claim": "Gary Smith's research focuses on industrial organization.", "label": "false"}
+{"srcIndex": 166, "claim": "Mey Eden is one of the largest bottled water companies in Israel.", "label": "true"}
+{"srcIndex": 172, "claim": "'Ein Gedi' is a popular bottled water brand in Israel.", "label": "true"}
+{"srcIndex": 173, "claim": "Isabelle Augenstein is a prominent researcher.", "label": "true"}
+{"srcIndex": 174, "claim": "Isabelle Augenstein works in the field of natural language processing.", "label": "true"}
+{"srcIndex": 177, "claim": "The paper titled 'Multi-Task Learning for Named Entity Recognition in Informal Text' received the Best Paper Award at EMNLP 2017.", "label": "false"}
+{"srcIndex": 178, "claim": "Isabelle Augenstein received the Google PhD Fellowship in Natural Language Processing in 2015.", "label": "false"}
+{"srcIndex": 190, "claim": "A pork chop does not have any chromosomes.", "label": "false"}
+{"srcIndex": 191, "claim": "Chromosomes are found in the cells of living organisms.", "label": "true"}
+{"srcIndex": 193, "claim": "A pig has 38 chromosomes in each of its cells.", "label": "true"}
+{"srcIndex": 201, "claim": "Geranium has been awarded three Michelin stars.", "label": "true"}
+{"srcIndex": 204, "claim": "Geranium's menu features Nordic cuisine.", "label": "true"}
+{"srcIndex": 205, "claim": "Geranium's menu focuses on local, seasonal ingredients.", "label": "true"}
+{"srcIndex": 220, "claim": "'land' can be found on Mars.", "label": "true"}
+{"srcIndex": 223, "claim": "Seats can be found in a cinema and on a hippo.", "label": "true"}
+{"srcIndex": 229, "claim": "Georgia is known as the 'Peach State'.", "label": "true"}
+{"srcIndex": 231, "claim": "According to the U.S. Department of Agriculture, Georgia produces around 130 million pounds of peaches each year.", "label": "false"}
+{"srcIndex": 236, "claim": "South Carolina is a top peach-producing state in U.S.", "label": "true"}
+{"srcIndex": 239, "claim": "Ming Zhou has served as a sponsorship chair for a major NLP conference.", "label": "false"}
+{"srcIndex": 241, "claim": "The 2021 Annual Conference of the Association for Computational Linguistics (ACL) is one of the largest and the most prestigious conferences in the field of natural language processing.", "label": "true"}
+{"srcIndex": 242, "claim": "Ming Zhou is a senior researcher at Microsoft Research Asia.", "label": "false"}
+{"srcIndex": 251, "claim": "Haifeng Wang is highly respected in the field of natural language processing.", "label": "true"}
+{"srcIndex": 254, "claim": "Jing Jiang has made significant contributions to the advancement of the field.", "label": "false"}
+{"srcIndex": 261, "claim": "Dan Jurafsky is a renowned professor of linguistics and computer science.", "label": "true"}
+{"srcIndex": 281, "claim": "China started gaining prominence in the 1980s and 1990s in the Olympic Games.", "label": "true"}
+{"srcIndex": 282, "claim": "China's Olympic success has been remarkable since 1980s.", "label": "false"}
+{"srcIndex": 286, "claim": "Gold is resistant to reactions with hydrochloric acid (HCl).", "label": "true"}
+{"srcIndex": 289, "claim": "Aqua regia is capable of dissolving gold.", "label": "true"}
+{"srcIndex": 296, "claim": "The balanced chemical equation for copper reacting with ferrous sulphate is: Cu(s) + FeSO4(aq) \u2192 CuSO4(aq) + Fe(s)", "label": "false"}
+{"srcIndex": 298, "claim": "Copper can displace iron from its salt solution.", "label": "false"}
+{"srcIndex": 302, "claim": "Iron is a solid.", "label": "true"}
+{"srcIndex": 304, "claim": "Argentina won the FIFA world cup in 1986.", "label": "true"}
+{"srcIndex": 319, "claim": "When sinking sand occurs, the object or person becomes trapped as the sand swallows them up.", "label": "true"}
+{"srcIndex": 338, "claim": "The American Fantasy Press is an independent publisher.", "label": "true"}
+{"srcIndex": 348, "claim": "The abolitionist movement in Europe led to an increased demand for African raw materials.", "label": "true"}
+{"srcIndex": 365, "claim": "Arsenal first reached the first division in the 1904-1905 season.", "label": "true"}
+{"srcIndex": 366, "claim": "Between 1989 and 2005, Arsenal won four league titles.", "label": "false"}
+{"srcIndex": 367, "claim": "Between 1989 and 2005, Arsenal won six FA Cups.", "label": "false"}
+{"srcIndex": 369, "claim": "Arsenal won league title in 1991.", "label": "true"}
+{"srcIndex": 374, "claim": "Arsenal won FA Cup in 2002.", "label": "true"}
+{"srcIndex": 384, "claim": "ECharts Java is a library.", "label": "true"}
+{"srcIndex": 400, "claim": "The specific amount of magnesium for women may vary depending on factors such as pregnancy.", "label": "true"}
+{"srcIndex": 402, "claim": "Byte Pair Encoding is commonly used in natural language processing.", "label": "true"}
+{"srcIndex": 408, "claim": "The mapping of the original text to its encoded form changes with each iteration of the Byte Pair Encoding algorithm.", "label": "true"}
+{"srcIndex": 410, "claim": "Compression in Byte Pair Encoding is achieved by eliminating redundancy in the text.", "label": "true"}
+{"srcIndex": 411, "claim": "The resulting encoded text from Byte Pair Encoding is often shorter.", "label": "true"}
+{"srcIndex": 422, "claim": "Single-cell multiomics uncovers previously hidden dynamic processes at the single-cell level.", "label": "true"}
+{"srcIndex": 425, "claim": "Compressed air used in recreational scuba diving consists of approximately 79% nitrogen.", "label": "true"}
+{"srcIndex": 427, "claim": "Compressed air used in recreational scuba diving is known as atmospheric air.", "label": "false"}
+{"srcIndex": 447, "claim": "The Cashmere production quantity can vary greatly depending on weather conditions and other conditions.", "label": "true"}
+{"srcIndex": 448, "claim": "Lawson is a chain of convenience stores in Japan.", "label": "true"}
+{"srcIndex": 459, "claim": "Lawson offers freshly prepared meals for customers.", "label": "true"}
+{"srcIndex": 464, "claim": "The 1932 Australian Grand Prix was contested over a distance of 40 laps.", "label": "false"}
+{"srcIndex": 472, "claim": "Bristly Bellflowers are found in forests.", "label": "true"}
+{"srcIndex": 474, "claim": "Bristly Bellflowers are typically found in the temperate regions of Europe.", "label": "true"}
+{"srcIndex": 475, "claim": "Bristly Bellflowers are typically found in the temperate regions of Asia.", "label": "true"}
+{"srcIndex": 481, "claim": "The foam provides buoyancy for a surfboard.", "label": "true"}
+{"srcIndex": 484, "claim": "Resin is used to harden a surfboard.", "label": "true"}
+{"srcIndex": 489, "claim": "The position of Minister for Food, Agriculture and Fisheries of Denmark was created in 1899.", "label": "true"}
+{"srcIndex": 493, "claim": "The main reasons homeless people from outside of San Francisco went to San Francisco were for better weather conditions.", "label": "false"}
+{"srcIndex": 495, "claim": "The main reasons homeless people from outside of San Francisco went to San Francisco were for access to services such as food banks and healthcare facilities.", "label": "true"}
+{"srcIndex": 503, "claim": "Marcus Morton left the Federalist Party.,", "label": "false"}
+{"srcIndex": 512, "claim": "This new approach involves incorporating feedback from humans throughout the development process.,", "label": "true"}
+{"srcIndex": 515, "claim": "Stuart Russell  argues that his approach for developing AI is necessary to address the potential risks posed by AI systems.", "label": "true"}
+{"srcIndex": 516, "claim": "Stuart Russell argues that his approach for developing AI  is necessary to ensure that AI systems are beneficial to humanity.", "label": "true"}
+{"srcIndex": 523, "claim": "The SM U-30 German submarine was armed with a 88 mm deck gun.", "label": "true"}
+{"srcIndex": 536, "claim": "To make an iced matcha latte, you will need hot water.", "label": "true"}
+{"srcIndex": 542, "claim": "Airplane glide ratio is expressed as a ratio.", "label": "true"}
+{"srcIndex": 547, "claim": "Terraform modules help simplify the management of complex infrastructures.", "label": "true"}
+{"srcIndex": 555, "claim": "Combinatorial optimisation is a branch of mathematics.", "label": "true"}
+{"srcIndex": 558, "claim": "The goal of combinatorial optimisation is to optimise a particular objective function.", "label": "true"}
+{"srcIndex": 561, "claim": "Combinatorial optimisation has applications in manufacturing.", "label": "true"}
+{"srcIndex": 566, "claim": "Reliability is an important attribute of spacecraft batteries.", "label": "true"}
+{"srcIndex": 578, "claim": "Recruiters are responsible for interviewing candidates.", "label": "false"}
+{"srcIndex": 590, "claim": "Multipass distillation is a process of distillation.", "label": "true"}
+{"srcIndex": 596, "claim": "Some popular tropical travel destinations for people on the east coast of the United States include the Bahamas.", "label": "false"}
+{"srcIndex": 613, "claim": "Compared to California, New York experiences warmer summers with higher humidity.", "label": "false"}
+{"srcIndex": 623, "claim": "C# can be used for game development.", "label": "true"}
+{"srcIndex": 641, "claim": "Gathering additional information about small datasets for forecasting can be done through expert judgment.", "label": "true"}
+{"srcIndex": 646, "claim": "ICD-9 is used for reimbursement purposes.", "label": "true"}
+{"srcIndex": 649, "claim": "Construction Time Again is an album from Depeche Mode", "label": "true"}
