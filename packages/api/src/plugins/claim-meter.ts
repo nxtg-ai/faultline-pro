@@ -238,7 +238,7 @@ export function commitClaimsAll(request: FastifyRequest, scans: Array<{ scanId: 
   return added;
 }
 
-/** Commit one streamed claim verdict before it is sent. Throws ClaimLedgerUnavailableError. */
+/** Commit one streamed claim verdict before it is sent. True when it was a billable verdict whose row is now written (or was already). Throws ClaimLedgerUnavailableError. */
 export function commitStreamedClaim(
   request: FastifyRequest,
   scanId: string,
@@ -246,14 +246,15 @@ export function commitStreamedClaim(
   verdict: Partial<VerificationResult> | undefined,
   provider: string,
   claimText?: string,
-): void {
+): boolean {
   const reservation = request.claimReservation;
   const claim = committedClaim(claimId, verdict, provider, claimText);
   const replay = replayFor(request, scanId);
-  if (!reservation || !claim) return;
+  if (!reservation || !claim) return false;
   const commits: ScanCommit[] = [{ scanId, claims: [claim], ...(replay !== undefined ? { replay } : {}) }];
   reservation.commitScans(commits);
   noteCommitted(request, commits);
+  return true;
 }
 
 /** Free whatever the request still holds. Safe to call more than once. */

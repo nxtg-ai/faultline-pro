@@ -1773,16 +1773,23 @@ paths:
       description: Request and event shapes in docs/INTEGRATION.md. Each delivered billable verdict (isBillableVerdict) is committed to the claim meter as it is sent. The `complete` event carries `billing` (BillingSummary).
       responses:
         "200":
-          description: text/event-stream
+          description: >
+            text/event-stream. For a metered key the 200 is sent once the first
+            billable verdict's usage row is written. A row that fails after the
+            stream began ends it with an `error` event, `code: ledger_unavailable`.
         "402": { $ref: '#/components/responses/ClaimMeterRefused' }
+        "503":
+          description: ledger_unavailable, before any event was sent (docs/billing-event.md rule 4).
     post:
       tags: [Scan]
       summary: Stream scan results via SSE (POST)
       description: Request and event shapes in docs/INTEGRATION.md. The `complete` event carries `billing` (BillingSummary).
       responses:
         "200":
-          description: text/event-stream
+          description: text/event-stream (sent as on GET).
         "402": { $ref: '#/components/responses/ClaimMeterRefused' }
+        "503":
+          description: ledger_unavailable, before any event was sent (docs/billing-event.md rule 4).
 
   /scan/full:
     post:
@@ -1820,6 +1827,11 @@ paths:
           description: job_not_found or job_lost.
         "410":
           description: job_expired.
+        "503":
+          description: >
+            `{"error":"ledger_unavailable","job":{...}}`: the job was stopped because
+            a usage row could not be written; `job` is the job view with the verdicts
+            recorded before the failure. POST /scan/full/{jobId}/stop answers the same.
 
   /scan/compliance-gate:
     post:

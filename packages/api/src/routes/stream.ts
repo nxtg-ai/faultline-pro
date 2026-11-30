@@ -110,7 +110,7 @@ const OUT_OF_CREDITS_STREAM_ERROR =
  * of POST /scan; never the raw provider error.
  */
 function streamErrorEvent(err: unknown): Record<string, unknown> {
-  if (isClaimLedgerUnavailable(err)) return { type: 'error', error: 'ledger_unavailable', message: LEDGER_UNAVAILABLE_STREAM_ERROR };
+  if (isClaimLedgerUnavailable(err)) return { type: 'error', error: 'ledger_unavailable', code: 'ledger_unavailable', message: LEDGER_UNAVAILABLE_STREAM_ERROR };
   if (isClaimCapReachedAtCommit(err)) return { type: 'error', ...err.body, message: 'The claim cap cannot cover the claims this scan has not billed yet, so they were not sent.' };
   if (isConsensusUnavailableError(err)) return { type: 'error', error: 'consensus_unavailable', message: CONSENSUS_UNAVAILABLE_MESSAGE };
   if (isExtractionError(err)) {
@@ -149,11 +149,27 @@ interface StreamInput {
  */
 async function streamScan(request: FastifyRequest, reply: FastifyReply, input: StreamInput): Promise<void> {
   const { text, provider, pipelineConfig, label } = input;
-  reply.raw.writeHead(200, sseHeaders(reply));
-  reply.hijack();
-  const emit = (data: Record<string, unknown>): void => {
-    reply.raw.write(`data: ${JSON.stringify(data)}\n\n`);
+  // SUCCESS HEADERS WAIT FOR THE FIRST BILLABLE COMMIT (M1). For a metered key the 200 and
+  // the SSE headers are sent, and the reply hijacked, only once the first billable verdict's
+  // usage row is written (or something already billed is re-sent, or the scan ends). Events
+  // before that are held. If the usage record fails first, nothing was published, and the
+  // answer is a plain 503 {"error":"ledger_unavailable"} with the usual headers (CORS included).
+  let opened = false;
+  const held: string[] = [];
+  const open = (): void => {
+    if (opened) return;
+    reply.raw.writeHead(200, sseHeaders(reply));
+    reply.hijack();
+    opened = true;
+    for (const frame of held) reply.raw.write(frame);
+    held.length = 0;
   };
+  const emit = (data: Record<string, unknown>): void => {
+    const frame = `data: ${JSON.stringify(data)}\n\n`;
+    if (opened) reply.raw.write(frame);
+    else held.push(frame);
+  };
+  if (request.claimReservation === undefined) open();
 
   let startEmitted = false;
   const start = (claimCount: number): void => {
@@ -182,7 +198,11 @@ async function streamScan(request: FastifyRequest, reply: FastifyReply, input: S
         const verdict = entry.verifications[claim.id];
         return verdict ? [{ claim, verdict, index }] : [];
       });
-      if (recorded.length > 0) start(picked.length);
+      if (recorded.length > 0) {
+        // Already billed: nothing new to record before these are sent.
+        open();
+        start(picked.length);
+      }
       for (const r of recorded) sendVerdict(r.claim, r.verdict, r.index);
     }
 
@@ -198,12 +218,14 @@ async function streamScan(request: FastifyRequest, reply: FastifyReply, input: S
         if (ledgerFailed) return;
         // Billed before it is sent: a verdict whose usage row cannot be written is never
         // sent, and the throw ends the scan with a ledger_unavailable error event (H9).
+        let billable = false;
         try {
-          commitStreamedClaim(request, meterScanId, claim.id, verdict, provider, claim.text);
+          billable = commitStreamedClaim(request, meterScanId, claim.id, verdict, provider, claim.text);
         } catch (err) {
           ledgerFailed = true;
           throw err;
         }
+        if (billable) open();
         if (entry) getReplayStore().recordVerdict(entry, claim.id, verdict);
         start(total);
         sendVerdict(claim, verdict, index);
@@ -217,6 +239,8 @@ async function streamScan(request: FastifyRequest, reply: FastifyReply, input: S
     )) as Awaited<ReturnType<typeof scan>>;
 
     const claimCount = Array.isArray(result.claims) ? result.claims.length : 0;
+    // Every commit succeeded: the outcome is known.
+    open();
     // Fallback: emit start if no claims were verified (0-claim edge case)
     start(claimCount);
 
@@ -245,12 +269,20 @@ async function streamScan(request: FastifyRequest, reply: FastifyReply, input: S
     // BLG-fp-20260713-A: never leak the raw provider/engine error to the
     // client: log it for ops, emit a generic client-safe message.
     console.error(`/scan/stream ${label} failed for key ${keyId}:`, err);
+    if (!opened && isClaimLedgerUnavailable(err)) {
+      // Nothing was published: a plain 503, never a 200 that carries the failure.
+      releaseClaims(request);
+      held.length = 0;
+      await reply.status(503).send({ error: 'ledger_unavailable' });
+      return;
+    }
+    open();
     start(0);
     emit(streamErrorEvent(err));
   } finally {
     // A hijacked reply: release here rather than rely on the server's onResponse hook.
     releaseClaims(request);
-    reply.raw.end();
+    if (opened) reply.raw.end();
   }
 }
 
@@ -267,6 +299,8 @@ async function streamScan(request: FastifyRequest, reply: FastifyReply, input: S
  *   data: {"type":"complete","overallRisk":"low|medium|high|critical","claimCount":N,"verification":{tier,cap,eligibleClaims,verifiedClaims,uncheckedClaims,uncheckedClaimIds},"billing":{billedClaims,unbilledClaims,unbilled},"evidenceCoverage":{...}}
  *   (evidenceCoverage only when the independent search ran; same value as POST /scan)
  *   data: {"type":"error","message":"..."}  (on failure only; plus "error":"extraction_failed","reason" when extraction failed)
+ *   data: {"type":"error","error":"ledger_unavailable","code":"ledger_unavailable","message":"..."}  (a usage row failed after the stream began; it ends the stream)
+ *   A usage row that fails before any event was sent answers a plain 503 {"error":"ledger_unavailable"} instead (M1).
  */
 export async function streamRoutes(fastify: FastifyInstance): Promise<void> {
   fastify.get<{ Querystring: { text?: string; provider?: string } }>(
@@ -314,6 +348,7 @@ export async function streamRoutes(fastify: FastifyInstance): Promise<void> {
    *   data: {"type":"claim_verified","index":N,"claim":{...},"verdict":{...}}  × N
    *   data: {"type":"complete","overallRisk":"low|medium|high|critical","claimCount":N,"verification":{...},"billing":{...},"evidenceCoverage":{...}}
    *   data: {"type":"error","message":"..."}  (on failure only; plus "error":"extraction_failed","reason" when extraction failed)
+   *   (ledger_unavailable as on GET: an error event with code ledger_unavailable, or a plain 503 before any event)
    */
   fastify.post<{ Body: StreamPostBody }>(
     '/scan/stream',

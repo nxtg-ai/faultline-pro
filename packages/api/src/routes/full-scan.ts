@@ -327,6 +327,11 @@ function sendLookup(reply: FastifyReply, jobId: string, keyId: string, stop: boo
   if (found.kind === 'error') return reply.status(found.statusCode).send({ error: found.error });
   if (found.kind === 'row') return reply.status(200).send(describeLedgerRow(found.row));
   if (stop) store.stop(found.job);
+  // A job stopped because a usage row could not be written (M1): 503 for the part that failed,
+  // with the job, so the verdicts it recorded before the failure stay readable (and replayable).
+  if (found.job.commitRefusal === 'ledger_unavailable') {
+    return reply.status(503).send({ error: 'ledger_unavailable', job: describeJob(found.job) });
+  }
   return reply.status(200).send(describeJob(found.job));
 }
 

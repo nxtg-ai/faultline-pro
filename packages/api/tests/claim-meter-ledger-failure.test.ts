@@ -389,6 +389,8 @@ describe('H9 on every route that commits claims', () => {
       resetClaimMeter(); // admission open, so the failure is at the first verdict's commit
       diskFull();
       const res = await send();
+      // M1: nothing was published, so the answer is a plain 503, never a 200.
+      expect([res.statusCode, res.json()]).toEqual([503, { error: 'ledger_unavailable' }]);
       expect(res.body).not.toContain('"type":"claim_verified"');
       expect(res.body).not.toContain('"type":"complete"');
       expect(res.body).toContain('"error":"ledger_unavailable"');
@@ -421,13 +423,15 @@ describe('H9 on every route that commits claims', () => {
     for (let i = 0; i < 400; i++) {
       const poll = await app.inject({ method: 'GET', url: `/scan/full/${jobId}`, headers: { 'x-api-key': key.key } });
       bodies.push(poll.body);
-      view = poll.json();
+      view = poll.json().job ?? poll.json();
       if (view.status !== 'queued' && view.status !== 'running') break;
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
     const stop = await app.inject({ method: 'POST', url: `/scan/full/${jobId}/stop`, headers: { 'x-api-key': key.key } });
     bodies.push(stop.body);
     expect(view.status).toBe('stopped');
+    // M1: a job stopped by a ledger failure answers 503 ledger_unavailable, with the job.
+    expect([stop.statusCode, stop.json().error]).toEqual([503, 'ledger_unavailable']);
     expect(view.result).toBeUndefined();
     const progress = view.progress as Array<{ claimId: string; status: string; reason?: string; verdict?: unknown }>;
     expect(progress.map((p) => [p.claimId, p.status, p.reason ?? null])).toEqual([
@@ -435,7 +439,7 @@ describe('H9 on every route that commits claims', () => {
     ]);
     // Only claim 1's verdict was ever shown, on every poll and on stop.
     for (const body of bodies) {
-      const shown = (JSON.parse(body).progress as Array<{ claimId: string; verdict?: unknown }>).filter((p) => p.verdict !== undefined).map((p) => p.claimId);
+      const shown = ((JSON.parse(body).job ?? JSON.parse(body)).progress as Array<{ claimId: string; verdict?: unknown }>).filter((p) => p.verdict !== undefined).map((p) => p.claimId);
       expect(shown.every((id) => id === 'c1')).toBe(true);
     }
     expect(ledgerRows().map((r) => r.claimId)).toEqual(['c1']);

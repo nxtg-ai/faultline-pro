@@ -481,3 +481,80 @@ describe('a full scan interrupted by a restart keeps the verdicts it billed (N4)
     }
   });
 });
+
+describe('a ledger failure in flight is never reported as success (M1)', () => {
+  const ORIGIN = 'http://localhost:3000';
+  const stream = (method: 'GET' | 'POST', key: string) => (method === 'POST'
+    ? app.inject({ method: 'POST', url: '/scan/stream', headers: { ...headers(key), origin: ORIGIN }, payload: { text: THREE, provider: ENGINE_PROVIDER } })
+    : app.inject({ method: 'GET', url: `/scan/stream?provider=${ENGINE_PROVIDER}&text=${encodeURIComponent(THREE)}`, headers: { 'x-api-key': key, origin: ORIGIN } }));
+  const events = (body: string) => body.split('\n\n').filter((f) => f.startsWith('data: ')).map((f) => JSON.parse(f.slice(6)) as Record<string, any>);
+  const failRowsFor = (claimIds: string[]) => setClaimMeterAppendForTests((path, data) => {
+    if (claimIds.some((id) => data.includes(`"claimId":"${id}"`))) throw new Error('no space left on device');
+    appendFileSync(path, data);
+  });
+
+  it.each(['GET', 'POST'] as const)('%s /scan/stream: a failure before anything was published answers 503 ledger_unavailable, with CORS, not 200', async (method) => {
+    const key = customer();
+    failRowsFor(['c1', 'c2', 'c3']);
+    try {
+      const res = await stream(method, key.key);
+      expect(res.statusCode).toBe(503);
+      expect(res.json()).toEqual({ error: 'ledger_unavailable' });
+      expect(res.headers['access-control-allow-origin']).toBe(ORIGIN);
+      expect(usageRows(key.id)).toEqual([]);
+      expect(getClaimMeter().reservedFor(key.id)).toBe(0);
+    } finally {
+      setClaimMeterAppendForTests(null);
+    }
+  });
+
+  it.each(['GET', 'POST'] as const)('%s /scan/stream: a failure after streaming began ends the stream with an error event, code ledger_unavailable', async (method) => {
+    const key = customer();
+    failRowsFor(['c2']);
+    try {
+      const res = await stream(method, key.key);
+      expect(res.statusCode).toBe(200);
+      const sent = events(res.body);
+      expect(sent.some((e) => e.type === 'claim_verified' && e.claim.id === 'c1')).toBe(true);
+      expect(sent.some((e) => e.type === 'claim_verified' && e.claim.id === 'c2')).toBe(false);
+      expect(sent.some((e) => e.type === 'complete')).toBe(false);
+      expect(sent[sent.length - 1]).toMatchObject({ type: 'error', error: 'ledger_unavailable', code: 'ledger_unavailable' });
+    } finally {
+      setClaimMeterAppendForTests(null);
+    }
+  });
+
+  it('full scan: poll and stop of a job stopped by a ledger failure answer 503 ledger_unavailable, with its recorded verdicts', async () => {
+    const key = customer();
+    failRowsFor(['c2', 'c3']);
+    try {
+      const est = await app.inject({ method: 'POST', url: '/scan/full/estimate', headers: headers(key.key), payload: { text: THREE, provider: ENGINE_PROVIDER } });
+      const start = await app.inject({
+        method: 'POST', url: '/scan/full', headers: { ...headers(key.key), 'idempotency-key': 'idem-m1-full-0001' }, payload: { estimateId: est.json().estimateId },
+      });
+      const jobId = start.json().jobId as string;
+      let res = await app.inject({ method: 'GET', url: `/scan/full/${jobId}`, headers: { 'x-api-key': key.key } });
+      for (let i = 0; i < 400 && (res.json().job ?? res.json()).status !== 'stopped'; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        res = await app.inject({ method: 'GET', url: `/scan/full/${jobId}`, headers: { 'x-api-key': key.key } });
+      }
+      setClaimMeterAppendForTests(null);
+      expect(res.statusCode).toBe(503);
+      expect(res.json().error).toBe('ledger_unavailable');
+      const progress = res.json().job.progress as Array<{ claimId: string; status: string; reason?: string; verdict?: unknown }>;
+      expect(progress.find((p) => p.claimId === 'c1')).toMatchObject({ status: 'served' });
+      expect(progress.find((p) => p.claimId === 'c1')?.verdict).toBeDefined();
+      expect(progress.filter((p) => p.status === 'unserved').every((p) => p.reason === 'ledger_unavailable' && p.verdict === undefined)).toBe(true);
+      const stop = await app.inject({ method: 'POST', url: `/scan/full/${jobId}/stop`, headers: { 'x-api-key': key.key } });
+      expect(stop.statusCode).toBe(503);
+      expect(stop.json().job.jobId).toBe(jobId);
+      // After a restart the recorded verdict is still there, and the answer is the same.
+      resetStores();
+      const after = await app.inject({ method: 'GET', url: `/scan/full/${jobId}`, headers: { 'x-api-key': key.key } });
+      expect(after.statusCode).toBe(503);
+      expect((after.json().job.progress as Array<{ claimId: string; status: string }>).find((p) => p.claimId === 'c1')?.status).toBe('served');
+    } finally {
+      setClaimMeterAppendForTests(null);
+    }
+  });
+});
