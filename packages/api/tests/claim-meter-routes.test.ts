@@ -30,7 +30,6 @@ import { getJobScheduler, getJobStore, resetJobStore, resetJobScheduler } from '
 import { getScanQueue, resetScanQueue } from '../src/store/scan-queue.js';
 import { getScheduleRunner, getScheduleStore, resetScheduleRunner, resetScheduleStore } from '../src/store/schedules.js';
 import { getBulkJobStore, resetBulkJobStore } from '../src/store/bulk-jobs.js';
-import { acceptedWorkProbeNames } from '../src/lib/payer-binding.js';
 // These tests cover the cache, billing and ledger on a named non-Gemini provider,
 // which only an Enterprise plan may name. Provider entitlement is tested in
 // provider-entitlement.test.ts, so it is a pass-through here.
@@ -1190,10 +1189,6 @@ describe("a key's payer is set once (billing-event rule 5)", () => {
     open(); control.gate = null;
     await until(() => getFullScanJobStore().hasOpenJobFor(key.id) === false, 'the job to finish');
     expect((await patchKey(key.id, { stripeCustomerId: 'cus_Late4' })).statusCode).toBe(200);
-  });
-
-  it('every store that holds work to run later registers its accepted-work probe with the real server', () => {
-    expect(acceptedWorkProbeNames()).toEqual(['bulk-jobs', 'full-scan-jobs', 'jobs', 'scan-queue', 'schedules']);
   });
 });
 

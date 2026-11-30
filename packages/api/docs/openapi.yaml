@@ -631,7 +631,7 @@ components:
         stripeCustomerId:
           type: string
           pattern: '^cus_[A-Za-z0-9]{1,64}$'
-          description: Copied onto each usage row when the row is committed.
+          description: The key's payer, set once (PATCH /keys/{id} answers 409 payer_change_requires_new_key to a change). Copied onto every usage row of the key's scans.
           example: "cus_ABC123"
         scopes:
           type: array
