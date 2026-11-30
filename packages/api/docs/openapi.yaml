@@ -1008,10 +1008,22 @@ paths:
                     September 2021.
                 provider:
                   $ref: '#/components/schemas/Provider'
+                maxClaims:
+                  type: integer
+                  minimum: 1
+                  maximum: 1000
+                  description: >
+                    Verify at most this many claims, never more than the plan's
+                    cap. The reservation and the bill follow it. The hosted MCP
+                    tool sends its max_claims here.
       responses:
         "402": { $ref: '#/components/responses/ClaimMeterRefused' }
         "200":
-          description: Scan completed successfully.
+          description: >
+            Scan completed successfully. A repeat of the same request within 7
+            days is answered from its record: same scanId, `replayed: true`,
+            header X-Replay HIT, billing reason `already_billed`, no new usage
+            row (docs/billing-event.md).
           headers:
             X-RateLimit-Limit:
               $ref: '#/components/headers/X-RateLimit-Limit'
@@ -1065,7 +1077,9 @@ paths:
         "503":
           description: >
             API key not configured on the server (neither `FAULTLINE_API_KEY`
-            environment variable nor any keystore entry is present).
+            environment variable nor any keystore entry is present). Also
+            `ledger_unavailable`: the usage row could not be written, so no
+            verdict was served and nothing was charged (docs/billing-event.md).
           content:
             application/json:
               schema:
@@ -1742,8 +1756,9 @@ paths:
       summary: Start a full scan from an estimate (Idempotency-Key required)
       description: >
         Request and job shapes in docs/INTEGRATION.md. A metered key reserves
-        the estimate's fact claims; the served claims are committed when the
-        job ends. POST /scan/full/estimate verifies nothing and reserves nothing.
+        the estimate's fact claims; each claim's usage row is written as its
+        verdict lands, before any poll can show it (docs/billing-event.md).
+        POST /scan/full/estimate verifies nothing and reserves nothing.
       responses:
         "202":
           description: Job accepted.
@@ -1754,11 +1769,11 @@ paths:
       tags: [Scan]
       summary: Poll a full scan
       description: >
-        For a metered key, the first answer that returns verdicts marks the
-        job served. An answer of `resultAvailable: false` or 404 `job_lost`
-        for a job never served writes void rows for its committed claims, once.
-        Once the job has a result with verifications, the answer carries
-        `billing` (BillingSummary) beside it.
+        A read changes no billing state: every verdict shown was recorded
+        (billed) when it landed, and none is voided for not being read. A
+        finished job's result is kept 7 days in memory; its id answers for
+        7 days. Once the job has a result with verifications, the answer
+        carries `billing` (BillingSummary) beside it.
       parameters:
         - name: jobId
           in: path
