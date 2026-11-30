@@ -1085,6 +1085,13 @@ export class ClaimMeter {
     return { ...held };
   }
 
+  /** True when `keyId` has a usage row for the claim `claimKey` (claimKeyOf) under the request `replay`, in its window. */
+  hasBilledClaim(keyId: string, replay: string, claimKey: string): boolean {
+    this.ensureHydrated();
+    const held = this.replays.get(replay);
+    return held !== undefined && held.keyId === keyId && (this.replayClaims.get(replay)?.has(claimKey) ?? false);
+  }
+
   /** The claim ids `keyId` has a usage row for under `scanId`. */
   committedClaimIds(keyId: string, scanId: string): string[] {
     this.ensureHydrated();

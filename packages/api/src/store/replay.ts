@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, truncateSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { Claim, VerificationResult } from '@nxtg/faultline/types.js';
 import { abstainScanWithoutSource, abstainWithoutSource } from '@nxtg/faultline/lib/verdict-guard.js';
@@ -140,6 +140,16 @@ type Held =
   | { kind: 'replay'; id: string; keyId: string; since: number; bytes: number; entry: ReplayEntry }
   | { kind: 'job'; id: string; keyId: string; since: number; bytes: number; job: KeptJob };
 
+/** How a record line is appended. Tests swap it to model a failing volume. */
+type RecordAppend = (path: string, data: string) => void;
+const fsAppend: RecordAppend = (path, data) => appendFileSync(path, data);
+let appendRecord: RecordAppend = fsAppend;
+
+/** Tests only: replace the record append (null restores the filesystem one). */
+export function setReplayAppendForTests(fn: RecordAppend | null): void {
+  appendRecord = fn ?? fsAppend;
+}
+
 const isProviderError = (v: unknown): boolean => (v as { apiError?: unknown } | undefined)?.apiError === true;
 const jobId = (id: string): string => `job:${id}`;
 
@@ -244,9 +254,9 @@ export class ReplayStore {
     this.write(entry);
   }
 
-  /** Keep a full-scan job for its owner, for the window from its `since` (N6). */
-  keepJob(job: KeptJob): void {
-    this.append({ kind: 'job', id: jobId(job.jobId), keyId: job.keyId, since: job.since, bytes: 0, job });
+  /** Keep a full-scan job (its progress, or its result) for its owner, for the window from its `since` (N6). True when the line reached the volume. */
+  keepJob(job: KeptJob): boolean {
+    return this.append({ kind: 'job', id: jobId(job.jobId), keyId: job.keyId, since: job.since, bytes: 0, job });
   }
 
   /** A kept full-scan job, for its owner only, inside the window. */
@@ -254,6 +264,12 @@ export class ReplayStore {
     this.dropExpired(now);
     const held = this.held.get(jobId(id));
     return held && held.kind === 'job' && held.keyId === keyId ? held.job : undefined;
+  }
+
+  /** Every full-scan job kept inside the window (the job store reads them on boot). */
+  keptJobs(now: number = Date.now()): KeptJob[] {
+    this.dropExpired(now);
+    return [...this.held.values()].flatMap((held) => (held.kind === 'job' ? [held.job] : []));
   }
 
   /** Drop records past the window, from memory and from the file. */
@@ -271,18 +287,29 @@ export class ReplayStore {
   }
 
   /** Hold a record and append its line. The file keeps only the newest line per record once compacted. */
-  private append(record: Held): void {
+  private append(record: Held): boolean {
     const line = lineOf(record);
     this.put({ ...record, bytes: line.length } as Held);
+    let size: number | null = null;
+    let written = false;
     try {
       const dir = dirname(this.path);
       if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-      appendFileSync(this.path, line + '\n');
+      size = existsSync(this.path) ? statSync(this.path).size : 0;
+      appendRecord(this.path, line + '\n');
       this.fileLines += 1;
+      written = true;
     } catch {
       this.writeFailures += 1;
+      // Bytes a failed append landed are cut back, so the next line never joins a fragment.
+      try {
+        if (size !== null && existsSync(this.path) && statSync(this.path).size > size) truncateSync(this.path, size);
+      } catch {
+        // A fragment that stays is no JSON, so it is never read as a record.
+      }
     }
     if (this.evictOverBound() > 0 || this.fileLines > 2 * this.held.size + 100) this.compact();
+    return written;
   }
 
   /** Hold `record` as the newest, replacing an older copy. */

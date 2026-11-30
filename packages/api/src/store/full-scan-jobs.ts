@@ -12,7 +12,7 @@ import {
 import type { ManagedScanCostEvent } from './costs.js';
 import { PROVIDER_BUDGET_EXHAUSTED, providerBudgetRefuses } from '../plugins/provider-spend-cap.js';
 import { registerAcceptedWork } from '../lib/payer-binding.js';
-import { isClaimCapReachedAtCommit, isClaimCommitRefused } from './claim-meter.js';
+import { claimKeyOf, getClaimMeter, isClaimCapReachedAtCommit, isClaimCommitRefused } from './claim-meter.js';
 import { getReplayStore, type KeptJob } from './replay.js';
 
 /**
@@ -24,12 +24,13 @@ import { getReplayStore, type KeptJob } from './replay.js';
  * ESTIMATES live in memory for 30 minutes. They hold the extracted claims, so a
  * job verifies exactly what the user was priced for (no second extraction).
  *
- * JOBS live in memory while the process lives, and a finished metered job's
- * verdicts and result are also kept on the ledger volume (store/replay.ts), so a
- * restart keeps them (7 days for a finished one, the
- * replay window of docs/billing-event.md: the owner may fetch a recorded result
- * again for 7 days). At most FAULTLINE_FULL_MAX_RUNNING run at once; the rest
- * wait FIFO as `queued`.
+ * JOBS live in memory while the process lives, and a metered job's identity, its
+ * progress (each verdict, kept before that verdict's usage row is written) and its
+ * result are also kept on the ledger volume (store/replay.ts), so a restart keeps
+ * them for the replay window of docs/billing-event.md (7 days). A job a restart
+ * interrupted is finished on boot as `stopped` with the verdicts that have a usage
+ * row; one whose row never landed is dropped, unbilled (N4). At most
+ * FAULTLINE_FULL_MAX_RUNNING run at once; the rest wait FIFO as `queued`.
  *
  * BILLING. Each claim's usage row is written as its verdict lands, before the
  * verdict is stored (the job's onVerdict hook), so no poll, stop or result shows
@@ -198,6 +199,9 @@ export interface FullScanJob {
    * row is written; a job that wrote none uses its finish time (windowStart).
    */
   since?: number;
+  /** The request key its usage rows carry (store/replay.ts routeRequestKey), and each fact claim's claimKeyOf, in factIds order: a restart checks a kept verdict against its row with them (N4). */
+  replay?: string;
+  factKeys?: string[];
   /** True when the claim meter holds a reservation for this job (a metered key with the meter on). */
   metered?: boolean;
 }
@@ -397,15 +401,26 @@ export function describeJob(job: FullScanJob): FullScanJobView {
 }
 
 /** What is kept of a finished metered job: enough to answer GET as before the restart. */
-function keptJobOf(job: FullScanJob): KeptJob {
+function keptJobOf(job: FullScanJob, landing?: { index: number; verdict: VerificationResult }): KeptJob {
+  const verdicts = job.verdicts.map((v, i) => (landing !== undefined && i === landing.index ? landing.verdict : v) ?? null);
   return {
     jobId: job.jobId, keyId: job.keyId, createdAt: job.createdAt, since: windowStart(job), estimateId: job.estimateId, idempotencyKey: job.idempotencyKey,
     provider: job.provider, tier: job.tier, spendCapTier: job.spendCapTier, factClaims: job.factClaims, charged: job.charged,
-    factIds: job.factIds, verdicts: job.verdicts.map((v) => v ?? null), status: job.status, finishedAt: job.finishedAt,
+    factIds: job.factIds, verdicts, status: job.status, finishedAt: job.finishedAt,
+    ...(job.since !== undefined ? { firstRowAt: job.since } : {}),
+    ...(job.replay !== undefined ? { replay: job.replay } : {}),
+    ...(job.factKeys !== undefined ? { factKeys: job.factKeys } : {}),
     ...(job.result !== undefined ? { result: job.result } : {}),
     ...(job.refusedReason !== undefined ? { refusedReason: job.refusedReason } : {}),
     ...(job.ledgerUnavailable === true ? { ledgerUnavailable: true } : {}),
+    ...(job.commitRefusal !== undefined ? { commitRefusal: job.commitRefusal } : {}),
   };
+}
+
+/** A job's usage-record scan id, the UUID inside its id (lib/claim-meter.ts jobRecordScanId). */
+function jobScanId(jobId: string): string {
+  const hex = /_([0-9a-f]{32})$/.exec(jobId)?.[1];
+  return hex ? `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}` : jobId;
 }
 
 /** A finished job rebuilt from what was kept. Terminal: it runs nothing and settles nothing again. */
@@ -416,10 +431,15 @@ function jobFromKept(kept: KeptJob): FullScanJob {
     createdAt: k.createdAt, provider: k.provider, tier: k.tier, spendCapTier: k.spendCapTier,
     factClaims: k.factClaims, charged: k.charged, claims: [], text: '', factIds: k.factIds,
     verdicts: k.verdicts.map((v) => v ?? undefined), status: k.status, controller: new AbortController(),
-    finishedAt: k.finishedAt, durable: true, metered: true, since: k.since,
+    finishedAt: k.finishedAt, durable: true, metered: true,
+    // Its first row's time; a finished job kept before that field existed counts from its kept window.
+    since: typeof k.firstRowAt === 'number' ? k.firstRowAt : (isTerminal(k.status) ? k.since : undefined),
+    ...(typeof k.replay === 'string' ? { replay: k.replay } : {}),
+    ...(Array.isArray(k.factKeys) ? { factKeys: k.factKeys as string[] } : {}),
     ...(k.result !== undefined ? { result: k.result } : {}),
     ...(k.refusedReason !== undefined ? { refusedReason: k.refusedReason } : {}),
     ...(k.ledgerUnavailable === true ? { ledgerUnavailable: true } : {}),
+    ...(k.commitRefusal === 'ledger_unavailable' || k.commitRefusal === 'claim_cap_reached' ? { commitRefusal: k.commitRefusal } : {}),
   };
 }
 
@@ -613,6 +633,7 @@ class FullScanJobStore {
 
   constructor(now: number = Date.now()) {
     this.hydrate(now);
+    this.recoverInterrupted(now);
     this.ensurePruneTimer();
   }
 
@@ -711,6 +732,7 @@ class FullScanJobStore {
       claims,
       text: estimate.text ?? '',
       factIds,
+      factKeys: partitionForFullScan(claims).facts.map((c) => claimKeyOf(c.text)),
       verdicts: new Array(factIds.length).fill(undefined),
       status: 'queued',
       controller: new AbortController(),
@@ -741,17 +763,71 @@ class FullScanJobStore {
     // Only a well-formed verdict then has unopenable sources dropped, and a definite verdict
     // left with none is stored as unverified.
     const guarded = abstainWithoutSource(guardVerdict(verdict, job.factIds[index] ?? verdict?.claimId ?? ''));
+    // PROGRESS FIRST (N4): a metered job's progress, this verdict included, is kept on the
+    // ledger volume before the verdict's usage row is written, so a restart finds every
+    // verdict that was billed. One whose row then fails is dropped on boot (recoverInterrupted).
+    // A progress write that fails stops the job like an unwritable row: nothing billed, nothing shown.
+    if (job.metered === true && !getReplayStore().keepJob(keptJobOf(job, { index, verdict: guarded }))) {
+      this.refuseCommit(job, 'ledger_unavailable');
+      return;
+    }
     // Recorded before it is stored: a verdict whose usage row cannot be written is never shown.
     try {
       job.onVerdict?.(job, index, guarded);
     } catch (err) {
       if (!isClaimCommitRefused(err)) throw err;
-      job.ledgerUnavailable = true;
-      job.commitRefusal = isClaimCapReachedAtCommit(err) ? 'claim_cap_reached' : 'ledger_unavailable';
-      job.controller.abort();
+      this.refuseCommit(job, isClaimCapReachedAtCommit(err) ? 'claim_cap_reached' : 'ledger_unavailable');
       return;
     }
     job.verdicts[index] = guarded;
+  }
+
+  /**
+   * Keep a metered job's identity on the ledger volume when it is admitted (N4), so a
+   * restart before its first verdict answers it as stopped, not job_lost. Best effort:
+   * every verdict's own progress write is the one that must land.
+   */
+  keepAdmitted(job: FullScanJob): void {
+    if (job.metered === true) getReplayStore().keepJob(keptJobOf(job));
+  }
+
+  /** A verdict that could not be recorded: it is not stored, and the job starts no further claim. */
+  private refuseCommit(job: FullScanJob, reason: 'ledger_unavailable' | 'claim_cap_reached'): void {
+    job.ledgerUnavailable = true;
+    job.commitRefusal = reason;
+    job.controller.abort();
+  }
+
+  /**
+   * A metered job's progress is kept as it runs (recordVerdict). On boot, a kept job
+   * that never reached a terminal status was interrupted by the restart (N4). It is
+   * finished now as `stopped` with the verdicts it recorded: a billable verdict counts
+   * only when its usage row is in the claim record (else it is dropped and its claim
+   * reads not_attempted, unbilled); its terminal row is written, and it answers GET and
+   * stop like any stopped job, never job_lost. It is not run again.
+   */
+  private recoverInterrupted(now: number): void {
+    const meter = getClaimMeter();
+    for (const kept of getReplayStore().keptJobs(now)) {
+      if (kept.status !== 'queued' && kept.status !== 'running') continue;
+      if (this.jobs.has(kept.jobId)) continue;
+      const job = jobFromKept(kept);
+      const billed = new Set(meter.committedClaimIds(job.keyId, jobScanId(job.jobId)));
+      job.verdicts = job.verdicts.map((v, i) => {
+        if (v === undefined || !isBillableVerdict(abstainWithoutSource(v))) return v;
+        const key = job.factKeys?.[i];
+        const rowed = billed.has(job.factIds[i]) || (job.replay !== undefined && key !== undefined && meter.hasBilledClaim(job.keyId, job.replay, key));
+        return rowed ? v : undefined;
+      });
+      if (job.since === undefined && job.replay !== undefined) {
+        const window = meter.replayRecord(job.keyId, job.replay, new Date(now));
+        if (window && window.scanId === jobScanId(job.jobId)) job.since = window.since;
+      }
+      job.durable = false;
+      this.jobs.set(job.jobId, job);
+      this.idempotency.set(scopeKey(job.keyId, job.idempotencyKey), job.jobId);
+      this.finish(job, 'stopped');
+    }
   }
 
   /**

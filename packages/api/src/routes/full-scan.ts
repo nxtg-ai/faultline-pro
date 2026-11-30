@@ -448,6 +448,8 @@ export async function fullScanRoutes(fastify: FastifyInstance): Promise<void> {
       const reservation = metered.reservation;
       if (reservation) {
         job.metered = true;
+        if (replay !== undefined) job.replay = replay;
+        store.keepAdmitted(job);
         job.onVerdict = (running, index, verdict) => commitJobVerdict(reservation, running, index, verdict, replay);
         // Every verdict was committed as it landed; what is still held is released.
         job.onTerminal = () => reservation.release();

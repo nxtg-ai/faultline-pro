@@ -8,7 +8,7 @@
 // re-extraction can.
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { Claim, VerificationResult } from '@nxtg/faultline/types.js';
@@ -21,7 +21,7 @@ import { resetUsageMeter } from '../src/store/usage.js';
 import { resetCache } from '../src/store/cache.js';
 import { resetProviderSpendLedger } from '../src/store/provider-spend.js';
 import { resetCircuitBreaker } from '../src/store/circuit-breaker.js';
-import { replayRecordsPath, resetReplayStore } from '../src/store/replay.js';
+import { getReplayStore, replayRecordsPath, resetReplayStore, setReplayAppendForTests } from '../src/store/replay.js';
 import { resetFullScanJobStore } from '../src/store/full-scan-jobs.js';
 import { resetFullScanEstimateLimiter } from '../src/routes/full-scan.js';
 
@@ -32,6 +32,8 @@ const control = {
   lead: [] as string[],
   /** Runs as each claim is verified (a test moves the clock here). */
   onVerify: null as null | (() => void),
+  /** A claim text whose verify never returns. */
+  hold: null as null | string,
 };
 
 vi.mock('@nxtg/faultline/providers/registry.js', async (importOriginal) => {
@@ -46,6 +48,8 @@ vi.mock('@nxtg/faultline/providers/registry.js', async (importOriginal) => {
     },
     verifyClaim: async (claim: Claim): Promise<VerificationResult> => {
       control.onVerify?.();
+      // A held claim never returns: its job is still running when the test restarts the process.
+      if (control.hold === claim.text) await new Promise<void>(() => {});
       control.verified.push(claim.text);
       return { claimId: claim.id, status: 'supported', explanation: `checked ${claim.text}`, sources: ONE_SOURCE } as VerificationResult;
     },
@@ -80,7 +84,7 @@ beforeEach(async () => {
   process.env.FAULTLINE_GROUNDING_LEDGER = join(dir, 'grounding.jsonl');
   process.env.FAULTLINE_KEY_IDEMPOTENCY_LEDGER = join(dir, 'key-idempotency.jsonl');
   process.env.FAULTLINE_FULL_JOBS_LEDGER = join(dir, 'full-scan-jobs.jsonl');
-  Object.assign(control, { extractCalls: 0, verified: [], lead: [], onVerify: null });
+  Object.assign(control, { extractCalls: 0, verified: [], lead: [], onVerify: null, hold: null });
   resetStores();
   resetKeyStore();
   resetRateLimiter();
@@ -379,5 +383,101 @@ describe('a complete record is served before the gates that guard new work (N5)'
     // Same text, a different verify cap: a different request with no record, so it is new work.
     const other = await app.inject({ method: 'POST', url: '/scan', headers: headers(key.key), payload: { text: THREE, provider: ENGINE_PROVIDER, maxClaims: 2 } });
     expect(other.statusCode).toBe(402);
+  });
+});
+
+describe('a full scan interrupted by a restart keeps the verdicts it billed (N4)', () => {
+  /** Start a full scan and return its id without waiting for it to finish. */
+  async function startFullScan(key: string, idempotencyKey: string): Promise<string> {
+    const est = await app.inject({ method: 'POST', url: '/scan/full/estimate', headers: headers(key), payload: { text: THREE, provider: ENGINE_PROVIDER } });
+    const start = await app.inject({
+      method: 'POST', url: '/scan/full', headers: { ...headers(key), 'idempotency-key': idempotencyKey }, payload: { estimateId: est.json().estimateId },
+    });
+    expect(start.statusCode).toBe(202);
+    return start.json().jobId as string;
+  }
+  const poll = (key: string, jobId: string) => app.inject({ method: 'GET', url: `/scan/full/${jobId}`, headers: { 'x-api-key': key } });
+  const progressOf = (view: Record<string, any>) =>
+    (view.progress as Array<{ claimId: string; status: string; reason?: string; verdict?: unknown }>).map((p) => [p.claimId, p.status, p.reason ?? null, p.verdict !== undefined]);
+  async function until(check: () => boolean, label: string): Promise<void> {
+    for (let i = 0; i < 400; i++) {
+      if (check()) return;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    throw new Error(`timed out waiting for ${label}`);
+  }
+
+  it('a restart mid-job: the job is polled as stopped with its recorded verdicts, not job_lost, and a second restart answers the same', async () => {
+    const key = customer();
+    control.hold = 'Bravo holds true';
+    const jobId = await startFullScan(key.key, 'idem-restart-full-0001');
+    await until(() => usageRows(key.id).length === 2, 'Alpha and Charlie to be billed');
+    expect((await poll(key.key, jobId)).json().status).toBe('running');
+    // The process restarts while Bravo is still being checked.
+    resetStores();
+    for (let i = 0; i < 2; i++) {
+      const res = await poll(key.key, jobId);
+      expect(res.statusCode).toBe(200);
+      const view = res.json();
+      expect(view.status).toBe('stopped');
+      expect(progressOf(view)).toEqual([
+        ['c1', 'served', null, true], ['c2', 'unserved', 'not_attempted', false], ['c3', 'served', null, true],
+      ]);
+      expect(view.units).toMatchObject({ charged: 1, served: 1, refund: 0 });
+      expect(view.durable).toBe(true);
+      resetStores();
+    }
+    // Nothing was billed for Bravo, and nothing was voided.
+    expect(usageRows(key.id).map((r) => r.claimId)).toEqual(['c1', 'c3']);
+    expect(ledgerLines().filter((l) => l.kind === 'void')).toEqual([]);
+  });
+
+  it('a verdict whose progress was kept but whose usage row failed is not shown or billed after a restart', async () => {
+    const key = customer();
+    control.hold = 'Bravo holds true';
+    // Charlie's usage row cannot be written; Alpha's can.
+    setClaimMeterAppendForTests((path, data) => {
+      if (data.includes('"claimId":"c3"')) throw new Error('no space left on device');
+      appendFileSync(path, data);
+    });
+    try {
+      const jobId = await startFullScan(key.key, 'idem-restart-full-0002');
+      await until(() => getClaimMeter().getWriteFailures() > 0 && usageRows(key.id).length === 1, 'Charlie\'s row to fail');
+      // Charlie's verdict reached the kept progress before its row failed.
+      expect((getReplayStore().keptJob(jobId, key.id)?.verdicts as unknown[])[2]).not.toBeNull();
+      setClaimMeterAppendForTests(null);
+      resetStores();
+      const view = (await poll(key.key, jobId)).json();
+      expect(view.status).toBe('stopped');
+      expect(progressOf(view)).toEqual([
+        ['c1', 'served', null, true], ['c2', 'unserved', 'not_attempted', false], ['c3', 'unserved', 'not_attempted', false],
+      ]);
+      expect(usageRows(key.id).map((r) => r.claimId)).toEqual(['c1']);
+    } finally {
+      setClaimMeterAppendForTests(null);
+    }
+  });
+
+  it('a progress write that fails stops the job before the verdict is billed or shown', async () => {
+    const key = customer();
+    // The first verdict's progress cannot be kept.
+    setReplayAppendForTests((path, data) => {
+      if (data.includes('"kind":"job"') && data.includes('"supported"')) throw new Error('no space left on device');
+      appendFileSync(path, data);
+    });
+    try {
+      const jobId = await startFullScan(key.key, 'idem-restart-full-0003');
+      let view: Record<string, any> = {};
+      for (let i = 0; i < 400 && !['done', 'stopped', 'failed'].includes(view.status); i++) {
+        view = (await poll(key.key, jobId)).json().job ?? (await poll(key.key, jobId)).json();
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      expect(view.status).toBe('stopped');
+      expect((view.progress as Array<{ status: string; verdict?: unknown }>).every((p) => p.status !== 'served' && p.verdict === undefined)).toBe(true);
+      expect(usageRows(key.id)).toEqual([]);
+      expect(used(key.id)).toBe(0);
+    } finally {
+      setReplayAppendForTests(null);
+    }
   });
 });
