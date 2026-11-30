@@ -610,3 +610,36 @@ describe('verifyClaims — max_claims never hides an unchecked or re-checked cla
     expect(out.truncated).toBe(false);
   });
 });
+
+// The billing event (docs/billing-event.md): billed = recorded = shown. max_claims is the
+// scan's verify limit, so the engine verifies only the claims the reply can show (H5 b).
+describe('max_claims is the scan\'s verify limit', () => {
+  function capturingFetch(result: object, bodies: string[]) {
+    return (async (_url: unknown, init?: { body?: unknown }) => {
+      bodies.push(String(init?.body ?? ''));
+      return { ok: true, status: 200, json: async () => result, text: async () => '' };
+    }) as unknown as typeof fetch;
+  }
+  const hosted = { mode: 'hosted' as const, apiUrl: 'https://x.test', apiKey: 'k' };
+
+  it('hosted: POST /scan carries maxClaims, so the API verifies and bills only what the reply shows', async () => {
+    const bodies: string[] = [];
+    await verifyClaims({ text: 'check this', max_claims: 2 }, { fetchImpl: capturingFetch(scanResult(), bodies), transport: hosted, audit: false });
+    expect(bodies.map((b) => JSON.parse(b))).toEqual([{ text: 'check this', maxClaims: 2 }]);
+  });
+
+  it('hosted: without max_claims no limit is sent (the plan cap applies)', async () => {
+    const bodies: string[] = [];
+    await verifyClaims({ text: 'check this' }, { fetchImpl: capturingFetch(scanResult(), bodies), transport: hosted, audit: false });
+    expect(bodies.map((b) => JSON.parse(b))).toEqual([{ text: 'check this' }]);
+  });
+
+  it('local: the engine gets the limit as its verify cap, never above its default', async () => {
+    const seen: unknown[] = [];
+    const scanFn = (async (...args: unknown[]) => { seen.push(args[7]); return scanResult(); }) as never;
+    await verifyClaims({ text: 'x', provider: 'mock', max_claims: 2 }, { scanFn, transport: { mode: 'local' }, audit: false });
+    await verifyClaims({ text: 'x', provider: 'mock', max_claims: 50 }, { scanFn, transport: { mode: 'local' }, audit: false });
+    await verifyClaims({ text: 'x', provider: 'mock' }, { scanFn, transport: { mode: 'local' }, audit: false });
+    expect(seen).toEqual([{ verifyCap: 2 }, { verifyCap: 8 }, undefined]);
+  });
+});

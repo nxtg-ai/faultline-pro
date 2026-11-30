@@ -213,3 +213,59 @@ describe('POST /mcp: the POST /scan gates hold', () => {
     expect(control.verifyCalls).toBe(2);
   });
 });
+
+// The billing event (docs/billing-event.md): a verdict is billed when recorded, and the
+// hosted tool records only what it shows. max_claims goes to POST /scan as `maxClaims`, the
+// inner scan's verify limit: billed = recorded = shown. A retry of the same call within 7
+// days (an outer client that dropped the connection) is served from the record.
+describe('POST /mcp: max_claims is the inner scan\'s verify limit', () => {
+  const THREE = 'The Eiffel Tower is in Paris. Water boils at 100 degrees Celsius at sea level. The Moon orbits the Earth.';
+  const rows = (keyId: string) => getClaimMeter().page(0, 1_000).records.filter((r) => r.keyId === keyId && r.kind === 'usage');
+  const verdicted = (out: Record<string, unknown>) => (out.claims as Array<{ verdict: string }>).filter((c) => c.verdict !== 'UNCHECKED');
+
+  it('verifies, records, bills and shows exactly max_claims verdicts (H5 a, b)', async () => {
+    const key = meteredKey('limited', 1_000);
+    const result = toolResult(await callTool(key.key, { text: THREE, provider: ENGINE_PROVIDER, max_claims: 1 }));
+    expect(result.isError).toBeFalsy();
+    const out = result.structuredContent!;
+    expect(control.verifyCalls).toBe(1);
+    expect(verdicted(out).length).toBe(1);
+    expect((out.claims as unknown[]).length).toBe(3); // the two unchecked claims are still listed
+    expect(out.billing).toEqual(expect.objectContaining({ billedClaims: 1 }));
+    expect(rows(key.id).length).toBe(1);
+  });
+
+  it('a key with only max_claims left can run it: the reservation is the limit, not the plan cap', async () => {
+    const key = meteredKey('one-left', 1);
+    const result = toolResult(await callTool(key.key, { text: THREE, provider: ENGINE_PROVIDER, max_claims: 1 }));
+    expect(result.isError).toBeFalsy();
+    expect(rows(key.id).length).toBe(1);
+    expect(getClaimMeter().reservedFor(key.id)).toBe(0);
+  });
+
+  // Rewritten for the scope cut (docs/billing-event.md rule 3): there is no replay window,
+  // so a retry is a new verification and is billed again. A gemini-grounded result is never
+  // cached, so the inner POST /scan runs again too.
+  it('a retry of the same call is verified and billed again (rule 3, no replay window)', async () => {
+    const key = meteredKey('retry', 1_000);
+    toolResult(await callTool(key.key, { text: THREE, provider: ENGINE_PROVIDER, max_claims: 2 }));
+    expect(rows(key.id).length).toBe(2);
+    const calls = control.verifyCalls;
+    const again = toolResult(await callTool(key.key, { text: THREE, provider: ENGINE_PROVIDER, max_claims: 2 })).structuredContent!;
+    expect(control.verifyCalls).toBe(calls + 2);
+    expect(verdicted(again).length).toBe(2);
+    expect(again.billing).toEqual(expect.objectContaining({ billedClaims: 2 }));
+    expect(rows(key.id).length).toBe(4);
+  });
+
+  it('POST /scan takes maxClaims: above the plan cap it is clamped to the cap; 0 is refused', async () => {
+    const key = meteredKey('direct', 1_000);
+    const ten = Array.from({ length: 10 }, (_, i) => `Fact ${i + 1} holds.`).join(' ');
+    const res = await app.inject({ method: 'POST', url: '/scan', headers: { 'content-type': 'application/json', 'x-api-key': key.key }, payload: { text: ten, provider: ENGINE_PROVIDER, maxClaims: 50 } });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().verification.cap).toBe(8);
+    expect(Object.keys(res.json().verifications).length).toBe(8);
+    const zero = await app.inject({ method: 'POST', url: '/scan', headers: { 'content-type': 'application/json', 'x-api-key': key.key }, payload: { text: ten, provider: ENGINE_PROVIDER, maxClaims: 0 } });
+    expect(zero.statusCode).toBe(400);
+  });
+});
