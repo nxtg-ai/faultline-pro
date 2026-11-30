@@ -93,6 +93,12 @@ export interface ApiKey {
   metered?: boolean;
   /** Scopes this key holds (see KEY_SCOPES). */
   scopes?: KeyScope[];
+  /**
+   * The org this key was issued for (POST /orgs/:id/keys). Kept on the key so it
+   * survives a restart and the org's deletion: a metered org key with no
+   * stripeCustomerId is refused at scan admission (org_key_requires_payer).
+   */
+  orgId?: string;
 }
 
 /** What `create()` returns: the new entry plus its plaintext `key`, shown once. */
@@ -137,7 +143,8 @@ function isStorableRecord(k: Record<string, unknown>): boolean {
     && optional(k.claimCap, (v) => typeof v === 'number' && Number.isFinite(v))
     && optional(k.stripeCustomerId, isString)
     && optional(k.metered, (v) => typeof v === 'boolean')
-    && optional(k.scopes, (v) => Array.isArray(v) && v.every((s) => (KEY_SCOPES as readonly unknown[]).includes(s)));
+    && optional(k.scopes, (v) => Array.isArray(v) && v.every((s) => (KEY_SCOPES as readonly unknown[]).includes(s)))
+    && optional(k.orgId, (v) => isString(v) && v !== '');
 }
 
 /** A key field the keystore cannot store (an unknown permission, an unparsable date). Nothing was changed. */
@@ -190,7 +197,7 @@ function parseKeystoreFile(raw: string): StoredKey[] {
 const STORED_FIELDS = [
   'id', 'keyHash', 'previousKeyHash', 'keyPrefix', 'name', 'permissions', 'createdAt', 'disabled',
   'previousKeyExpiresAt', 'lastRotatedAt', 'lastUsedAt', 'expiresAt', 'claimCap', 'stripeCustomerId',
-  'metered', 'scopes',
+  'metered', 'scopes', 'orgId',
 ] as const;
 
 /** Billing fields set at issuance or with PATCH /keys/:id. */
@@ -479,7 +486,7 @@ export class KeyStore {
    * Issue a key. The returned object carries the plaintext `key`; the store
    * keeps only its hash and prefix, so this is the only time it is available.
    */
-  create(name: string, permissions: Permission[] = ['scan'], expiresAt?: string, billing: KeyBillingFields = {}): IssuedApiKey {
+  create(name: string, permissions: Permission[] = ['scan'], expiresAt?: string, billing: KeyBillingFields = {}, issuedFor: { orgId?: string } = {}): IssuedApiKey {
     const key = randomBytes(32).toString('hex');
     const entry: ApiKey = {
       id: randomUUID(),
@@ -492,6 +499,7 @@ export class KeyStore {
       ...(billing.stripeCustomerId !== undefined ? { stripeCustomerId: billing.stripeCustomerId } : {}),
       ...(billing.metered !== undefined ? { metered: billing.metered } : {}),
       ...(billing.scopes !== undefined ? { scopes: billing.scopes } : {}),
+      ...(issuedFor.orgId !== undefined ? { orgId: issuedFor.orgId } : {}),
     };
     const hashes = { keyHash: hashApiKey(key) };
     const stored = storableCopy(entry, hashes);

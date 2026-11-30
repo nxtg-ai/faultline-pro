@@ -58,14 +58,17 @@ components:
       description: >
         Claim meter (metered keys only, while FAULTLINE_CLAIM_METER=1). The
         request was refused before any provider call: its key's monthly claim
-        cap cannot cover the most claims it may verify (claim_cap_reached), or
-        the metered key has no claimCap (claim_cap_unset).
+        cap cannot cover the most claims it may verify (claim_cap_reached),
+        the metered key has no claimCap (claim_cap_unset), or the metered key
+        is an org key (issued by POST /orgs/{id}/keys) with no
+        stripeCustomerId (org_key_requires_payer).
       content:
         application/json:
           schema:
             oneOf:
               - $ref: '#/components/schemas/ClaimCapReached'
               - $ref: '#/components/schemas/ClaimCapUnset'
+              - $ref: '#/components/schemas/OrgKeyRequiresPayer'
 
   schemas:
     # ── Core domain types ────────────────────────────────────────────────────
@@ -633,6 +636,13 @@ components:
           pattern: '^cus_[A-Za-z0-9]{1,64}$'
           description: Copied onto each usage row when the row is committed.
           example: "cus_ABC123"
+        orgId:
+          type: string
+          description: >
+            Set on a key issued by POST /orgs/{id}/keys: the org it was issued
+            for. It stays on the key after a restart or the org's deletion. A
+            metered org key with no stripeCustomerId is refused at scan
+            admission (402 org_key_requires_payer).
         scopes:
           type: array
           uniqueItems: true
@@ -874,6 +884,12 @@ components:
       required: [error]
       properties:
         error: { type: string, enum: [claim_cap_unset] }
+
+    OrgKeyRequiresPayer:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string, enum: [org_key_requires_payer] }
 
     UsageRecord:
       type: object

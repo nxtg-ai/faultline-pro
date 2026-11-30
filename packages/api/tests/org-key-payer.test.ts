@@ -22,6 +22,9 @@ import { ENGINE_PROVIDER, ONE_SOURCE, placeholderProviderKey } from './helpers/e
 import { buildServer } from '../src/server.js';
 import { getKeyStore, resetKeyStore } from '../src/store/keys.js';
 import { getOrgStore, resetOrgStore } from '../src/store/orgs.js';
+import { issuedKeyBilling } from '../src/lib/key-issuance.js';
+import { meteredScan } from '../src/lib/claim-meter.js';
+import { randomUUID } from 'node:crypto';
 import { getClaimMeter, resetClaimMeter, type UsageRecord } from '../src/store/claim-meter.js';
 import { resetRateLimiter } from '../src/store/ratelimit.js';
 import { resetUsageMeter } from '../src/store/usage.js';
@@ -29,16 +32,23 @@ import { resetCache } from '../src/store/cache.js';
 import { resetProviderSpendLedger } from '../src/store/provider-spend.js';
 import { resetCircuitBreaker } from '../src/store/circuit-breaker.js';
 
+/** Provider calls made by the fixture (extract and verify). */
+const calls = vi.hoisted(() => ({ extract: 0, verify: 0 }));
+
 vi.mock('@nxtg/faultline/providers/registry.js', async (importOriginal) => {
   const { engineStandInRegistry } = await import('./helpers/engine-stand-in.js');
   return engineStandInRegistry(await importOriginal(), () => ({
     name: 'Org key fixture',
     modelId: 'fixture-v1',
-    extractClaims: async (text: string): Promise<Claim[]> =>
-      text.split(/[.!?]+/).map((s) => s.trim()).filter(Boolean)
-        .map((s, i) => ({ id: `c${i + 1}`, text: s, type: 'fact' as const, importance: 5 })),
-    verifyClaim: async (claim: Claim): Promise<VerificationResult> =>
-      ({ claimId: claim.id, status: 'supported', explanation: 'ok', sources: ONE_SOURCE }) as VerificationResult,
+    extractClaims: async (text: string): Promise<Claim[]> => {
+      calls.extract += 1;
+      return text.split(/[.!?]+/).map((s) => s.trim()).filter(Boolean)
+        .map((s, i) => ({ id: `c${i + 1}`, text: s, type: 'fact' as const, importance: 5 }));
+    },
+    verifyClaim: async (claim: Claim): Promise<VerificationResult> => {
+      calls.verify += 1;
+      return { claimId: claim.id, status: 'supported', explanation: 'ok', sources: ONE_SOURCE } as VerificationResult;
+    },
     generateCritiqueAndPrompt: async () => ({ critique: '', improvedPrompt: '' }),
   }));
 });
@@ -47,7 +57,7 @@ const SERVER_KEY = 'org-key-payer-server-key-0123456789';
 const PAYER = 'cus_TestPayer0001';
 const ENV_KEYS = [
   'GEMINI_API_KEY', 'FAULTLINE_API_KEY', 'FAULTLINE_CLAIM_METER', 'FAULTLINE_CLAIM_METER_LEDGER', 'FAULTLINE_KEY_IDEMPOTENCY_LEDGER',
-  'FAULTLINE_PROVIDER_SPEND_LEDGER', 'FAULTLINE_GROUNDING_LEDGER', 'FAULTLINE_CUSTOMER_KEYS', 'FAULTLINE_GRAPHQL',
+  'FAULTLINE_PROVIDER_SPEND_LEDGER', 'FAULTLINE_GROUNDING_LEDGER', 'FAULTLINE_CUSTOMER_KEYS', 'FAULTLINE_GRAPHQL', 'FAULTLINE_KEYSTORE_FILE',
 ];
 let saved: Record<string, string | undefined>;
 let dir: string;
@@ -65,6 +75,8 @@ beforeEach(async () => {
   process.env.FAULTLINE_KEY_IDEMPOTENCY_LEDGER = join(dir, 'key-idempotency.jsonl');
   process.env.FAULTLINE_PROVIDER_SPEND_LEDGER = join(dir, 'provider-spend.jsonl');
   process.env.FAULTLINE_GROUNDING_LEDGER = join(dir, 'grounding.jsonl');
+  calls.extract = 0;
+  calls.verify = 0;
   resetClaimMeter();
   resetKeyStore();
   resetOrgStore();
@@ -273,5 +285,120 @@ describe('H3. admin and server-key org flows work as before', () => {
     const res = await send('POST', `/orgs/${org.id}/keys`, customer.key, { name: 'k', permissions: ['scan'] });
     expect(res.statusCode).toBe(403);
     expect(res.json().error).toBe('customer_keys_closed');
+  });
+});
+
+describe('H3. a payer-less org key is refused at scan admission', () => {
+  /**
+   * An org key as one minted before the mint guard would be: issued straight
+   * into the keystore with the default billing of every non-admin key
+   * (metered, claimCap 1000, no stripeCustomerId) and listed as one of the
+   * org's keys. Nothing about it says who pays.
+   */
+  function preFixOrgKey(): { key: string; id: string; orgId: string } {
+    const owner = getKeyStore().create('operator', ['admin', 'scan']);
+    const org = getOrgStore().create({ name: 'Legacy Org' }, owner.id);
+    const issued = getKeyStore().create(`[${org.slug}] ci`, ['scan'], undefined, issuedKeyBilling(['scan']));
+    org.keys.push({ keyId: issued.id, keyName: 'ci', addedAt: new Date().toISOString(), addedBy: owner.id });
+    return { key: issued.key, id: issued.id, orgId: org.id };
+  }
+
+  it('H3-10. a metered org key with no payer gets 402 org_key_requires_payer before any provider call', async () => {
+    const legacy = preFixOrgKey();
+    // The key really is the case the finding names: metered, capped, non-admin, no payer.
+    expect(getKeyStore().validateById(legacy.id)).toMatchObject({ permissions: ['scan'], metered: true, claimCap: 1000 });
+    expect(getKeyStore().validateById(legacy.id)?.stripeCustomerId).toBeUndefined();
+    expect(getOrgStore().get(legacy.orgId)!.keys.map((k) => k.keyId)).toEqual([legacy.id]);
+
+    const res = await send('POST', '/scan', legacy.key, { text: sentences(2), provider: ENGINE_PROVIDER });
+    expect({ status: res.statusCode, body: res.json(), extract: calls.extract, verify: calls.verify, rows: ledgerRows().length })
+      .toEqual({ status: 402, body: { error: 'org_key_requires_payer' }, extract: 0, verify: 0, rows: 0 });
+    expect(getClaimMeter().reservedFor(legacy.id)).toBe(0);
+  });
+
+  it('H3-11. an admin-minted org key is refused until an admin gives it a payer; then it scans and bills that payer', async () => {
+    const org = (await send('POST', '/orgs', SERVER_KEY, { name: 'Billed Org' })).json() as { id: string };
+    const minted = await send('POST', `/orgs/${org.id}/keys`, SERVER_KEY, { name: 'ci', permissions: ['scan'] });
+    expect(minted.statusCode).toBe(201);
+    const { key, keyId } = minted.json() as { key: string; keyId: string };
+    expect(getKeyStore().validateById(keyId)).toMatchObject({ metered: true, claimCap: 1000, orgId: org.id });
+
+    const refused = await send('POST', '/scan', key, { text: sentences(1), provider: ENGINE_PROVIDER });
+    expect(refused.statusCode).toBe(402);
+    expect(refused.json()).toEqual({ error: 'org_key_requires_payer' });
+    expect(calls.extract + calls.verify).toBe(0);
+
+    expect((await send('PATCH', `/keys/${keyId}`, SERVER_KEY, { stripeCustomerId: PAYER })).statusCode).toBe(200);
+    const served = await send('POST', '/scan', key, { text: sentences(2), provider: ENGINE_PROVIDER });
+    expect(served.statusCode).toBe(200);
+    const rows = ledgerRows().filter((r) => r.keyId === keyId);
+    expect(rows.length).toBe(2);
+    expect(rows.every((r) => r.stripeCustomerId === PAYER)).toBe(true);
+  });
+
+  it('H3-12. the refusal survives a restart (the org store is in memory) and the org\'s deletion', async () => {
+    process.env.FAULTLINE_KEYSTORE_FILE = join(dir, 'keystore.json');
+    resetKeyStore();
+    const org = (await send('POST', '/orgs', SERVER_KEY, { name: 'Restart Org' })).json() as { id: string };
+    const minted = await send('POST', `/orgs/${org.id}/keys`, SERVER_KEY, { name: 'ci', permissions: ['scan'] });
+    expect(minted.statusCode).toBe(201);
+    const { key, keyId } = minted.json() as { key: string; keyId: string };
+    expect((await send('DELETE', `/orgs/${org.id}`, SERVER_KEY)).statusCode).toBe(204);
+    // A restart: the org store starts empty, the keystore is read back from its file.
+    resetOrgStore();
+    resetKeyStore();
+    expect(getOrgStore().isOrgKey(keyId)).toBe(false);
+    expect(getKeyStore().validateById(keyId)).toMatchObject({ orgId: org.id, metered: true });
+    const res = await send('POST', '/scan', key, { text: sentences(1), provider: ENGINE_PROVIDER });
+    expect(res.statusCode).toBe(402);
+    expect(res.json()).toEqual({ error: 'org_key_requires_payer' });
+    expect(calls.extract + calls.verify).toBe(0);
+    expect(ledgerRows()).toEqual([]);
+  });
+
+  it('H3-13. background work: a payer-less org key cannot queue a scan, a job or a schedule, and a runner never runs one', async () => {
+    const legacy = preFixOrgKey();
+    const submits: Array<[string, object]> = [
+      ['/queue/scans', { text: sentences(1), provider: ENGINE_PROVIDER }],
+      ['/jobs', { text: sentences(1), provider: ENGINE_PROVIDER, schedule: 'hourly' }],
+      ['/schedules', { text: sentences(1), provider: ENGINE_PROVIDER, cron: '0 0 * * 0', name: 'n' }],
+    ];
+    for (const [url, body] of submits) {
+      const res = await send('POST', url, legacy.key, body);
+      expect(res.statusCode, url).toBe(402);
+      expect(res.json(), url).toEqual({ error: 'org_key_requires_payer' });
+    }
+    // A runner reserves through the same check when it runs.
+    let ran = false;
+    await expect(meteredScan(legacy.id, 8, randomUUID(), ENGINE_PROVIDER, async () => { ran = true; return {}; }))
+      .rejects.toMatchObject({ name: 'ClaimMeterRefusedError', statusCode: 402, body: { error: 'org_key_requires_payer' } });
+    expect(ran).toBe(false);
+    expect(calls.extract + calls.verify).toBe(0);
+    expect(ledgerRows()).toEqual([]);
+  });
+
+  it('H3-14. unaffected: a payer-less key outside any org, an org key with a payer, an admin org key and the server key are served', async () => {
+    const plain = getKeyStore().create('plain customer', ['scan'], undefined, issuedKeyBilling(['scan']));
+    const plainScan = await send('POST', '/scan', plain.key, { text: sentences(1), provider: ENGINE_PROVIDER });
+    expect(plainScan.statusCode).toBe(200);
+    expect(ledgerRows().filter((r) => r.keyId === plain.id).map((r) => r.stripeCustomerId)).toEqual([null]);
+
+    const paid = preFixOrgKey();
+    getKeyStore().update(paid.id, { stripeCustomerId: PAYER });
+    expect((await send('POST', '/scan', paid.key, { text: sentences(1), provider: ENGINE_PROVIDER })).statusCode).toBe(200);
+    expect(ledgerRows().filter((r) => r.keyId === paid.id).map((r) => r.stripeCustomerId)).toEqual([PAYER]);
+
+    const org = (await send('POST', '/orgs', SERVER_KEY, { name: 'Admin Key Org' })).json() as { id: string };
+    const adminOrgKey = await send('POST', `/orgs/${org.id}/keys`, SERVER_KEY, { name: 'ops', permissions: ['admin'] });
+    expect(adminOrgKey.statusCode).toBe(201);
+    expect((await send('POST', '/scan', adminOrgKey.json().key as string, { text: sentences(1), provider: ENGINE_PROVIDER })).statusCode).toBe(200);
+    expect((await send('POST', '/scan', SERVER_KEY, { text: sentences(1), provider: ENGINE_PROVIDER })).statusCode).toBe(200);
+  });
+
+  it('H3-15. with the claim meter off nothing is billed, and an org key with no payer runs as before', async () => {
+    delete process.env.FAULTLINE_CLAIM_METER;
+    const legacy = preFixOrgKey();
+    expect((await send('POST', '/scan', legacy.key, { text: sentences(1), provider: ENGINE_PROVIDER })).statusCode).toBe(200);
+    expect(ledgerRows()).toEqual([]);
   });
 });
