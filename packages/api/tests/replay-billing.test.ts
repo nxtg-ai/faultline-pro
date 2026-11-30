@@ -23,7 +23,7 @@ import { getUsageMeter, resetUsageMeter } from '../src/store/usage.js';
 import { resetCache } from '../src/store/cache.js';
 import { resetProviderSpendLedger } from '../src/store/provider-spend.js';
 import { resetCircuitBreaker } from '../src/store/circuit-breaker.js';
-import { ReplayStore, resetReplayStore } from '../src/store/replay.js';
+import { getReplayStore, ReplayStore, resetReplayStore } from '../src/store/replay.js';
 
 /** Calls the provider received, and the claims whose verify waits for a gate or fails. */
 const control = {
@@ -228,20 +228,89 @@ describe('POST /scan: a repeat within 7 days is served from the record, unbilled
     expect(billed(key.id)).toEqual(['c1', 'c2', 'c3', 'c1', 'c2', 'c3']);
   });
 
-  it('after a restart inside the window the request runs again but bills nothing new: same scan id, billing says already billed', async () => {
+  // Rewritten for durable records: the verdicts used to be held in memory, so a restart
+  // re-verified the request (unbilled). The record is now on the ledger volume.
+  it('a restart keeps the record: a repeat after it is served from the record, with no provider call and no row', async () => {
     const key = customer();
     const first = await postScan(key.key);
-    // A restart: the meter rereads the ledger, and recorded verdicts held in memory are gone.
+    // A restart: the meter and the record store reread their files.
     resetClaimMeter();
     resetReplayStore();
     Object.assign(control, { extractCalls: 0, verified: [] });
     const again = await postScan(key.key);
     expect(again.statusCode).toBe(200);
-    expect(control.extractCalls).toBe(1);
+    expect([control.extractCalls, control.verified]).toEqual([0, []]);
     expect(again.json().scanId).toBe(first.json().scanId);
+    expect(again.json().verifications).toEqual(first.json().verifications);
     expect(again.json().billing.billedClaims).toBe(0);
     expect(billed(key.id)).toEqual(['c1', 'c2', 'c3']);
     expect(usage(key.id)).toEqual({ used: 3, reserved: 0 });
+  });
+
+  it('the record file sits beside the claim ledger, and a record is never served to another key, before or after a restart', async () => {
+    const a = customer();
+    const b = customer();
+    await postScan(a.key);
+    const file = join(dir, 'replay-records.jsonl');
+    expect(existsSync(file)).toBe(true);
+    const records = readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(records.length).toBeGreaterThan(0);
+    expect(records.every((r) => r.keyId === a.id)).toBe(true);
+    const c = customer();
+    for (const [other, restart] of [[b, false], [c, true]] as const) {
+      if (restart) { resetClaimMeter(); resetReplayStore(); }
+      Object.assign(control, { extractCalls: 0, verified: [] });
+      const res = await postScan(other.key);
+      expect(res.headers['x-replay']).toBeUndefined();
+      expect(control.extractCalls).toBe(1);
+      expect(billed(other.id)).toEqual(['c1', 'c2', 'c3']);
+    }
+  });
+
+  it('a record is purged from the file at 7 days, and the request is then new work', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-06-01T10:00:00Z'));
+    const key = customer();
+    await postScan(key.key);
+    const file = join(dir, 'replay-records.jsonl');
+    expect(readFileSync(file, 'utf8')).toContain(key.id);
+    vi.setSystemTime(new Date('2026-06-08T10:01:00Z'));
+    getReplayStore().purge();
+    expect(readFileSync(file, 'utf8')).not.toContain(key.id);
+    resetReplayStore();
+    resetClaimMeter();
+    Object.assign(control, { extractCalls: 0, verified: [] });
+    const after = await postScan(key.key);
+    expect(control.extractCalls).toBe(1);
+    expect(after.json().billing.billedClaims).toBe(3);
+  });
+
+  it('the oldest record is evicted over the size bound; evicting it voids nothing and a repeat of it bills nothing new', async () => {
+    process.env.FAULTLINE_REPLAY_MAX_RECORDS = '2';
+    try {
+      resetReplayStore();
+      const key = customer();
+      const texts = ['Alpha holds. Bravo holds.', 'Charlie holds. Delta holds.', 'Echo holds. Foxtrot holds.'];
+      for (const text of texts) expect((await postScan(key.key, text)).statusCode).toBe(200);
+      expect(billed(key.id).length).toBe(6);
+      // The first record was evicted, in memory and (after a restart) on disk.
+      resetReplayStore();
+      resetClaimMeter();
+      Object.assign(control, { extractCalls: 0, verified: [] });
+      const repeat = await postScan(key.key, texts[0]);
+      expect(repeat.statusCode).toBe(200);
+      expect(control.extractCalls).toBe(1); // re-verified: its record is gone
+      expect(repeat.json().billing.billedClaims).toBe(0); // and not billed again
+      expect(billed(key.id).length).toBe(6);
+      expect(ledgerLines().filter((l) => l.kind === 'void')).toEqual([]);
+      // The newer two are still served from their records.
+      Object.assign(control, { extractCalls: 0, verified: [] });
+      expect((await postScan(key.key, texts[2])).headers['x-replay']).toBe('HIT');
+      expect(control.extractCalls).toBe(0);
+    } finally {
+      delete process.env.FAULTLINE_REPLAY_MAX_RECORDS;
+      resetReplayStore();
+    }
   });
 
   it('another key sending the same text is not served the first key\'s record, and is billed', async () => {
@@ -271,7 +340,7 @@ describe('POST /scan: a repeat within 7 days is served from the record, unbilled
   });
 
   it('a record serves no definite verdict without an openable source (the read guard)', () => {
-    const store = new ReplayStore();
+    const store = getReplayStore();
     const entry = store.open('k', 'a'.repeat(64));
     const sourceless = { claimId: 'c1', status: 'supported', explanation: 'x', sources: [] } as unknown as VerificationResult;
     store.recordResult(entry, { claims: [{ id: 'c1', text: 't', type: 'fact', importance: 5 }], verifications: { c1: sourceless } });

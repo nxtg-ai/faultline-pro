@@ -26,6 +26,7 @@ import { resetProviderSpendLedger } from '../src/store/provider-spend.js';
 import { resetCircuitBreaker } from '../src/store/circuit-breaker.js';
 import { describeJob, getFullScanJobStore, resetFullScanJobStore, setFullScanLedgerAppendForTests } from '../src/store/full-scan-jobs.js';
 import { resetFullScanEstimateLimiter } from '../src/routes/full-scan.js';
+import { resetReplayStore } from '../src/store/replay.js';
 import { getJobScheduler, getJobStore, resetJobStore, resetJobScheduler } from '../src/store/jobs.js';
 import { getScanQueue, resetScanQueue } from '../src/store/scan-queue.js';
 import { getScheduleRunner, getScheduleStore, resetScheduleRunner, resetScheduleStore } from '../src/store/schedules.js';
@@ -1166,26 +1167,35 @@ describe('a full scan\'s recorded verdicts are never voided', () => {
   function restart(): void {
     resetFullScanJobStore();
     resetClaimMeter();
+    resetReplayStore();
   }
 
   const voidRows = () => ledgerRows().filter((r) => r.kind === 'void');
   const jobLedger = (): Array<Record<string, unknown>> => readFileSync(process.env.FAULTLINE_FULL_JOBS_LEDGER as string, 'utf8')
     .split('\n').filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>);
 
-  it('a job never polled, read after a restart (resultAvailable false), writes no void: its claims stay billed', async () => {
+  // The result is kept on the ledger volume, so a restart no longer drops it (it read
+  // resultAvailable: false before; its claims stayed billed then too).
+  it('a job never polled, read after a restart, still has its verdicts and result, and writes no void', async () => {
     const key = customer(100);
     const jobId = await finishedJob(key, 3, 'idem-void-0001');
     expect(ledgerRows().length).toBe(3);
     restart();
     const after = await get(`/scan/full/${jobId}`, key.key);
     expect(after.statusCode).toBe(200);
-    expect(after.json().resultAvailable).toBe(false);
+    expect(after.json().resultAvailable).toBe(true);
+    expect(after.json().progress.filter((p: { status: string }) => p.status === 'served').length).toBe(3);
+    expect(Object.keys(after.json().result.verifications).length).toBe(3);
+    // Another key never sees it.
+    expect((await get(`/scan/full/${jobId}`, customer(100).key)).statusCode).toBe(404);
     await get(`/scan/full/${jobId}`, key.key);
     expect(voidRows()).toEqual([]);
     expect(usage(key.id).used).toBe(3);
   });
 
-  it('job_lost (the terminal row never reached the disk) writes no void for the rows recorded before the loss', async () => {
+  // Was job_lost: with its result kept on the volume, a job whose terminal row failed is
+  // still answered from its record after a restart.
+  it('a job whose terminal row never reached the disk is answered from its kept record after a restart, and nothing is voided', async () => {
     const key = customer(100);
     const est = await post('/scan/full/estimate', key.key, { text: sentences(2), provider: ENGINE_PROVIDER });
     let open!: () => void;
@@ -1198,8 +1208,8 @@ describe('a full scan\'s recorded verdicts are never voided', () => {
     await until(() => usage(key.id).used === 2, 'the job to commit');
     setFullScanLedgerAppendForTests(null);
     restart();
-    const lost = await get(`/scan/full/${jobId}`, key.key);
-    expect([lost.statusCode, lost.json()]).toEqual([404, { error: 'job_lost' }]);
+    const kept = await get(`/scan/full/${jobId}`, key.key);
+    expect([kept.statusCode, kept.json().status, kept.json().checked]).toEqual([200, 'done', 2]);
     expect(voidRows()).toEqual([]);
     expect(usage(key.id).used).toBe(2);
   });

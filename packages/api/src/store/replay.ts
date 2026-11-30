@@ -1,7 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import type { Claim, VerificationResult } from '@nxtg/faultline/types.js';
 import { abstainScanWithoutSource, abstainWithoutSource } from '@nxtg/faultline/lib/verdict-guard.js';
-import { getClaimMeter, REPLAY_WINDOW_MS } from './claim-meter.js';
+import { claimMeterLedgerPath, getClaimMeter, REPLAY_WINDOW_MS } from './claim-meter.js';
 
 /**
  * replay.ts — a recorded request, served again unbilled (docs/billing-event.md rule 3).
@@ -15,19 +17,20 @@ import { getClaimMeter, REPLAY_WINDOW_MS } from './claim-meter.js';
  * SHA-256 of the whole input text, the provider, the verify cap the request ran
  * under, its pipelineConfig and its grounding mode. Only the hash is ever written.
  *
- * TWO HALVES.
- * - The billing half is durable: every usage row a replayable request writes
- *   carries `replay` (the key), so after a restart the claim meter still knows
- *   which scan id the request was billed under (ClaimMeter.replayRecord). A repeat
- *   then runs again under that scan id, and a claim already billed there gets no
- *   second row (the usage identifier is scanId:claimId).
- * - The verdicts are held in memory only, for the window, at most
- *   MAX_REPLAY_ENTRIES (the oldest is dropped first). Nothing grounded is written
- *   to disk: Google's grounding terms forbid caching Grounded Results, and this
- *   repo has never stored them (store/cache.ts, the full-scan ledger). A recorded
- *   result is shown only to the caller that submitted it. After a restart the
- *   verdicts are gone and a repeat is verified again, billed only for a claim
- *   that has no row under the recorded scan id yet.
+ * TWO HALVES, both on the ledger volume.
+ * - The billing half: every usage row a replayable request writes carries
+ *   `replay` (the key), so the claim meter knows which scan id the request was
+ *   billed under (ClaimMeter.replayRecord). A repeat runs under that scan id, and
+ *   a claim already billed there gets no second row (the usage identifier is
+ *   scanId:claimId).
+ * - The record: the request's claims and recorded verdicts, and a finished
+ *   full-scan job's result, in replay-records.jsonl beside the claim ledger, so a
+ *   restart keeps them. Each record belongs to the one key (and user) that
+ *   produced it and is never served to another. It is purged at 7 days, and the
+ *   oldest written is evicted over a size bound (FAULTLINE_REPLAY_MAX_RECORDS,
+ *   FAULTLINE_REPLAY_MAX_BYTES). Evicting a record voids nothing: a repeat is
+ *   verified again and billed nothing new. Grounds for keeping it (the provider
+ *   terms) are in docs/INTEGRATION.md, When a claim is billed.
  *
  * A PARTLY RECORDED request (a stream cut off, a claim whose provider call failed)
  * keeps its extracted claims and the verdicts recorded so far; a repeat re-sends
@@ -37,8 +40,25 @@ import { getClaimMeter, REPLAY_WINDOW_MS } from './claim-meter.js';
 
 /** How long a recorded request may be fetched again, unbilled (one constant with the usage record's index). */
 export { REPLAY_WINDOW_MS };
-/** Recorded requests held in memory at most; the oldest is dropped first. */
+/** Records kept at most, by default; the oldest written is dropped first. `FAULTLINE_REPLAY_MAX_RECORDS` overrides. */
 export const MAX_REPLAY_ENTRIES = 2_000;
+/** Bytes of records kept at most, by default; the oldest written is dropped first. `FAULTLINE_REPLAY_MAX_BYTES` overrides. */
+export const MAX_REPLAY_BYTES = 64 * 1024 * 1024;
+
+function positiveEnv(name: string, fallback: number): number {
+  const n = Number((process.env[name] ?? '').trim());
+  return Number.isInteger(n) && n >= 1 ? n : fallback;
+}
+
+/**
+ * Where the records live: beside the claim ledger, on the same volume
+ * (`/var/log/faultline/replay-records.jsonl` in production).
+ * `FAULTLINE_REPLAY_RECORDS` overrides.
+ */
+export function replayRecordsPath(): string {
+  const raw = (process.env.FAULTLINE_REPLAY_RECORDS ?? '').trim();
+  return raw === '' ? join(dirname(claimMeterLedgerPath()), 'replay-records.jsonl') : raw;
+}
 
 /** What makes two requests the same request. */
 export interface ReplayRequest {
@@ -84,38 +104,101 @@ export interface ReplayEntry {
   result?: Record<string, unknown>;
 }
 
+/** A finished full-scan job's result, kept for its owner for the window (store/full-scan-jobs.ts). */
+export interface KeptJob {
+  jobId: string;
+  keyId: string;
+  createdAt: number;
+  [field: string]: unknown;
+}
+
+type Held =
+  | { kind: 'replay'; id: string; keyId: string; since: number; bytes: number; entry: ReplayEntry }
+  | { kind: 'job'; id: string; keyId: string; since: number; bytes: number; job: KeptJob };
+
 const isProviderError = (v: unknown): boolean => (v as { apiError?: unknown } | undefined)?.apiError === true;
+const jobId = (id: string): string => `job:${id}`;
+
+/** The line a record is written as. */
+function lineOf(held: Held): string {
+  return held.kind === 'replay'
+    ? JSON.stringify({ kind: 'replay', id: held.id, keyId: held.keyId, since: held.since, scanId: held.entry.scanId, claims: held.entry.claims, verifications: held.entry.verifications, result: held.entry.result })
+    : JSON.stringify({ kind: 'job', id: held.id, keyId: held.keyId, since: held.since, job: held.job });
+}
+
+/** A line read back, or null when it is not a well-formed record. */
+function heldOf(line: string): Held | null {
+  let v: Record<string, unknown>;
+  try {
+    v = JSON.parse(line) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+  if (typeof v.id !== 'string' || typeof v.keyId !== 'string' || typeof v.since !== 'number') return null;
+  if (v.kind === 'replay' && typeof v.scanId === 'string' && v.verifications && typeof v.verifications === 'object') {
+    const entry: ReplayEntry = {
+      key: v.id, keyId: v.keyId, scanId: v.scanId, since: v.since,
+      verifications: v.verifications as Record<string, VerificationResult>,
+      ...(Array.isArray(v.claims) ? { claims: v.claims as Claim[] } : {}),
+      ...(v.result && typeof v.result === 'object' ? { result: v.result as Record<string, unknown> } : {}),
+    };
+    return { kind: 'replay', id: v.id, keyId: v.keyId, since: v.since, bytes: line.length, entry };
+  }
+  if (v.kind === 'job' && v.job && typeof v.job === 'object') {
+    return { kind: 'job', id: v.id, keyId: v.keyId, since: v.since, bytes: line.length, job: v.job as KeptJob };
+  }
+  return null;
+}
 
 export class ReplayStore {
-  private entries = new Map<string, ReplayEntry>();
+  readonly path = replayRecordsPath();
+  private held = new Map<string, Held>();
+  private bytes = 0;
+  /** Lines in the file, superseded ones included (compaction rewrites them away). */
+  private fileLines = 0;
+  private readonly maxRecords = positiveEnv('FAULTLINE_REPLAY_MAX_RECORDS', MAX_REPLAY_ENTRIES);
+  private readonly maxBytes = positiveEnv('FAULTLINE_REPLAY_MAX_BYTES', MAX_REPLAY_BYTES);
+  /** Appends or rewrites that did not reach the volume. A record not written is re-verified on repeat; billing is unaffected. */
+  writeFailures = 0;
+
+  constructor(now: number = Date.now()) {
+    let lines: string[] = [];
+    try {
+      if (existsSync(this.path) && statSync(this.path).isFile()) lines = readFileSync(this.path, 'utf8').split('\n').filter((l) => l.trim() !== '');
+    } catch {
+      lines = [];
+    }
+    for (const line of lines) {
+      const read = heldOf(line);
+      if (read) this.put(read);
+    }
+    this.fileLines = lines.length;
+    this.dropExpired(now);
+    this.evictOverBound();
+    if (this.fileLines !== this.held.size) this.compact();
+  }
 
   /**
-   * The record for `key`: the one held in memory, or a new one under the scan id
-   * the usage record holds for it, or a new one under a new scan id. Synchronous,
-   * so two identical requests in flight share one scan id (and one bill per claim).
+   * The record for `key`: the one held, or a new one under the scan id the usage
+   * record holds for it, or a new one under a new scan id. Synchronous, so two
+   * identical requests in flight share one scan id (and one bill per claim). A
+   * record belongs to one key: another key never gets it.
    */
   open(keyId: string, key: string, now: number = Date.now()): ReplayEntry {
-    this.prune(now);
-    const held = this.entries.get(key);
-    if (held && held.keyId === keyId) {
-      // Most recently used last, so eviction drops the oldest use first.
-      this.entries.delete(key);
-      this.entries.set(key, held);
-      return held;
-    }
+    this.dropExpired(now);
+    const held = this.held.get(key);
+    if (held && held.kind === 'replay' && held.keyId === keyId) return held.entry;
     const recorded = getClaimMeter().replayRecord(keyId, key, new Date(now));
     const entry: ReplayEntry = { key, keyId, scanId: recorded?.scanId ?? randomUUID(), since: recorded?.since ?? now, verifications: {} };
-    this.entries.set(key, entry);
-    while (this.entries.size > MAX_REPLAY_ENTRIES) {
-      const oldest = this.entries.keys().next().value as string;
-      this.entries.delete(oldest);
-    }
+    // Not written until it records something; held so a request in flight shares it.
+    if (!held) this.put({ kind: 'replay', id: key, keyId, since: entry.since, bytes: 0, entry });
     return entry;
   }
 
   /** Keep the extracted claims, so a repeat can verify only what is missing. */
   recordClaims(entry: ReplayEntry, claims: Claim[]): void {
     entry.claims = claims;
+    this.write(entry);
   }
 
   /** Keep one recorded verdict (after its usage row, if billable, was written). A provider error is not kept. */
@@ -123,35 +206,120 @@ export class ReplayStore {
     if (isProviderError(verdict)) return;
     // Held through the read guard, so a record never serves a definite verdict without an openable source.
     entry.verifications[claimId] = abstainWithoutSource(verdict);
+    this.write(entry);
   }
 
   /** Keep a served result (after its usage rows were written). Complete only when no verdict is a provider error. */
   recordResult(entry: ReplayEntry, result: { claims?: unknown; verifications?: unknown }): void {
     if (Array.isArray(result.claims)) entry.claims = result.claims as Claim[];
     const verifications = (result.verifications && typeof result.verifications === 'object' ? result.verifications : {}) as Record<string, VerificationResult>;
-    for (const [claimId, verdict] of Object.entries(verifications)) this.recordVerdict(entry, claimId, verdict);
+    for (const [claimId, verdict] of Object.entries(verifications)) {
+      if (!isProviderError(verdict)) entry.verifications[claimId] = abstainWithoutSource(verdict);
+    }
     if (!Object.values(verifications).some(isProviderError)) entry.result = abstainScanWithoutSource(result) as Record<string, unknown>;
+    this.write(entry);
   }
 
-  /** Drop records whose window has closed. */
-  private prune(now: number): void {
-    for (const [key, entry] of this.entries) if (now - entry.since >= REPLAY_WINDOW_MS) this.entries.delete(key);
+  /** Keep a finished full-scan job's result for its owner, for the window from its creation. */
+  keepJob(job: KeptJob): void {
+    this.append({ kind: 'job', id: jobId(job.jobId), keyId: job.keyId, since: job.createdAt, bytes: 0, job });
   }
 
-  reset(): void {
-    this.entries.clear();
+  /** A kept full-scan job, for its owner only, inside the window. */
+  keptJob(id: string, keyId: string, now: number = Date.now()): KeptJob | undefined {
+    this.dropExpired(now);
+    const held = this.held.get(jobId(id));
+    return held && held.kind === 'job' && held.keyId === keyId ? held.job : undefined;
+  }
+
+  /** Drop records past the window, from memory and from the file. */
+  purge(now: number = Date.now()): void {
+    this.dropExpired(now);
+    if (this.fileLines !== this.held.size) this.compact();
+  }
+
+  private write(entry: ReplayEntry): void {
+    this.append({ kind: 'replay', id: entry.key, keyId: entry.keyId, since: entry.since, bytes: 0, entry });
+  }
+
+  /** Hold a record and append its line. The file keeps only the newest line per record once compacted. */
+  private append(record: Held): void {
+    const line = lineOf(record);
+    this.put({ ...record, bytes: line.length } as Held);
+    try {
+      const dir = dirname(this.path);
+      if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+      appendFileSync(this.path, line + '\n');
+      this.fileLines += 1;
+    } catch {
+      this.writeFailures += 1;
+    }
+    if (this.evictOverBound() > 0 || this.fileLines > 2 * this.held.size + 100) this.compact();
+  }
+
+  /** Hold `record` as the newest, replacing an older copy. */
+  private put(record: Held): void {
+    const old = this.held.get(record.id);
+    if (old) {
+      this.bytes -= old.bytes;
+      this.held.delete(record.id);
+    }
+    this.held.set(record.id, record);
+    this.bytes += record.bytes;
+  }
+
+  private remove(id: string): void {
+    const old = this.held.get(id);
+    if (!old) return;
+    this.bytes -= old.bytes;
+    this.held.delete(id);
+  }
+
+  private dropExpired(now: number): void {
+    for (const [id, record] of this.held) if (now - record.since >= REPLAY_WINDOW_MS) this.remove(id);
+  }
+
+  /**
+   * Drop the oldest written records over the size bound. Dropping a record voids
+   * nothing: its billed rows stand, and the usage record still names the scan id a
+   * repeat is billed under, so a repeat is verified again and billed nothing new.
+   */
+  private evictOverBound(): number {
+    let evicted = 0;
+    while (this.held.size > this.maxRecords || this.bytes > this.maxBytes) {
+      const oldest = this.held.keys().next().value as string | undefined;
+      if (oldest === undefined) break;
+      this.remove(oldest);
+      evicted += 1;
+    }
+    return evicted;
+  }
+
+  /** Rewrite the file with the records held, written ones only (atomically: a temp file, then rename). */
+  private compact(): void {
+    const lines = [...this.held.values()].filter((r) => r.bytes > 0).map(lineOf);
+    const tmp = `${this.path}.tmp`;
+    try {
+      const dir = dirname(this.path);
+      if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+      writeFileSync(tmp, lines.length > 0 ? lines.join('\n') + '\n' : '');
+      renameSync(tmp, this.path);
+      this.fileLines = lines.length;
+    } catch {
+      this.writeFailures += 1;
+    }
   }
 }
 
 let store: ReplayStore | null = null;
 
+/** The process's record store (a new one when the volume path changed, as in tests). */
 export function getReplayStore(): ReplayStore {
-  if (!store) store = new ReplayStore();
+  if (!store || store.path !== replayRecordsPath()) store = new ReplayStore();
   return store;
 }
 
-/** Drop every record held in memory (tests; a restart). The usage record keeps its half. */
+/** Drop the store held in memory (tests; a restart rereads the file). */
 export function resetReplayStore(): void {
-  store?.reset();
   store = null;
 }

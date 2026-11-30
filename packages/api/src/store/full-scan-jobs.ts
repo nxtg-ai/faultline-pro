@@ -12,6 +12,7 @@ import {
 import type { ManagedScanCostEvent } from './costs.js';
 import { PROVIDER_BUDGET_EXHAUSTED, providerBudgetRefuses } from '../plugins/provider-spend-cap.js';
 import { isClaimLedgerUnavailable } from './claim-meter.js';
+import { getReplayStore, type KeptJob } from './replay.js';
 
 /**
  * full-scan-jobs.ts — estimates, jobs, the run queue and the terminal-job ledger
@@ -22,7 +23,9 @@ import { isClaimLedgerUnavailable } from './claim-meter.js';
  * ESTIMATES live in memory for 30 minutes. They hold the extracted claims, so a
  * job verifies exactly what the user was priced for (no second extraction).
  *
- * JOBS live in memory while the process lives (7 days for a finished one, the
+ * JOBS live in memory while the process lives, and a finished metered job's
+ * verdicts and result are also kept on the ledger volume (store/replay.ts), so a
+ * restart keeps them (7 days for a finished one, the
  * replay window of docs/billing-event.md: the owner may fetch a recorded result
  * again for 7 days). At most FAULTLINE_FULL_MAX_RUNNING run at once; the rest
  * wait FIFO as `queued`.
@@ -57,7 +60,8 @@ type Tier = ManagedScanCostEvent['tier'];
 /** How long an estimate (and its extracted claims) is held. */
 export const ESTIMATE_TTL_MS = 30 * 60_000;
 /**
- * How long a job id is answerable, and a finished job's result kept in memory: the
+ * How long a job id is answerable, and a finished job's result kept (in memory, and for a
+ * metered job on the ledger volume, store/replay.ts): the
  * 7-day replay window (docs/billing-event.md rule 3). Older ids read as `410 job_expired`.
  */
 export const JOB_RETENTION_MS = 7 * 24 * 3_600_000;
@@ -368,6 +372,33 @@ export function describeJob(job: FullScanJob): FullScanJobView {
     durable: job.durable === true,
     ...(withResult ? { result } : {}),
     ...(verifications && typeof verifications === 'object' ? { billing: billingSummary(verifications, claimOrderOf(result)) } : {}),
+  };
+}
+
+/** What is kept of a finished metered job: enough to answer GET as before the restart. */
+function keptJobOf(job: FullScanJob): KeptJob {
+  return {
+    jobId: job.jobId, keyId: job.keyId, createdAt: job.createdAt, estimateId: job.estimateId, idempotencyKey: job.idempotencyKey,
+    provider: job.provider, tier: job.tier, spendCapTier: job.spendCapTier, factClaims: job.factClaims, charged: job.charged,
+    factIds: job.factIds, verdicts: job.verdicts.map((v) => v ?? null), status: job.status, finishedAt: job.finishedAt,
+    ...(job.result !== undefined ? { result: job.result } : {}),
+    ...(job.refusedReason !== undefined ? { refusedReason: job.refusedReason } : {}),
+    ...(job.ledgerUnavailable === true ? { ledgerUnavailable: true } : {}),
+  };
+}
+
+/** A finished job rebuilt from what was kept. Terminal: it runs nothing and settles nothing again. */
+function jobFromKept(kept: KeptJob): FullScanJob {
+  const k = kept as KeptJob & Omit<FullScanJob, 'verdicts'> & { verdicts: Array<VerificationResult | null> };
+  return {
+    jobId: k.jobId, keyId: k.keyId, userRef: null, estimateId: k.estimateId, idempotencyKey: k.idempotencyKey,
+    createdAt: k.createdAt, provider: k.provider, tier: k.tier, spendCapTier: k.spendCapTier,
+    factClaims: k.factClaims, charged: k.charged, claims: [], text: '', factIds: k.factIds,
+    verdicts: k.verdicts.map((v) => v ?? undefined), status: k.status, controller: new AbortController(),
+    finishedAt: k.finishedAt, durable: true, metered: true,
+    ...(k.result !== undefined ? { result: k.result } : {}),
+    ...(k.refusedReason !== undefined ? { refusedReason: k.refusedReason } : {}),
+    ...(k.ledgerUnavailable === true ? { ledgerUnavailable: true } : {}),
   };
 }
 
@@ -718,6 +749,9 @@ class FullScanJobStore {
     job.claims = [];
     job.text = '';
     job.durable = this.persist(ledgerRowFor(job as FullScanJob & { status: TerminalStatus; finishedAt: string }));
+    // A metered job's verdicts and result are kept on the ledger volume for the replay
+    // window (docs/billing-event.md rule 3), so a restart does not drop what was billed.
+    if (job.metered === true) getReplayStore().keepJob(keptJobOf(job));
     const onTerminal = job.onTerminal;
     job.onTerminal = undefined;
     try {
@@ -738,6 +772,13 @@ class FullScanJobStore {
       return job.keyId === keyId ? { kind: 'job', job } : JOB_NOT_FOUND;
     }
     const createdAt = jobIdCreatedAt(jobId, now);
+    // A metered job's result kept on the volume (for its owner only) answers as the job itself.
+    const kept = createdAt !== null && now - createdAt <= JOB_RETENTION_MS ? getReplayStore().keptJob(jobId, keyId, now) : undefined;
+    if (kept) {
+      const restored = jobFromKept(kept);
+      this.jobs.set(jobId, restored);
+      return { kind: 'job', job: restored };
+    }
     const row = this.ledgerRows.get(jobId);
     if (row && row.keyId !== keyId) return JOB_NOT_FOUND;
     if (createdAt === null) return JOB_NOT_FOUND;

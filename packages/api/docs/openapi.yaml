@@ -1771,7 +1771,7 @@ paths:
       description: >
         A read changes no billing state: every verdict shown was recorded
         (billed) when it landed, and none is voided for not being read. A
-        finished job's result is kept 7 days in memory; its id answers for
+        finished metered job's result is kept 7 days on the ledger volume, across restarts; its id answers for
         7 days. Once the job has a result with verifications, the answer
         carries `billing` (BillingSummary) beside it.
       parameters:
