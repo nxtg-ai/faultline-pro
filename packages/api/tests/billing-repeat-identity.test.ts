@@ -1,0 +1,203 @@
+// Validates: the billing event (docs/billing-event.md), rule 3, on what makes a claim "the same
+// claim": a repeat is matched on the claim's text, never on the id an extraction gave it, and a
+// repeat on a route that does not serve a record is re-verified free once per claim per key.
+//
+// Real engine, real claim meter and real routes through Fastify inject. The fixture extractor
+// numbers claims c1, c2, ... in the order it returns them; `control.lead` puts sentences in front
+// on the next extraction, so the same fact comes back under a different id, as a provider's
+// re-extraction can.
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
+import type { FastifyInstance } from 'fastify';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import type { Claim, VerificationResult } from '@nxtg/faultline/types.js';
+import { ENGINE_PROVIDER, ONE_SOURCE, placeholderProviderKey } from './helpers/engine-stand-in.js';
+import { buildServer } from '../src/server.js';
+import { getKeyStore, resetKeyStore } from '../src/store/keys.js';
+import { getClaimMeter, resetClaimMeter } from '../src/store/claim-meter.js';
+import { resetRateLimiter } from '../src/store/ratelimit.js';
+import { resetUsageMeter } from '../src/store/usage.js';
+import { resetCache } from '../src/store/cache.js';
+import { resetProviderSpendLedger } from '../src/store/provider-spend.js';
+import { resetCircuitBreaker } from '../src/store/circuit-breaker.js';
+import { replayRecordsPath, resetReplayStore } from '../src/store/replay.js';
+import { resetFullScanJobStore } from '../src/store/full-scan-jobs.js';
+import { resetFullScanEstimateLimiter } from '../src/routes/full-scan.js';
+
+const control = {
+  extractCalls: 0,
+  verified: [] as string[],
+  /** Sentences the next extractions return first, before the text's own. */
+  lead: [] as string[],
+};
+
+vi.mock('@nxtg/faultline/providers/registry.js', async (importOriginal) => {
+  const { engineStandInRegistry } = await import('./helpers/engine-stand-in.js');
+  return engineStandInRegistry(await importOriginal(), () => ({
+    name: 'Identity fixture',
+    modelId: 'fixture-v1',
+    extractClaims: async (text: string): Promise<Claim[]> => {
+      control.extractCalls += 1;
+      const sentences = [...control.lead, ...text.split(/[.!?]+/).map((s) => s.trim()).filter(Boolean)];
+      return sentences.map((s, i) => ({ id: `c${i + 1}`, text: s, type: 'fact' as const, importance: 5 }));
+    },
+    verifyClaim: async (claim: Claim): Promise<VerificationResult> => {
+      control.verified.push(claim.text);
+      return { claimId: claim.id, status: 'supported', explanation: `checked ${claim.text}`, sources: ONE_SOURCE } as VerificationResult;
+    },
+    generateCritiqueAndPrompt: async () => ({ critique: '', improvedPrompt: '' }),
+  }));
+});
+
+const SERVER_KEY = 'billing-identity-server-key-0123456789';
+const ENV_KEYS = ['GEMINI_API_KEY', 'FAULTLINE_API_KEY', 'FAULTLINE_CLAIM_METER', 'FAULTLINE_CLAIM_METER_LEDGER',
+  'FAULTLINE_PROVIDER_SPEND_LEDGER', 'FAULTLINE_GROUNDING_LEDGER', 'FAULTLINE_KEY_IDEMPOTENCY_LEDGER', 'FAULTLINE_FULL_JOBS_LEDGER'];
+let saved: Record<string, string | undefined>;
+let dir: string;
+let app: FastifyInstance;
+
+beforeAll(() => { process.env.FAULTLINE_CUSTOMER_KEYS = 'on'; });
+afterAll(() => { delete process.env.FAULTLINE_CUSTOMER_KEYS; });
+
+function resetStores(): void {
+  resetClaimMeter();
+  resetReplayStore();
+  resetFullScanJobStore();
+}
+
+beforeEach(async () => {
+  saved = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
+  dir = mkdtempSync(join(tmpdir(), 'fl-billing-identity-'));
+  process.env.FAULTLINE_API_KEY = SERVER_KEY;
+  process.env.FAULTLINE_CLAIM_METER = '1';
+  process.env.GEMINI_API_KEY = placeholderProviderKey();
+  process.env.FAULTLINE_CLAIM_METER_LEDGER = join(dir, 'claim-meter.jsonl');
+  process.env.FAULTLINE_PROVIDER_SPEND_LEDGER = join(dir, 'provider-spend.jsonl');
+  process.env.FAULTLINE_GROUNDING_LEDGER = join(dir, 'grounding.jsonl');
+  process.env.FAULTLINE_KEY_IDEMPOTENCY_LEDGER = join(dir, 'key-idempotency.jsonl');
+  process.env.FAULTLINE_FULL_JOBS_LEDGER = join(dir, 'full-scan-jobs.jsonl');
+  Object.assign(control, { extractCalls: 0, verified: [], lead: [] });
+  resetStores();
+  resetKeyStore();
+  resetRateLimiter();
+  resetUsageMeter();
+  resetCache();
+  resetProviderSpendLedger();
+  resetCircuitBreaker();
+  resetFullScanEstimateLimiter();
+  app = buildServer();
+  await app.ready();
+});
+
+afterEach(async () => {
+  vi.useRealTimers();
+  await app.close();
+  for (const k of ENV_KEYS) {
+    if (saved[k] === undefined) delete process.env[k];
+    else process.env[k] = saved[k];
+  }
+  resetStores();
+  resetKeyStore();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+const THREE = 'Alpha holds true. Bravo holds true. Charlie holds true.';
+const customer = (claimCap = 100) => getKeyStore().create('customer', ['scan'], undefined, { claimCap, metered: true });
+const headers = (key: string) => ({ 'x-api-key': key, 'content-type': 'application/json' });
+
+const postScan = (key: string, text: string = THREE) =>
+  app.inject({ method: 'POST', url: '/scan', headers: headers(key), payload: { text, provider: ENGINE_PROVIDER } });
+const deep = (key: string, text: string = THREE) =>
+  app.inject({ method: 'POST', url: '/scan/deep', headers: headers(key), payload: { text, provider: ENGINE_PROVIDER } });
+
+const ledgerPath = () => process.env.FAULTLINE_CLAIM_METER_LEDGER as string;
+const ledgerLines = (): Array<Record<string, unknown>> => (existsSync(ledgerPath()) ? readFileSync(ledgerPath(), 'utf8') : '')
+  .split('\n').filter((l) => l.startsWith('{')).map((l) => JSON.parse(l) as Record<string, unknown>);
+const usageRows = (keyId: string) => ledgerLines().filter((l) => l.kind === 'usage' && l.keyId === keyId);
+const used = (keyId: string) => getClaimMeter().usageFor(keyId).used;
+type Billing = { billedClaims: number; unbilled: Array<{ claimId: string; reason: string }> };
+const alreadyBilled = (billing: Billing) => billing.unbilled.filter((u) => u.reason === 'already_billed').map((u) => u.claimId).sort();
+
+async function fullScan(key: string, text: string, idempotencyKey: string): Promise<Record<string, any>> {
+  const est = await app.inject({ method: 'POST', url: '/scan/full/estimate', headers: headers(key), payload: { text, provider: ENGINE_PROVIDER } });
+  expect(est.statusCode).toBe(200);
+  const start = await app.inject({
+    method: 'POST', url: '/scan/full', headers: { ...headers(key), 'idempotency-key': idempotencyKey }, payload: { estimateId: est.json().estimateId },
+  });
+  expect(start.statusCode).toBe(202);
+  const jobId = start.json().jobId as string;
+  for (let i = 0; i < 400; i++) {
+    const poll = await app.inject({ method: 'GET', url: `/scan/full/${jobId}`, headers: { 'x-api-key': key } });
+    const view = poll.json();
+    if (view.status !== 'queued' && view.status !== 'running') return view;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  throw new Error('the full scan did not finish');
+}
+
+describe('a repeat is matched on the claim, not on the id its extraction gave it (N3)', () => {
+  it('deep: a re-extraction that shifts the ids bills the new fact once and none of the facts already billed', async () => {
+    const key = customer();
+    const first = await deep(key.key);
+    expect(first.statusCode).toBe(200);
+    expect(usageRows(key.id).length).toBe(3);
+    // The same text, re-extracted with a new fact first: Alpha, Bravo, Charlie are now c2, c3, c4.
+    control.lead = ['Delta is a new fact'];
+    const again = await deep(key.key);
+    expect(again.statusCode).toBe(200);
+    expect(again.json().billing.billedClaims).toBe(1);
+    expect(alreadyBilled(again.json().billing)).toEqual(['c2', 'c3', 'c4']);
+    expect(usageRows(key.id).length).toBe(4);
+    expect(used(key.id)).toBe(4);
+    // The new fact's row survives a restart; its identifier is its own.
+    const identifiers = usageRows(key.id).map((r) => r.identifier);
+    expect(new Set(identifiers).size).toBe(4);
+    resetStores();
+    expect(used(key.id)).toBe(4);
+  });
+
+  it('POST /scan whose record was dropped: the re-extracted repeat bills only the new fact, under the scan it was billed under', async () => {
+    const key = customer();
+    const first = await postScan(key.key);
+    expect(first.json().billing.billedClaims).toBe(3);
+    // The record is gone (evicted or purged); the usage record still names the scan id.
+    rmSync(replayRecordsPath(), { force: true });
+    resetStores();
+    control.lead = ['Delta is a new fact'];
+    const again = await postScan(key.key);
+    expect(again.statusCode).toBe(200);
+    expect(again.json().scanId).toBe(first.json().scanId);
+    expect(again.json().billing.billedClaims).toBe(1);
+    expect(alreadyBilled(again.json().billing)).toEqual(['c2', 'c3', 'c4']);
+    expect(usageRows(key.id).length).toBe(4);
+    resetStores();
+    expect(used(key.id)).toBe(4);
+  });
+
+  it('full scan: a re-estimate that shifts the ids bills the new fact once and none of the facts already billed', async () => {
+    const key = customer();
+    const first = await fullScan(key.key, THREE, 'idem-identity-full-0001');
+    expect(first.status).toBe('done');
+    expect(usageRows(key.id).length).toBe(3);
+    control.lead = ['Delta is a new fact'];
+    const again = await fullScan(key.key, THREE, 'idem-identity-full-0002');
+    expect(again.status).toBe('done');
+    expect(usageRows(key.id).length).toBe(4);
+    // The one new row is the new fact's (c1 in the second job), not Charlie's again (c4).
+    expect(usageRows(key.id)[3].claimId).toBe('c1');
+    expect(used(key.id)).toBe(4);
+    resetStores();
+    expect(used(key.id)).toBe(4);
+  });
+
+  it('rows carry a hash of the claim, never its text, and the feed does not serve it', async () => {
+    const key = customer();
+    await deep(key.key);
+    const rows = usageRows(key.id);
+    expect(rows.every((r) => typeof r.claimKey === 'string' && /^[0-9a-f]{32}$/.test(r.claimKey as string))).toBe(true);
+    expect(readFileSync(ledgerPath(), 'utf8')).not.toContain('Alpha');
+    const feed = await app.inject({ method: 'GET', url: '/admin/usage-records?limit=10', headers: { 'x-api-key': SERVER_KEY } });
+    expect(Object.keys(feed.json().records[0])).not.toContain('claimKey');
+  });
+});

@@ -1,6 +1,6 @@
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync, truncateSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { isBillableVerdict, MAX_CLAIM_ID_LENGTH, VERDICT_STATUSES, type VerdictStatus } from '@nxtg/faultline/lib/verdict-guard.js';
 import { currentMonth } from './provider-spend.js';
 
@@ -155,7 +155,24 @@ export interface CommittedClaim {
   claimId: string;
   verdict: string;
   provider: string;
+  /** The claim's stable identity (claimKeyOf its text). Without it, the claim id stands in. */
+  claimKey?: string;
 }
+
+/**
+ * A claim's stable identity: a hash of its normalised text (Unicode NFKC, lower
+ * case, whitespace collapsed, trailing punctuation and quotes dropped). An
+ * extraction id (`c1`, `c2`) names a position in one extraction, and a
+ * re-extraction can give the same fact another id or another fact the same id,
+ * so a repeat is matched on this instead (N3). Only the hash is ever written.
+ */
+export function claimKeyOf(text: string): string {
+  const normalised = text.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim().replace(/[\s.!?;:,"'’”)\]]+$/u, '');
+  return createHash('sha256').update(normalised, 'utf8').digest('hex').slice(0, 32);
+}
+
+/** The identity a repeat is matched on: the claim's key, or for a row written before keys, its claim id. */
+const claimIdentity = (claimKey: string | undefined, claimId: string): string => claimKey ?? `id:${claimId}`;
 
 /** One key's committed claims in one period, voids subtracted. */
 export interface ClaimUsage {
@@ -282,6 +299,12 @@ export interface ScanCommit {
   claims: CommittedClaim[];
   /** The replay key of the request these claims answer (store/replay.ts), written on each row. */
   replay?: string;
+  /**
+   * Filled by the commit: the claim ids of this scan that got no row because the
+   * same claim (claimKeyOf) was already billed for this request within the window.
+   * The route reports them `already_billed`.
+   */
+  billedBefore?: string[];
 }
 
 /** How long a request's first scan id answers a repeat of it (docs/billing-event.md rule 3). */
@@ -294,8 +317,8 @@ export interface ReplayRecord {
   since: number;
 }
 
-/** A row as written: the record plus the replay key, when it has one. */
-type RowFields = Omit<UsageRecord, 'seq'> & { replay?: string };
+/** A row as written: the record plus the replay key and the claim's key, when it has them. */
+type RowFields = Omit<UsageRecord, 'seq'> & { replay?: string; claimKey?: string };
 
 /** Fleet totals for one period (admin GET /usage). */
 export interface ClaimMeterTotals {
@@ -501,6 +524,8 @@ interface LedgerRead {
   rows: UsageRecord[];
   /** The replay key of each accepted row that has one, by row identifier. */
   replays: Map<string, string>;
+  /** The claim key (claimKeyOf) of each accepted usage row that has one, by row identifier. */
+  claimKeys: Map<string, string>;
 }
 
 /**
@@ -546,6 +571,7 @@ function readLedger(path: string): LedgerRead {
   const taken = new Set<string>();
   const rows: UsageRecord[] = [];
   const replays = new Map<string, string>();
+  const claimKeys = new Map<string, string>();
   for (const v of values) {
     if (!counts(v.frame)) continue;
     if (v.kind === 'header') {
@@ -558,8 +584,9 @@ function readLedger(path: string): LedgerRead {
     lastSeq = row.seq;
     rows.push(row);
     if (row.kind === 'usage' && isString(v.replay)) replays.set(row.identifier, v.replay);
+    if (row.kind === 'usage' && isString(v.claimKey)) claimKeys.set(row.identifier, v.claimKey);
   }
-  return { ledgerId, rows, replays };
+  return { ledgerId, rows, replays, claimKeys };
 }
 
 /** Log a count of refused claims. Never the ids themselves. */
@@ -585,6 +612,8 @@ export class ClaimMeter {
   private admissionClosed = false;
   /** Replay key → the scan id its request was first billed under (see REPLAY). */
   private replays = new Map<string, ReplayRecord>();
+  /** Replay key → the claims (claimIdentity) billed for it in its current window. */
+  private replayClaims = new Map<string, Set<string>>();
   /** Set when a failed frame could not be cut back: nothing is reserved or committed until it is repaired. */
   private fence: { frames: string[]; sizeBefore: number | null; lineBroken: boolean } | null = null;
 
@@ -597,7 +626,7 @@ export class ClaimMeter {
     this.hydrated = true;
     const read = readLedger(claimMeterLedgerPath());
     this.ledgerId = read.ledgerId;
-    for (const row of read.rows) this.index(row, read.replays.get(row.identifier));
+    for (const row of read.rows) this.index(row, read.replays.get(row.identifier), read.claimKeys.get(row.identifier));
     this.repairBootTail();
   }
 
@@ -622,12 +651,12 @@ export class ClaimMeter {
   }
 
   /** Count a row into memory. */
-  private index(row: UsageRecord, replay?: string): void {
+  private index(row: UsageRecord, replay?: string, claimKey?: string): void {
     this.records.push(row);
     this.byIdentifier.set(row.identifier, row);
     this.lastSeq = row.seq;
     if (row.kind === 'usage') {
-      if (replay !== undefined) this.noteReplay(replay, row);
+      if (replay !== undefined) this.noteReplay(replay, row, claimKey);
       this.count(row.period, row.keyId, row.verdict, 1);
       const scanKey = usageKey(row.keyId, row.scanId);
       const list = this.usageByScan.get(scanKey) ?? [];
@@ -641,16 +670,21 @@ export class ClaimMeter {
   }
 
   /**
-   * Remember the scan id a replayable request was billed under. A row under the
-   * same scan id keeps the window's start; a later scan id for the same request
-   * (a repeat after the window closed) replaces it.
+   * Remember the scan id a replayable request was billed under, and which claims
+   * (claimIdentity) it billed in its window. A row inside the window keeps the
+   * window's start and scan id, whatever scan id the row itself is under (a new
+   * fact whose extraction id was taken goes under another one); the first row
+   * after the window closed opens a new window.
    */
-  private noteReplay(replay: string, row: UsageRecord): void {
+  private noteReplay(replay: string, row: UsageRecord, claimKey?: string): void {
     const held = this.replays.get(replay);
-    if (held && held.scanId === row.scanId) return;
     const ts = Date.parse(row.ts);
-    if (held && Number.isFinite(ts) && ts < held.since) return;
-    this.replays.set(replay, { keyId: row.keyId, scanId: row.scanId, since: Number.isFinite(ts) ? ts : 0 });
+    const inWindow = held !== undefined && (held.scanId === row.scanId || !Number.isFinite(ts) || ts - held.since < REPLAY_WINDOW_MS);
+    if (!inWindow) {
+      this.replays.set(replay, { keyId: row.keyId, scanId: row.scanId, since: Number.isFinite(ts) ? ts : 0 });
+      this.replayClaims.set(replay, new Set());
+    }
+    this.replayClaims.get(replay)?.add(claimIdentity(claimKey, row.claimId));
   }
 
   private count(period: string, keyId: string, verdict: string, delta: number): void {
@@ -744,7 +778,7 @@ export class ClaimMeter {
     ];
     if (!this.writeLines(lines, frame)) return false;
     if (header) this.ledgerId = header.ledgerId;
-    for (const { replay, ...row } of written) this.index(row, replay);
+    for (const { replay, claimKey, ...row } of written) this.index(row, replay, claimKey);
     return true;
   }
 
@@ -847,23 +881,52 @@ export class ClaimMeter {
     let refused = 0;
     // BILLING DEDUP (docs/billing-event.md rule 3, every route): rows of a request
     // that was billed within the window go under the scan id it was billed under,
-    // so a claim it already billed gets no second row. Also within this commit.
+    // and a claim it already billed gets no second row. "The same claim" is its
+    // stable identity (claimKeyOf its text, N3), never its extraction id: a fact
+    // re-extracted under another id is still billed, and a new fact that got an id
+    // already used under that scan id is billed under a scan id of its own. Also
+    // across the scans of this commit.
     const billedUnder = new Map<string, string>();
+    const pending = new Map<string, Set<string>>();
     for (const commit of scans) {
       const { claims, replay } = commit;
+      commit.billedBefore = [];
       let scanId = commit.scanId;
+      let known: Set<string> | undefined;
       if (replay !== undefined) {
         const recorded = billedUnder.get(replay) ?? this.replayRecord(keyId, replay, now)?.scanId;
-        if (recorded !== undefined) scanId = recorded;
-        else billedUnder.set(replay, scanId);
+        if (recorded !== undefined) {
+          scanId = recorded;
+          known = this.replayClaims.get(replay);
+        } else {
+          billedUnder.set(replay, scanId);
+        }
       }
+      const earlier = replay !== undefined ? pending.get(replay) : undefined;
+      const added: string[] = [];
       for (const claim of claims) {
         if (!VERDICTS.has(claim.verdict)) continue;
-        if (!UUID_PATTERN.test(scanId) || claim.claimId.length === 0 || claim.claimId.length > MAX_CLAIM_ID_LENGTH) {
+        if (replay !== undefined) {
+          const identity = claimIdentity(claim.claimKey, claim.claimId);
+          // A row written before claims had keys is matched on its claim id, as it was billed.
+          const billed = (set: Set<string> | undefined) => set !== undefined && (set.has(identity) || set.has(`id:${claim.claimId}`));
+          if (billed(known) || billed(earlier)) {
+            commit.billedBefore.push(claim.claimId);
+            continue;
+          }
+          added.push(identity);
+        }
+        let rowScanId = scanId;
+        let identifier = claimIdentifier(rowScanId, claim.claimId);
+        if (replay !== undefined && (this.byIdentifier.has(identifier) || seen.has(identifier))) {
+          // A different fact under an id the request's scan id already used: its own scan id.
+          rowScanId = commit.scanId !== scanId && !this.byIdentifier.has(claimIdentifier(commit.scanId, claim.claimId)) ? commit.scanId : randomUUID();
+          identifier = claimIdentifier(rowScanId, claim.claimId);
+        }
+        if (!UUID_PATTERN.test(rowScanId) || claim.claimId.length === 0 || claim.claimId.length > MAX_CLAIM_ID_LENGTH) {
           refused += 1;
           continue;
         }
-        const identifier = claimIdentifier(scanId, claim.claimId);
         if (this.byIdentifier.has(identifier) || seen.has(identifier)) continue;
         seen.add(identifier);
         rows.push({
@@ -872,13 +935,19 @@ export class ClaimMeter {
           kind: 'usage',
           keyId,
           stripeCustomerId,
-          scanId,
+          scanId: rowScanId,
           claimId: claim.claimId,
           verdict: claim.verdict as VerdictStatus,
           provider: claim.provider,
           identifier,
           ...(replay !== undefined ? { replay } : {}),
+          ...(claim.claimKey !== undefined ? { claimKey: claim.claimKey } : {}),
         });
+      }
+      if (replay !== undefined) {
+        const set = pending.get(replay) ?? new Set<string>();
+        for (const identity of added) set.add(identity);
+        pending.set(replay, set);
       }
     }
     if (refused > 0) {

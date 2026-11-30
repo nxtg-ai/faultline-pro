@@ -199,7 +199,7 @@ async function streamScan(request: FastifyRequest, reply: FastifyReply, input: S
         // Billed before it is sent: a verdict whose usage row cannot be written is never
         // sent, and the throw ends the scan with a ledger_unavailable error event (H9).
         try {
-          commitStreamedClaim(request, meterScanId, claim.id, verdict, provider);
+          commitStreamedClaim(request, meterScanId, claim.id, verdict, provider, claim.text);
         } catch (err) {
           ledgerFailed = true;
           throw err;

@@ -19,6 +19,7 @@ import { getKeyStore, type ApiKey } from '../store/keys.js';
 import { getOrgStore } from '../store/orgs.js';
 import { MEASUREMENT_KEY_ID } from '../plugins/auth.js';
 import {
+  claimKeyOf,
   getClaimMeter,
   isClaimMeterEnabled,
   type ClaimCapRefusal,
@@ -163,19 +164,28 @@ export function committedClaim(
   claimId: string,
   verification: Partial<VerificationResult> | undefined,
   fallbackProvider: string,
+  /** The claim's text: its stable identity for repeats (claimKeyOf). Never written. */
+  claimText?: string,
 ): CommittedClaim | null {
   if (!isBillableVerdict(verification)) return null;
   const provider = verification?.provenance?.provider ?? fallbackProvider;
-  return { claimId, verdict: String(verification?.status), provider };
+  return { claimId, verdict: String(verification?.status), provider, ...(typeof claimText === 'string' ? { claimKey: claimKeyOf(claimText) } : {}) };
 }
 
-/** The billable claims of a scan result (`verifications` keyed by claim id). */
+/** The billable claims of a scan result (`verifications` keyed by claim id; each claim's text from `claims`). */
 export function billableClaims(result: unknown, fallbackProvider: string): CommittedClaim[] {
   const verifications = (result as { verifications?: unknown } | null)?.verifications;
   if (!verifications || typeof verifications !== 'object') return [];
+  const texts = new Map<string, string>();
+  const listed = (result as { claims?: unknown } | null)?.claims;
+  if (Array.isArray(listed)) {
+    for (const c of listed as Array<{ id?: unknown; text?: unknown }>) {
+      if (typeof c?.id === 'string' && typeof c.text === 'string') texts.set(c.id, c.text);
+    }
+  }
   const claims: CommittedClaim[] = [];
   for (const [claimId, verification] of Object.entries(verifications as Record<string, Partial<VerificationResult>>)) {
-    const claim = committedClaim(claimId, verification, fallbackProvider);
+    const claim = committedClaim(claimId, verification, fallbackProvider, texts.get(claimId));
     if (claim) claims.push(claim);
   }
   return claims;

@@ -283,7 +283,9 @@ export function billableFactClaims(estimate: { factClaims: number; claims?: Clai
  * Throws ClaimLedgerUnavailableError when the row cannot be written.
  */
 function commitJobVerdict(reservation: ClaimReservation, job: FullScanJob, index: number, verdict: VerificationResult, replay?: string): void {
-  const claim = committedClaim(job.factIds[index] ?? verdict.claimId, verdict, job.provider);
+  const claimId = job.factIds[index] ?? verdict.claimId;
+  // The claim's text is its identity for repeats (N3): a re-estimate can give the same fact another id.
+  const claim = committedClaim(claimId, verdict, job.provider, job.claims.find((c) => c.id === claimId)?.text);
   if (claim) reservation.commitScans([{ scanId: jobRecordScanId(job.jobId), claims: [claim], ...(replay !== undefined ? { replay } : {}) }]);
 }
 
