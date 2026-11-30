@@ -1,5 +1,5 @@
 import { abstainScanWithoutSource, abstainWithoutSource, billingSummary, claimOrderOf, guardVerdict, isBillableVerdict, type BillingSummary } from '@nxtg/faultline/lib/verdict-guard.js';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { ApiErrorReason, Claim, VerificationResult } from '@nxtg/faultline/types.js';
@@ -13,6 +13,7 @@ import type { ManagedScanCostEvent } from './costs.js';
 import { PROVIDER_BUDGET_EXHAUSTED, providerBudgetRefuses } from '../plugins/provider-spend-cap.js';
 import { registerAcceptedWork } from '../lib/payer-binding.js';
 import { isClaimLedgerUnavailable } from './claim-meter.js';
+import { appendOnFreshLine, fsTruncate, readCompleteLines, repairFragmentTail, type LedgerAppend, type LedgerTruncate } from './jsonl-tail.js';
 
 /**
  * full-scan-jobs.ts — estimates, jobs, the run queue and the terminal-job ledger
@@ -41,6 +42,13 @@ import { isClaimLedgerUnavailable } from './claim-meter.js';
  * (`kind: 'served'`, job id, key id, claim ids, time) before the response is
  * sent. A restart keeps them, so a job that reads job_lost, or a finished job
  * whose result is gone, voids only the claims its owner was never shown.
+ *
+ * TAIL RULE (N1, jsonl-tail.ts, shared with the claim meter). A line counts only
+ * once its newline landed: hydration reads complete lines only, so a mark torn
+ * short of its newline is never read as shown and its claim stays voidable. A
+ * failed append is cut back (or, failing that, the next append spoils the fragment
+ * with '#\n'), and on boot a fragment an earlier process left is cut back before
+ * anything is written, so no later append ever completes a torn mark.
  *
  * Units: a fact claim is SERVED when its verdict is billable (isBillableVerdict:
  * supported, contradicted or mixed, with at least one source, a retriever the
@@ -537,7 +545,6 @@ class FullScanRunQueue {
 }
 
 /** How the ledger is appended. Tests swap it to model a nearly full disk. */
-type LedgerAppend = (path: string, data: string) => void;
 const fsAppend: LedgerAppend = (path, data) => appendFileSync(path, data);
 let appendLedger: LedgerAppend = fsAppend;
 
@@ -548,6 +555,14 @@ let appendLedger: LedgerAppend = fsAppend;
  */
 export function setFullScanLedgerAppendForTests(fn: LedgerAppend | null): void {
   appendLedger = fn ?? fsAppend;
+}
+
+/** How the ledger is cut back after a failed append. Tests swap it to model a truncate that fails. */
+let truncateLedger: LedgerTruncate = fsTruncate;
+
+/** Tests only: replace the ledger truncate (null restores the filesystem one). */
+export function setFullScanLedgerTruncateForTests(fn: LedgerTruncate | null): void {
+  truncateLedger = fn ?? fsTruncate;
 }
 
 /** Size of the probe row that must reach the disk before admission reopens. */
@@ -593,6 +608,8 @@ class FullScanJobStore {
   /** (keyId, jobId) → claim ids whose verdicts were returned to the owner (served marks on disk). */
   private served = new Map<string, Set<string>>();
   private writeFailures = 0;
+  /** Set when a failed append could not be cut back: the next append spoils the fragment first (jsonl-tail.ts). */
+  private lineBroken = false;
   private lastPrune = 0;
   private pruneTimer: ReturnType<typeof setInterval> | null = null;
   private readonly queue = new FullScanRunQueue(
@@ -798,9 +815,9 @@ class FullScanJobStore {
     const fresh = [...new Set(claimIds)].filter((id) => !marked.has(id));
     if (fresh.length === 0) return true;
     const row: FullScanServedRow = { kind: 'served', jobId: job.jobId, keyId: job.keyId, claimIds: fresh, servedAt: now.toISOString() };
-    // Led by a newline: a mark that reports success parses after a restart whatever precedes
-    // it (a failed attempt's fragment, retried here, or an earlier append's). Blank lines are skipped.
-    if (!this.append('\n' + JSON.stringify(row) + '\n')) return false;
+    // The shared tail rule (jsonl-tail.ts): a failed attempt is cut back or spoiled, never
+    // completed by a later append, so a mark counts only when its own newline landed.
+    if (!this.append(JSON.stringify(row) + '\n')) return false;
     for (const id of fresh) marked.add(id);
     this.served.set(key, marked);
     return true;
@@ -844,16 +861,8 @@ class FullScanJobStore {
 
   /** Append one line, retrying once. A failure is counted and opens the breaker. */
   private append(line: string): boolean {
-    const path = fullScanLedgerPath();
     for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const dir = dirname(path);
-        if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-        appendLedger(path, line);
-        return true;
-      } catch {
-        // retry once, then count it
-      }
+      if (this.appendOnce(line)) return true;
     }
     this.writeFailures += 1;
     this.breakerOpen = true;
@@ -861,22 +870,35 @@ class FullScanJobStore {
   }
 
   /**
+   * One append under the shared tail rule (jsonl-tail.ts): after a broken line the
+   * fragment is spoiled first; a failed append is cut back, or leaves the ledger
+   * line broken. True when every byte reached the file.
+   */
+  private appendOnce(data: string): boolean {
+    const path = fullScanLedgerPath();
+    try {
+      const dir = dirname(path);
+      if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+    } catch {
+      return false;
+    }
+    const result = appendOnFreshLine(path, data, this.lineBroken, appendLedger, truncateLedger);
+    this.lineBroken = result.lineBroken;
+    return result.ok;
+  }
+
+  /**
    * Reload terminal rows from the last REFUND_WINDOW_DAYS. GET answers only those
    * under JOB_RETENTION_MS (older ids read as job_expired); the rest feed the
-   * refund-rate report. Unparseable rows are skipped.
+   * refund-rate report. Unparseable rows are skipped. Only newline-terminated lines
+   * are read (N1): a fragment a failed append left is never a row or a served mark.
+   * Then, before anything is written, that fragment is cut back to the last
+   * complete line, or the ledger starts line broken (jsonl-tail.ts).
    */
   private hydrate(now: number): void {
     const path = fullScanLedgerPath();
-    let raw: string;
-    try {
-      // A regular file only: a device such as /dev/full reads forever.
-      if (!existsSync(path) || !statSync(path).isFile()) return;
-      raw = readFileSync(path, 'utf8');
-    } catch {
-      return;
-    }
     const horizon = now - REFUND_WINDOW_DAYS * 86_400_000;
-    for (const line of raw.split('\n')) {
+    for (const line of readCompleteLines(path)) {
       if (line.trim() === '') continue;
       const mark = parseServedRow(line);
       if (mark) {
@@ -888,6 +910,7 @@ class FullScanJobStore {
       this.ledgerRows.set(row.jobId, row);
       this.indexReplay(row, now);
     }
+    this.lineBroken = repairFragmentTail(path, truncateLedger);
   }
 
   /** Keep a reloaded served mark while its job id is answerable. */
@@ -924,18 +947,9 @@ class FullScanJobStore {
    *   probe row has no job id, so hydrate skips it.
    */
   ledgerWritable(): boolean {
-    const path = fullScanLedgerPath();
     const payload = this.breakerOpen ? probeRow() : '\n';
-    try {
-      const dir = dirname(path);
-      if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-      appendLedger(path, payload);
-      this.breakerOpen = false;
-      return true;
-    } catch {
-      this.breakerOpen = true;
-      return false;
-    }
+    this.breakerOpen = !this.appendOnce(payload);
+    return !this.breakerOpen;
   }
 
   /** True while new jobs are refused after a failed ledger write. */

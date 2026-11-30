@@ -24,7 +24,7 @@ import { cacheCaller } from '../src/lib/cache-caller.js';
 import { resolveVerifyPolicy } from '../src/plugins/verify-cap.js';
 import { resetProviderSpendLedger } from '../src/store/provider-spend.js';
 import { resetCircuitBreaker } from '../src/store/circuit-breaker.js';
-import { describeJob, getFullScanJobStore, resetFullScanJobStore, setFullScanLedgerAppendForTests, type FullScanJob } from '../src/store/full-scan-jobs.js';
+import { describeJob, getFullScanJobStore, resetFullScanJobStore, setFullScanLedgerAppendForTests, setFullScanLedgerTruncateForTests, type FullScanJob } from '../src/store/full-scan-jobs.js';
 import { resetFullScanEstimateLimiter } from '../src/routes/full-scan.js';
 import { getJobScheduler, getJobStore, resetJobStore, resetJobScheduler } from '../src/store/jobs.js';
 import { getScanQueue, resetScanQueue } from '../src/store/scan-queue.js';
@@ -117,6 +117,7 @@ afterEach(async () => {
   control.gate = null;
   control.rewriteHours = false;
   setFullScanLedgerAppendForTests(null);
+  setFullScanLedgerTruncateForTests(null);
   await app.close();
   resetFullScanJobStore();
   resetJobStore();
@@ -1525,6 +1526,155 @@ describe('voids: a full-scan result its owner can never see', () => {
       expect(lost.json()).toEqual({ error: 'job_lost' });
       expect(voidRows()).toEqual([]);
       expect(usage(key.id).used).toBe(1);
+      await settle(job, openB);
+    });
+
+    /** The append lands every byte but the trailing newline, then reports an error. */
+    function tornAppend(path: string, data: string): never {
+      appendFileSync(path, data.slice(0, -1));
+      throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+    }
+    /** The defect's sequence: the first attempt lands the whole mark but its newline and throws; the retry writes nothing. */
+    function tornOnceThenFull(path: string, data: string): never {
+      setFullScanLedgerAppendForTests(() => { throw new Error('disk full'); });
+      tornAppend(path, data);
+    }
+    const fullScanLedger = () => process.env.FAULTLINE_FULL_JOBS_LEDGER as string;
+
+    it('a mark torn one byte short of its newline is never read back as shown: the restart voids the claim (N1 tail rule)', async () => {
+      const key = customer(100);
+      const openB = gate('c2');
+      const jobId = await startJob(key, 2, 'idem-served-0006');
+      await until(() => usage(key.id).used === 1, 'claim A to commit');
+      setFullScanLedgerAppendForTests(tornOnceThenFull);
+      const refused = await get(`/scan/full/${jobId}`, key.key);
+      expect([refused.statusCode, refused.json()]).toEqual([503, { error: 'ledger_unavailable' }]);
+      expect(refused.body).not.toContain('"verdict"');
+      setFullScanLedgerAppendForTests(null);
+      // The torn bytes were cut back: the ledger ends on a complete line and holds no mark.
+      const ledger = readFileSync(fullScanLedger(), 'utf8');
+      expect(ledger.endsWith('\n')).toBe(true);
+      expect(ledger).not.toContain('"kind":"served"');
+      const job = runningJob(jobId, key.id);
+      restart();
+      const lost = await get(`/scan/full/${jobId}`, key.key);
+      expect(lost.json()).toEqual({ error: 'job_lost' });
+      expect(voidedClaims()).toEqual(['c1']);
+      expect(usage(key.id).used).toBe(0);
+      await settle(job, openB);
+    });
+
+    it('a later append after a torn mark does not complete it: the claim stays voidable, in-process and across a restart', async () => {
+      const key = customer(100);
+      const openB = gate('c2'); // claim c2 of every job below waits on it
+      const jobId = await startJob(key, 2, 'idem-served-0007');
+      await until(() => usage(key.id).used === 1, 'claim A to commit');
+      // Both attempts tear one byte short of the newline.
+      setFullScanLedgerAppendForTests(tornAppend);
+      expect((await get(`/scan/full/${jobId}`, key.key)).statusCode).toBe(503);
+      setFullScanLedgerAppendForTests(null);
+      // Each torn attempt was cut back before the next: neither copy of the mark is on disk.
+      expect(readFileSync(fullScanLedger(), 'utf8')).not.toContain('"kind":"served"');
+      const job = runningJob(jobId, key.id);
+      // In-process: another key's claims are shown, so its mark is appended after the torn one.
+      const second = customer(100);
+      const secondId = await startJob(second, 3, 'idem-served-0008');
+      await until(() => usage(second.id).used === 2, 'the second job\'s claims c1 and c3 to commit');
+      const secondSeen = await get(`/scan/full/${secondId}`, second.key);
+      expect(secondSeen.statusCode).toBe(200);
+      expect(shown(secondSeen.json()).sort()).toEqual(['c1', 'c3']);
+      const secondJob = runningJob(secondId, second.id);
+      restart();
+      // Across a restart: a third key's mark is appended to the reloaded file.
+      const third = customer(100);
+      const thirdId = await startJob(third, 2, 'idem-served-0009');
+      await until(() => usage(third.id).used === 1, 'the third job\'s claim c1 to commit');
+      const thirdSeen = await get(`/scan/full/${thirdId}`, third.key);
+      expect(thirdSeen.statusCode).toBe(200);
+      expect(shown(thirdSeen.json())).toEqual(['c1']);
+      const thirdJob = runningJob(thirdId, third.id);
+      restart();
+      expect((await get(`/scan/full/${jobId}`, key.key)).json()).toEqual({ error: 'job_lost' });
+      expect(voidRows().map((r) => [r.keyId, r.claimId])).toEqual([[key.id, 'c1']]);
+      expect(usage(key.id).used).toBe(0);
+      // The marks appended after the torn one still read back: those jobs void nothing.
+      expect((await get(`/scan/full/${secondId}`, second.key)).json()).toEqual({ error: 'job_lost' });
+      expect((await get(`/scan/full/${thirdId}`, third.key)).json()).toEqual({ error: 'job_lost' });
+      expect(voidRows().length).toBe(1);
+      expect([usage(second.id).used, usage(third.id).used]).toEqual([2, 1]);
+      await settle(job, openB);
+      await settle(secondJob);
+      await settle(thirdJob);
+    });
+
+    it('a torn mark that cannot be cut back is spoiled, never completed: in-process, on boot and after the restart', async () => {
+      const key = customer(100);
+      const openB = gate('c2'); // claim c2 of every job below waits on it
+      const jobId = await startJob(key, 2, 'idem-served-0010');
+      const second = customer(100);
+      const secondId = await startJob(second, 2, 'idem-served-0011');
+      await until(() => usage(key.id).used === 1 && usage(second.id).used === 1, 'both jobs\' claim c1 to commit');
+      setFullScanLedgerTruncateForTests(() => { throw Object.assign(new Error('read-only file system'), { code: 'EROFS' }); });
+      setFullScanLedgerAppendForTests(tornOnceThenFull);
+      expect((await get(`/scan/full/${jobId}`, key.key)).statusCode).toBe(503);
+      setFullScanLedgerAppendForTests(null);
+      // The torn bytes are still on disk: the file ends mid-line.
+      expect(readFileSync(fullScanLedger(), 'utf8').endsWith('\n')).toBe(false);
+      const job = runningJob(jobId, key.id);
+      // In-process: the second job's mark is the very next append after the fragment it cannot cut back.
+      expect(shown((await get(`/scan/full/${secondId}`, second.key)).json())).toEqual(['c1']);
+      const secondJob = runningJob(secondId, second.id);
+      restart();
+      expect((await get(`/scan/full/${jobId}`, key.key)).json()).toEqual({ error: 'job_lost' });
+      expect(voidRows().map((r) => [r.keyId, r.claimId])).toEqual([[key.id, 'c1']]);
+      expect((await get(`/scan/full/${secondId}`, second.key)).json()).toEqual({ error: 'job_lost' });
+      expect(voidRows().length).toBe(1);
+      // On boot: a fragment the restart cannot cut back is spoiled by the next append.
+      const third = customer(100);
+      const thirdId = await startJob(third, 2, 'idem-served-0012');
+      await until(() => usage(third.id).used === 1, 'the third job\'s claim c1 to commit');
+      setFullScanLedgerAppendForTests(tornOnceThenFull);
+      expect((await get(`/scan/full/${thirdId}`, third.key)).statusCode).toBe(503);
+      setFullScanLedgerAppendForTests(null);
+      expect(readFileSync(fullScanLedger(), 'utf8').endsWith('\n')).toBe(false);
+      const thirdJob = runningJob(thirdId, third.id);
+      // The restart cannot cut the fragment back; the next append (the fourth job's admission newline) must not end it.
+      restart();
+      const fourth = customer(100);
+      const fourthId = await startJob(fourth, 2, 'idem-served-0013');
+      await until(() => usage(fourth.id).used === 1, 'the fourth job\'s claim c1 to commit');
+      expect(shown((await get(`/scan/full/${fourthId}`, fourth.key)).json())).toEqual(['c1']);
+      const fourthJob = runningJob(fourthId, fourth.id);
+      setFullScanLedgerTruncateForTests(null);
+      restart();
+      expect((await get(`/scan/full/${thirdId}`, third.key)).json()).toEqual({ error: 'job_lost' });
+      expect((await get(`/scan/full/${fourthId}`, fourth.key)).json()).toEqual({ error: 'job_lost' });
+      expect(voidRows().map((r) => [r.keyId, r.claimId])).toEqual([[key.id, 'c1'], [third.id, 'c1']]);
+      expect([usage(key.id).used, usage(second.id).used, usage(third.id).used, usage(fourth.id).used]).toEqual([0, 1, 0, 1]);
+      await settle(job, openB);
+      await settle(secondJob);
+      await settle(thirdJob);
+      await settle(fourthJob);
+    });
+
+    it('on boot a fragment an earlier process left is cut back to the last complete line', async () => {
+      const key = customer(100);
+      const openB = gate('c2');
+      const jobId = await startJob(key, 2, 'idem-served-0014');
+      await until(() => usage(key.id).used === 1, 'claim A to commit');
+      setFullScanLedgerTruncateForTests(() => { throw new Error('EIO'); });
+      setFullScanLedgerAppendForTests(tornOnceThenFull);
+      expect((await get(`/scan/full/${jobId}`, key.key)).statusCode).toBe(503);
+      setFullScanLedgerAppendForTests(null);
+      setFullScanLedgerTruncateForTests(null);
+      const torn = readFileSync(fullScanLedger(), 'utf8');
+      expect(torn.endsWith('\n')).toBe(false);
+      const job = runningJob(jobId, key.id);
+      restart();
+      // The restart's first read builds the store: the fragment is gone before anything is written.
+      expect((await get(`/scan/full/${jobId}`, key.key)).json()).toEqual({ error: 'job_lost' });
+      expect(readFileSync(fullScanLedger(), 'utf8')).toBe(torn.slice(0, torn.lastIndexOf('\n') + 1));
+      expect(voidRows().map((r) => [r.keyId, r.claimId])).toEqual([[key.id, 'c1']]);
       await settle(job, openB);
     });
 

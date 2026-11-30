@@ -1,8 +1,11 @@
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync, truncateSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { isBillableVerdict, MAX_CLAIM_ID_LENGTH, VERDICT_STATUSES, type VerdictStatus } from '@nxtg/faultline/lib/verdict-guard.js';
 import { currentMonth } from './provider-spend.js';
+import {
+  appendOnFreshLine, cutBack as cutBackTo, fsTruncate, readCompleteLines, readRegularFile, scanLines, type LedgerTruncate,
+} from './jsonl-tail.js';
 
 /**
  * claim-meter.ts — the append-only usage record and the per-key monthly claim cap.
@@ -300,20 +303,7 @@ function probeRow(): string {
   return head.replace('"pad":""', `"pad":"${'0'.repeat(Math.max(0, LEDGER_PROBE_BYTES - head.length))}"`);
 }
 
-/** The size of `path` when it is a regular file, else null (missing, or a device). */
-function regularFileSize(path: string): number | null {
-  try {
-    if (!existsSync(path)) return 0;
-    const stat = statSync(path);
-    return stat.isFile() ? stat.size : null;
-  } catch {
-    return null;
-  }
-}
-
 /** How the ledger is cut back. Tests swap it to model a truncate that fails. */
-type LedgerTruncate = (path: string, size: number) => void;
-const fsTruncate: LedgerTruncate = (path, size) => truncateSync(path, size);
 let truncateLedger: LedgerTruncate = fsTruncate;
 
 /** Tests only: replace the ledger truncate (null restores the filesystem one). */
@@ -321,71 +311,8 @@ export function setClaimMeterTruncateForTests(fn: LedgerTruncate | null): void {
   truncateLedger = fn ?? fsTruncate;
 }
 
-/** Cut a regular file back to `size` after a failed append. True when the file is `size` bytes again. */
-function cutBack(path: string, size: number | null): boolean {
-  if (size === null) return false;
-  try {
-    if (existsSync(path) && statSync(path).size > size) truncateLedger(path, size);
-    return regularFileSize(path) === size;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * The file's newline-terminated lines. Bytes after the last newline are a
- * fragment of a write that did not finish, never a line: a commit marker counts
- * only once its newline landed (N1).
- */
-function readLines(path: string): string[] {
-  try {
-    // A regular file only: a device such as /dev/full reads forever.
-    if (!existsSync(path) || !statSync(path).isFile()) return [];
-    const lines = readFileSync(path, 'utf8').split('\n');
-    lines.pop();
-    return lines;
-  } catch {
-    return [];
-  }
-}
-
-/**
- * True when the file is exactly `sizeBefore` bytes followed by `data`: an append
- * that reported an error landed every byte (the last one a newline). Any read
- * error, a size that differs or a byte that differs is false.
- */
-function landedInFull(path: string, sizeBefore: number | null, data: string): boolean {
-  if (sizeBefore === null) return false;
-  const expected = Buffer.from(data, 'utf8');
-  let fd: number | null = null;
-  try {
-    if (regularFileSize(path) !== sizeBefore + expected.length) return false;
-    fd = openSync(path, 'r');
-    const actual = Buffer.alloc(expected.length);
-    return readSync(fd, actual, 0, expected.length, sizeBefore) === expected.length && actual.equals(expected);
-  } catch {
-    return false;
-  } finally {
-    if (fd !== null) closeSync(fd);
-  }
-}
-
-/** True when the file is empty or its last byte is a newline (the next append starts a fresh line). */
-function endsOnLineBreak(path: string): boolean {
-  let fd: number | null = null;
-  try {
-    const size = regularFileSize(path);
-    if (size === null) return false;
-    if (size === 0) return true;
-    fd = openSync(path, 'r');
-    const last = Buffer.alloc(1);
-    return readSync(fd, last, 0, 1, size - 1) === 1 && last[0] === 0x0a;
-  } catch {
-    return false;
-  } finally {
-    if (fd !== null) closeSync(fd);
-  }
-}
+/** Cut the ledger back to `size` after a failed append (the shared tail rule, jsonl-tail.ts). */
+const cutBack = (path: string, size: number | null): boolean => cutBackTo(path, size, truncateLedger);
 
 /** The end of the file a restart may append after, and the frames left open past it. */
 interface LedgerTail {
@@ -416,22 +343,12 @@ function parseObject(text: string): Record<string, unknown> | null {
  * file is already never read as rows, and the rows after it are kept.
  */
 function inspectTail(path: string): LedgerTail | null {
-  let buf: Buffer;
-  try {
-    if (!existsSync(path) || !statSync(path).isFile()) return null;
-    buf = readFileSync(path);
-  } catch {
-    return null;
-  }
-  const lines: Array<{ start: number; text: string; value: Record<string, unknown> | null }> = [];
-  let start = 0;
-  for (let i = 0; i < buf.length; i++) {
-    if (buf[i] !== 0x0a) continue;
-    const text = buf.subarray(start, i).toString('utf8');
-    lines.push({ start, text, value: parseObject(text) });
-    start = i + 1;
-  }
-  const fragmentText = start < buf.length ? buf.subarray(start).toString('utf8') : null;
+  const buf = readRegularFile(path);
+  if (buf === null) return null;
+  const scan = scanLines(buf);
+  const lines = scan.lines.map((line) => ({ ...line, value: parseObject(line.text) }));
+  const start = scan.end;
+  const fragmentText = scan.fragment;
   const closed = new Set<string>();
   for (const { value: v } of lines) if (v && isString(v.frame) && (v.kind === 'commit' || v.kind === 'abort')) closed.add(v.frame);
   const frames = new Set<string>();
@@ -482,7 +399,8 @@ interface LedgerRead {
  */
 function readLedger(path: string): LedgerRead {
   const values: Array<Record<string, unknown>> = [];
-  for (const line of readLines(path)) {
+  // Newline-terminated lines only (N1, jsonl-tail.ts): a commit marker counts once its newline landed.
+  for (const line of readCompleteLines(path)) {
     const trimmed = line.trim();
     if (trimmed === '') continue;
     try {
@@ -627,32 +545,20 @@ export class ClaimMeter {
    * Answering 503 for it would refuse a request that a restart then bills.
    */
   private writeLines(lines: string[], frame?: string): boolean {
-    const path = claimMeterLedgerPath();
-    const sizeBefore = regularFileSize(path);
     const lineBroken = this.lineBroken;
-    // After a broken line, '#' spoils whatever fragment it ends (no longer JSON),
-    // so a write that lands only this prefix never completes a refused marker (N1).
-    const data = (lineBroken ? '#\n' : '') + lines.map((l) => l + '\n').join('');
-    try {
-      appendToLedger(path, data);
-      this.lineBroken = false;
-      return true;
-    } catch {
-      if (landedInFull(path, sizeBefore, data)) {
-        this.lineBroken = false;
-        return true;
-      }
-      this.writeFailures += 1;
-      this.admissionClosed = true;
-      if (!cutBack(path, sizeBefore)) {
-        this.lineBroken = !endsOnLineBreak(path);
-        if (frame !== undefined && this.fence === null) {
-          this.fence = { frames: [frame], sizeBefore, lineBroken };
-          this.abortFencedNow();
-        }
-      }
-      return false;
+    // The shared tail rule (jsonl-tail.ts): after a broken line, '#' spoils whatever
+    // fragment it ends (no longer JSON), so a write that lands only this prefix never
+    // completes a refused marker (N1); a failed append is cut back, or leaves the ledger line broken.
+    const result = appendOnFreshLine(claimMeterLedgerPath(), lines.map((l) => l + '\n').join(''), lineBroken, appendToLedger, truncateLedger);
+    this.lineBroken = result.lineBroken;
+    if (result.ok) return true;
+    this.writeFailures += 1;
+    this.admissionClosed = true;
+    if (!result.cutBack && frame !== undefined && this.fence === null) {
+      this.fence = { frames: [frame], sizeBefore: result.sizeBefore, lineBroken };
+      this.abortFencedNow();
     }
+    return false;
   }
 
   /**
