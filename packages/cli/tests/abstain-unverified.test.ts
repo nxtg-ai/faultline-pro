@@ -182,4 +182,32 @@ describe('verify prompts are the G0-measured wording (47b72f0)', () => {
     for (const p of Object.values(prompts)) expect(p).not.toMatch(/UNVERIFIED RULE/);
     expect(Object.fromEntries(Object.entries(prompts).map(([k, v]) => [k, sha(v)]))).toEqual(FINGERPRINTS);
   });
+
+  // The context-fields change (docs/research/2026-11-25-context-fields/PREREG.md): a claim
+  // with context gets a context block in the two Gemini judge prompts it reaches; the
+  // consensus vote, which does not ask for it, stays on its fingerprint. The no-context
+  // fingerprints above are unchanged. These pin the context wording measured by that study.
+  it('a claim with context: the grounded and parallel prompts carry the block; consensus is unchanged', async () => {
+    sdk.reply = { text: reply, candidates: [] };
+    const withContext: Claim = { ...CLAIM, context: { subject: 'the plaintiff', time: 'in 2022' } };
+    await verifyClaim(withContext, 'k');
+    await verifyClaimGrounded(withContext, [], 'k');
+    await verifyClaimGrounded(withContext, [{ title: 'T', uri: 'https://t.example', snippet: 'An excerpt.' }], 'k', { withExcerpts: true, sourcesRule: true, claimContext: true });
+    const [grounded, consensus, parallel] = sdk.prompts;
+    expect(sha(consensus)).toBe(FINGERPRINTS.geminiConsensus);
+    for (const p of [grounded, parallel]) {
+      expect(p).toContain('CONTEXT RULE');
+      expect(p).toContain('- Subject: the plaintiff');
+      expect(p).toContain('- Time: in 2022');
+    }
+    expect(grounded).toContain('When you search, include: the plaintiff in 2022');
+    expect(parallel).not.toContain('When you search');
+    expect({ geminiGrounded: sha(grounded), geminiParallel: sha(parallel) }).toEqual(CONTEXT_FINGERPRINTS);
+  });
 });
+
+/** sha256 (first 16 hex) of the two Gemini judge prompts for CLAIM with context { subject, time }. */
+const CONTEXT_FINGERPRINTS = {
+  geminiGrounded: '48be68bc39ae0284',
+  geminiParallel: '7250795006ea44b2',
+};

@@ -104,10 +104,28 @@ export function keywordQueries(claimText: string): string[] {
   return queries.length > 0 ? queries : [claimText.trim().slice(0, 200)];
 }
 
-/** The objective: the claim, and what would confirm or refute it. */
-export function searchObjective(claimText: string): string {
-  return `Check this claim: "${claimText}". Find authoritative, primary sources that state whether it is true or false: `
+/**
+ * The objective: the claim, and what would confirm or refute it. With context
+ * terms (the claim's context fields its text lacks, lib/claim-context.ts), they
+ * follow the quoted claim; without them the objective is exactly as before.
+ */
+export function searchObjective(claimText: string, contextTerms = ''): string {
+  const context = contextTerms.trim() === '' ? '' : ` (context from the text it was taken from: ${contextTerms.trim()})`;
+  return `Check this claim: "${claimText}"${context}. Find authoritative, primary sources that state whether it is true or false: `
     + 'evidence that confirms it, and evidence that refutes or contradicts it, including the dates and figures involved.';
+}
+
+/**
+ * The keyword queries for a claim and its context terms: the claim's own
+ * queries (keywordQueries), then one query of the context terms' keywords, so
+ * the terms reach the search even when the claim's own queries are full. With
+ * no context terms, exactly keywordQueries(claimText).
+ */
+export function searchQueries(claimText: string, contextTerms = ''): string[] {
+  const queries = keywordQueries(claimText);
+  if (contextTerms.trim() === '') return queries;
+  const extra = keywordQueries(contextTerms)[0];
+  return extra && !queries.includes(extra) ? [...queries, extra] : queries;
 }
 
 interface ParallelResult {
@@ -144,10 +162,10 @@ export class ParallelSearchRetriever implements StatusRetriever {
    * timeout, an unreadable payload, and a search that returned no usable result.
    * Nothing here falls back to another search.
    */
-  async retrieve(claimText: string): Promise<Source[]> {
+  async retrieve(claimText: string, contextTerms?: string): Promise<Source[]> {
     if (!this.apiKey) throw new RetrievalError('provider_error', new Error('no Parallel API key for the source search'));
     try {
-      const payload = await this.callAPI(claimText);
+      const payload = await this.callAPI(claimText, contextTerms);
       const sources = parseParallelResults(payload);
       if (sources.length === 0) throw new RetrievalError('provider_error', new Error('Parallel search returned no usable result'));
       return sources;
@@ -190,11 +208,15 @@ export class ParallelSearchRetriever implements StatusRetriever {
     return sources.length > 0 ? { status: 'hits', sources } : { status: 'zero', sources: [] };
   }
 
-  /** The request body for one claim. Exported shape for tests; only fields the reference lists. */
-  requestBody(claimText: string): Record<string, unknown> {
+  /**
+   * The request body for one claim. Exported shape for tests; only fields the
+   * reference lists. `contextTerms` adds the claim's context terms to the
+   * objective and the queries; without it the body is exactly as before.
+   */
+  requestBody(claimText: string, contextTerms?: string): Record<string, unknown> {
     return {
-      objective: searchObjective(claimText),
-      search_queries: keywordQueries(claimText),
+      objective: searchObjective(claimText, contextTerms),
+      search_queries: searchQueries(claimText, contextTerms),
       mode: this.mode,
       max_chars_total: PARALLEL_SEARCH_CEILING.maxCharsTotal,
       advanced_settings: {
@@ -205,14 +227,14 @@ export class ParallelSearchRetriever implements StatusRetriever {
   }
 
   /** One POST, aborted at the deadline. A request that answered 200 is recorded as one billed search. */
-  async callAPI(claimText: string): Promise<ParallelPayload> {
+  async callAPI(claimText: string, contextTerms?: string): Promise<ParallelPayload> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new DOMException('Parallel search timed out', 'TimeoutError')), this.timeoutMs);
     try {
       const response = await fetch(PARALLEL_SEARCH_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-api-key': this.apiKey },
-        body: JSON.stringify(this.requestBody(claimText)),
+        body: JSON.stringify(this.requestBody(claimText, contextTerms)),
         signal: controller.signal,
       });
       if (!response.ok) {

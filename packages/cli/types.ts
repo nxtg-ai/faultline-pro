@@ -22,11 +22,32 @@ export interface Claim {
    * is ranked after every extracted claim under the verify cap.
    */
   coverageRecheck?: boolean;
+  /**
+   * What the claim depends on from elsewhere in its paragraph: who or what it is
+   * about, the group or place it is limited to, its time frame, and the baseline
+   * of a comparison. Returned by extraction and kept only after a code check that
+   * each field is an exact substring of the claim's own paragraph (lib/claim-context.ts).
+   * When set, the search query and the judge prompt carry it; when absent, both
+   * are exactly as before. The claim text itself is never rewritten.
+   */
+  context?: ClaimContext;
   // P-08b NOTE (TQ-003): Add `dependencies?: string[]` — array of claim IDs that this
   // claim logically depends on being true. Required for true weakest-chain traversal and
   // full claim-graph visualization. Deferred from Kaggle branch to avoid complicating
   // the stash/merge decision. Extraction prompts for all three providers will need updating
   // to identify logical dependencies when this is added.
+}
+
+/** A claim's context fields (Claim.context). Each is text copied from the claim's own paragraph. */
+export interface ClaimContext {
+  /** Who or what the claim is about, when its text names it only by a pronoun or a short reference. */
+  subject?: string;
+  /** The group, place or condition the claim is limited to. */
+  scope?: string;
+  /** The claim's time frame. */
+  time?: string;
+  /** What a comparison or change in the claim is measured against. */
+  baseline?: string;
 }
 
 /**

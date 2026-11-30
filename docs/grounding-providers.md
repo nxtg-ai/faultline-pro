@@ -18,6 +18,7 @@ The mode changes only a non-consensus verify on `gemini`, the one verify that ru
 ## The request
 
 - Body fields: `objective` (the claim, and what would confirm or refute it), `search_queries` (one or two keyword queries of up to six content words, taken from the claim), `mode`, `max_chars_total` 12,000, and `advanced_settings.max_results` 8 with `advanced_settings.excerpt_settings.max_chars_per_result` 1,500.
+- A claim with context fields (`Claim.context`, docs/INTEGRATION.md "Context fields") adds the fields its text lacks: after the quoted claim in `objective`, and as one more keyword query. The judge prompt then carries a context block. A claim without context sends exactly the body above. The measurement cache (`FAULTLINE_RETRIEVAL_CACHE_DIR`) keys a search with context on its whole request body, so it never reads a reply stored for the claim text alone; a search without context keys on mode and claim text, as before.
 - `source_policy` and `fetch_policy` are not set.
 - Limits come from `CALL_CEILINGS.parallelSearch.retrieve` in `packages/cli/providers/call-ceilings.ts`.
 - Deadline: 20 s, enforced by an AbortController.

@@ -11,6 +11,7 @@ import { isGeminiTruncated, OutputTruncatedError } from '../providers/output-tru
 import type { RetrievalOutcome } from '../providers/base_provider';
 import { RetrievalError } from '../providers/retrieval-error';
 import { abstainWithoutSource, notCheckableVerdict } from '../lib/verdict-guard';
+import { CONTEXT_EXTRACTION_RULE, GEMINI_CONTEXT_SCHEMA, contextJudgeBlock } from '../lib/claim-context';
 
 const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
 
@@ -224,6 +225,7 @@ export const extractClaims = async (text: string, apiKey: string, image?: { data
     - type: one of "fact" (verifiable), "opinion" (subjective), "interpretation" (inference)
     - importance: integer 1-5 (5 being critical to the argument's integrity)
     - citation: only for a cited work, the citation object described in the CITATIONS RULE
+    ${CONTEXT_EXTRACTION_RULE}
   `;
 
   const parts: any[] = [{ text: prompt }];
@@ -251,6 +253,7 @@ export const extractClaims = async (text: string, apiKey: string, image?: { data
               type: { type: 'STRING' },
               importance: { type: 'INTEGER' },
               citation: GEMINI_CITATION_SCHEMA,
+              context: GEMINI_CONTEXT_SCHEMA,
             },
             required: ["id", "text", "type", "importance"]
           }
@@ -277,7 +280,7 @@ export const verifyClaim = async (claim: Claim, apiKey: string): Promise<Verific
     You are a structural engineer for information integrity.
     Stress-test this claim using the provided Google Search tool.
 
-    Claim: "${claim.text}"
+    Claim: "${claim.text}"${contextJudgeBlock(claim, '    ', true)}
 
     1. Search for evidence.
     2. Determine if the claim holds up ("supported"), fails ("contradicted"), or is inconclusive ("mixed").
@@ -592,7 +595,7 @@ export const verifyClaimGrounded = async (
   claim: Claim,
   sources: Array<{ title: string; uri: string; snippet?: string }>,
   apiKey: string,
-  opts: { withExcerpts?: boolean; sourcesRule?: boolean; rateLimitFallback?: boolean } = {},
+  opts: { withExcerpts?: boolean; sourcesRule?: boolean; rateLimitFallback?: boolean; claimContext?: boolean } = {},
 ): Promise<VerificationResult> => {
   if (!apiKey) throw new Error('API Key required');
 
@@ -608,7 +611,7 @@ export const verifyClaimGrounded = async (
     Stress-test this claim using ONLY the retrieved sources below. Do not perform
     your own search; judge against the shared evidence set.
 
-    Claim: "${claim.text}"
+    Claim: "${claim.text}"${opts.claimContext === true ? contextJudgeBlock(claim, '    ') : ''}
 
     Retrieved sources:
     ${sourceBlock}

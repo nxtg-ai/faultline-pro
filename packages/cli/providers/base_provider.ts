@@ -37,6 +37,13 @@ export interface GroundedVerifyOptions {
    * Providers with no fallback ignore it.
    */
   rateLimitFallback?: boolean;
+  /**
+   * Put the claim's context fields (Claim.context) in the prompt: the claim is
+   * judged as applying to that subject, scope, time and baseline. Set by the
+   * parallel grounding mode. A claim with no context gets the prompt unchanged,
+   * and so does every consensus vote, which leaves this off.
+   */
+  claimContext?: boolean;
 }
 
 /**
@@ -85,8 +92,11 @@ export interface Retriever {
    * search ran and found nothing. When the search could not run, it rejects,
    * preferably with a RetrievalError (providers/retrieval-error.ts) naming the
    * reason; the consensus engine then reports the claim as not checked.
+   * `contextTerms` (lib/claim-context.ts contextSearchTerms) is passed only when
+   * the claim has context terms its text lacks; the Parallel retriever adds them
+   * to its search. A retriever that does not read it searches the text alone.
    */
-  retrieve(claimText: string): Promise<Source[]>;
+  retrieve(claimText: string, contextTerms?: string): Promise<Source[]>;
   /**
    * The same search, with how it ended: a failed search is told apart from one
    * that found nothing. Never throws. Every built-in retriever has it; the

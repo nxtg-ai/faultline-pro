@@ -466,8 +466,17 @@ interface Claim {
     doi?: string;         // normalized: lowercase, no https://doi.org/ or doi: prefix
     raw?: string;         // the reference as it appears in the scanned text
   };
+  // Present when the claim depends on words elsewhere in its paragraph (see "Context fields")
+  context?: {
+    subject?: string;     // who or what it is about, when the claim says "their", "it", "the firm"
+    scope?: string;       // the group, place or condition it is limited to
+    time?: string;        // its time frame
+    baseline?: string;    // what a comparison or change is measured against
+  };
 }
 ```
+
+**Context fields.** Extraction may return `context` for a claim that leans on its paragraph: "Their spend rose 7%" where "their" is named in the sentence before. The claim text is never rewritten. Each field is kept only when it is an exact substring of the claim's own paragraph (the input split on blank lines, the paragraph holding the sentence the claim maps to), after whitespace and quote-mark normalisation; anything else is dropped, so a field the model invented never survives. A claim whose paragraph cannot be told (in an input of several paragraphs, a claim that matches no input sentence, or matches sentences in two paragraphs) keeps no context. When a claim has context, its Parallel search adds the terms the claim text lacks, and the Gemini judge is told to judge the claim as applying to that subject, scope, time and baseline, with evidence about a different one neither supporting nor contradicting it. A claim without context is searched and judged with exactly the same request as before. Context does not change coverage, the verify cap or billing. Consensus votes do not use it.
 
 **Citation claims.** A bibliography entry or an inline citation is extracted as ONE `fact` claim with a `citation` object, never as one claim per field (title, year, pages, venue, DOI). Its text is built from the fields: `The work "<title>" by <authors> (<year>), DOI <doi> exists as cited.` The venue is kept in the `citation` object but left out of the text, because volume and conference numbering often differ for a correct citation (an inline citation with no reference entry reads `A work by Smith et al. (2021) exists as cited.`). Citation claims are verified first: they rank ahead of every other fact, are eligible at any importance, and count toward the verify cap like any other claim, so a reference list is checked one reference per claim before plain facts fill the cap.
 

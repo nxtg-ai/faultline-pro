@@ -14,6 +14,7 @@ import { GeminiGroundingRetriever } from '../providers/gemini_provider.js';
 import { OpenAIWebSearchRetriever } from '../providers/openai_web_search_retriever.js';
 import { ParallelSearchRetriever } from '../providers/parallel_search_retriever.js';
 import { RetrievalError } from '../providers/retrieval-error.js';
+import { contextEntries, contextSearchTerms } from '../lib/claim-context.js';
 import { sanitizeVerifyError } from '../services/verify-error.js';
 import type { GroundingMode } from './grounding.js';
 import { consensusVerify, type NamedProvider } from '../consensus/consensus_engine.js';
@@ -566,7 +567,11 @@ function notCheckedResult(claim: Claim, explanation: string, reason: Verificatio
  * gemini-grounding), `retrieverModel` its mode label, and both timestamps.
  * The judge may retry once on its rate-limit fallback model
  * (`rateLimitFallback`, Gemini only); the verdict then names that model and
- * carries `judgeFallback: true`.
+ * carries `judgeFallback: true`. *
+ * A claim with context fields (Claim.context) is searched with the context
+ * terms its text lacks (contextSearchTerms) and judged with the context
+ * block in the prompt (`claimContext`). A claim without them is searched and
+ * judged exactly as before.
  */
 export async function retrieveThenVerify(
   claim: Claim,
@@ -576,7 +581,10 @@ export async function retrieveThenVerify(
 ): Promise<VerificationResult> {
   let sources: Source[];
   try {
-    sources = await retriever.retrieve(claim.text);
+    // The context terms the claim text lacks go to the search with it; with none,
+    // the call is exactly as before (the claim text alone).
+    const terms = contextSearchTerms(claim);
+    sources = terms === '' ? await retriever.retrieve(claim.text) : await retriever.retrieve(claim.text, terms);
   } catch (err) {
     const failure = RetrievalError.fromError(err);
     return notCheckedResult(claim, failure.message, failure.reason);
@@ -591,7 +599,9 @@ export async function retrieveThenVerify(
   }
   let judged: VerificationResult;
   try {
-    judged = await provider.verifyClaimGrounded(claim, sources, { withExcerpts: true, sourcesRule: true, rateLimitFallback: true });
+    // claimContext only for a claim with context, so a claim without it is judged exactly as before.
+    const withContext = contextEntries(claim).length > 0 ? { claimContext: true } : {};
+    judged = await provider.verifyClaimGrounded(claim, sources, { withExcerpts: true, sourcesRule: true, rateLimitFallback: true, ...withContext });
   } catch (err) {
     return notCheckedResult(claim, sanitizeVerifyError(err), classifyApiError(err));
   }

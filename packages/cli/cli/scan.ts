@@ -9,6 +9,7 @@ import type { Claim, VerificationResult, AnalysisState, RetrievalStatus } from '
 import { generateComplianceReport, type ComplianceReport } from '../compliance/report_generator.js';
 import { calculateRisk } from '../lib/overall-risk.js';
 import { citationSpans, isInsideReferences } from '../lib/citation.js';
+import { checkContextFields } from '../lib/claim-context.js';
 import { runAllRules, runRules, type Finding } from '../rules/index.js';
 import { isExtractionError, type ExtractionErrorReason } from '../providers/extraction-error.js';
 import {
@@ -381,6 +382,87 @@ export function guaranteeClaimPerSentence(text: string, claims: Claim[]): Claim[
   return result;
 }
 
+/**
+ * The indexes into `sentences` (splitSentences of the input) of the sentences a
+ * claim relates to, by guaranteeClaimPerSentence's own tests: the claim holds the
+ * whole sentence, or one begins like the other (the 40-character fingerprint).
+ * A claim the model rewrote in its first words (a pronoun replaced by its
+ * referent, say) may relate to no sentence; the result is then empty.
+ */
+export function sentenceIndexesOfClaim(sentences: string[], claimText: string): number[] {
+  const nc = normalizeSentence(claimText);
+  // One difference from guaranteeClaimPerSentence: a claim whose normalised text is
+  // empty (no a-z or 0-9 at all) relates to no sentence here, where an empty prefix
+  // would "begin like" every sentence.
+  const out: number[] = [];
+  sentences.forEach((sentence, i) => {
+    const ns = normalizeSentence(sentence);
+    if (!ns) return;
+    if (holdsWholeSentence(claimText, sentence) || nc.includes(ns.slice(0, 40)) || (nc !== '' && ns.includes(nc.slice(0, 40)))) out.push(i);
+  });
+  return out;
+}
+
+/** The input's paragraphs (split on blank lines), with where each starts and ends in the text. */
+function paragraphSpans(text: string): Array<{ start: number; end: number; text: string }> {
+  const spans: Array<{ start: number; end: number; text: string }> = [];
+  const separator = /\n\s*\n/g;
+  let start = 0;
+  let m: RegExpExecArray | null;
+  const push = (from: number, to: number): void => {
+    const body = text.slice(from, to);
+    if (body.trim() !== '') spans.push({ start: from, end: to, text: body });
+  };
+  while ((m = separator.exec(text)) !== null) {
+    push(start, m.index);
+    start = m.index + m[0].length;
+  }
+  push(start, text.length);
+  return spans;
+}
+
+/**
+ * The paragraph a claim was taken from, or undefined when it cannot be told.
+ * With one paragraph in the input, that paragraph. Otherwise the one paragraph
+ * that holds every sentence the claim relates to (sentenceIndexesOfClaim); a
+ * claim related to no sentence, to sentences in two paragraphs, or only to a
+ * sentence that runs across a blank line has no paragraph.
+ */
+export function claimParagraph(text: string, claimText: string): string | undefined {
+  const paragraphs = paragraphSpans(text);
+  if (paragraphs.length === 0) return undefined;
+  if (paragraphs.length === 1) return paragraphs[0].text;
+  const sentences = splitSentences(text);
+  // Each sentence is a trimmed slice of the text, in order, so it is found from a moving cursor.
+  let cursor = 0;
+  const paragraphOfSentence = sentences.map((sentence) => {
+    const at = text.indexOf(sentence, cursor);
+    if (at < 0) return -1;
+    cursor = at + sentence.length;
+    return paragraphs.findIndex((p) => at >= p.start && at + sentence.length <= p.end);
+  });
+  const found = new Set(sentenceIndexesOfClaim(sentences, claimText).map((i) => paragraphOfSentence[i]));
+  if (found.size !== 1 || found.has(-1)) return undefined;
+  return paragraphs[[...found][0]].text;
+}
+
+/**
+ * The code check on extracted context fields: each claim keeps only the fields
+ * that are exact substrings of its own paragraph after whitespace and quote-mark
+ * normalisation (checkContextFields). A field found only in another paragraph,
+ * or in no paragraph, is dropped; a claim whose paragraph cannot be told
+ * (claimParagraph) keeps none. Claim text, ids and order are unchanged.
+ */
+export function checkExtractedContext(text: string, claims: Claim[]): Claim[] {
+  return claims.map((claim) => {
+    if (claim.context === undefined) return claim;
+    const { context, ...rest } = claim;
+    const paragraph = claimParagraph(text, claim.text);
+    const kept = paragraph === undefined ? undefined : checkContextFields(context, paragraph);
+    return kept ? { ...rest, context: kept } : rest;
+  });
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
@@ -420,7 +502,7 @@ export async function scan(
   const { extractionProvider, verifier } = resolveScanProviders(providerName, pipelineConfig, { grounding: options?.grounding });
 
   onProgress?.('Extracting claims...');
-  const rawClaims = await extractionProvider.extractClaims(text);
+  const rawClaims = checkExtractedContext(text, await extractionProvider.extractClaims(text));
   const claims = guaranteeClaimPerSentence(text, rawClaims);
 
   if (options?.mode === 'full') {
@@ -477,7 +559,7 @@ export async function extractForFullScan(
   pipelineConfig?: PipelineConfig,
 ): Promise<FullScanEstimate> {
   const extractionProvider = resolveExtractionProvider(providerName, pipelineConfig);
-  const claims = guaranteeClaimPerSentence(text, await extractionProvider.extractClaims(text));
+  const claims = guaranteeClaimPerSentence(text, checkExtractedContext(text, await extractionProvider.extractClaims(text)));
   const { facts, notCheckable } = partitionForFullScan(claims);
   return {
     claims,

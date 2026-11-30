@@ -4,6 +4,7 @@ import type { LLMProvider, ImageInput, CritiqueResult, ProviderFactory } from '.
 import { buildGroundedPrompt } from './grounded_prompt';
 import { sanitizeVerifyError } from '../services/verify-error';
 import { ExtractionError, classifyApiError, parseExtractedClaims } from './extraction-error';
+import { CONTEXT_EXTRACTION_RULE } from '../lib/claim-context';
 import { outOfCreditsTag, readErrorBody } from './out-of-credits';
 import { recordUsage } from '../lib/usage-sink';
 import { readVerdictReply, truncatedVerdict, unparseableVerdict } from './verdict-reply';
@@ -64,6 +65,7 @@ Return a JSON array where each object has:
 - type: one of "fact" (verifiable), "opinion" (subjective), "interpretation" (inference)
 - importance: integer 1-5 (5 being critical to the argument's integrity)
 - citation: only for a cited work, the citation object described in the CITATIONS RULE
+${CONTEXT_EXTRACTION_RULE}
 
 Return ONLY the JSON array, no other text.`,
     });

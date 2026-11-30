@@ -3,6 +3,7 @@ import type { Claim, VerificationResult } from '../types';
 import type { LLMProvider, ImageInput, CritiqueResult, ProviderFactory } from './base_provider';
 import { sanitizeVerifyError } from '../services/verify-error';
 import { ExtractionError, classifyApiError, parseExtractedClaims } from './extraction-error';
+import { CONTEXT_EXTRACTION_RULE } from '../lib/claim-context';
 import { outOfCreditsTag, readErrorBody } from './out-of-credits';
 import { readVerdictReply, truncatedVerdict, unparseableVerdict } from './verdict-reply';
 import { CALL_CEILINGS, type PerplexityPurpose } from './call-ceilings';
@@ -49,7 +50,8 @@ Return a JSON object with a "claims" key containing an array where each object h
 - text: the specific claim as a standalone sentence
 - type: one of "fact" (verifiable), "opinion" (subjective), "interpretation" (inference)
 - importance: integer 1-5 (5 being critical to the argument's integrity)
-- citation: only for a cited work, the citation object described in the CITATIONS RULE`,
+- citation: only for a cited work, the citation object described in the CITATIONS RULE
+${CONTEXT_EXTRACTION_RULE}`,
     });
 
     let response: string;

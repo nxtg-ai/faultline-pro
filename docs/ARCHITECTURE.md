@@ -14,10 +14,11 @@ interface Claim {
   text: string;        // Standalone assertion
   type: ClaimType;     // "fact" | "opinion" | "interpretation"
   importance: number;  // 1-5 (5 = critical to argument)
+  context?: { subject?: string; scope?: string; time?: string; baseline?: string };
 }
 ```
 
-The extraction prompt enforces JSON schema output. Claims are classified by type and scored by structural importance to the argument.
+The extraction prompt enforces JSON schema output. Claims are classified by type and scored by structural importance to the argument. `context` holds what a claim depends on from elsewhere in its paragraph; each field is kept only when code finds it in that paragraph (`lib/claim-context.ts`, `checkExtractedContext` in `cli/scan.ts`), and it is passed to the search and the judge (docs/INTEGRATION.md "Context fields").
 
 ### 2. Filtering & Verification
 

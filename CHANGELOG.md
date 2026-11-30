@@ -7,6 +7,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Claims keep their subject, scope, time and baseline (context fields, under pre-registered test).** Extraction (Gemini, OpenAI, Claude, Perplexity) may return a `context` object per claim with `subject`, `scope`, `time` and `baseline`. A field is kept only when code finds it, after whitespace and quote-mark normalisation, as an exact substring of the claim's own paragraph; a field that is not there is dropped, and a claim whose paragraph cannot be told keeps none. With context, the Parallel search adds the terms the claim text lacks and the Gemini judge (grounded and Parallel paths) is told to judge the claim as applying to that context. Without context, the search and judge requests are byte-identical to before (checked against requests captured from the previous engine). Claim text, sentence coverage, the verify cap and billing are unchanged; consensus votes do not use context. The measurement search cache keys a search with context on its whole request. Not measured yet: the study's pre-registration is `docs/research/2026-11-25-context-fields/PREREG.md` on its branch.
+- Study tooling: `scripts/request-identity.mjs` captures each claim's outgoing search and judge requests through a checkout's engine with a transport that sends nothing and compares two checkouts' SHA-256s; `scripts/context-fields-study.mjs` runs context cases through a checkout's extraction and verify path, paced, with keys from the environment only.
+
 ### Docs
 
 - `examples/ci-integration.yml` now uses the maintained action `nxtg-ai/faultline-action` (v1.1.4, pinned by commit SHA, as is `actions/checkout`) with a hosted `FAULTLINE_API_KEY` (scan and guard modes). It pinned `nxtg-ai/faultline-pro@v0.2.0`, which has no action, with inputs that action never took.
