@@ -16,7 +16,7 @@ import { buildServer } from '../src/server.js';
 import { getKeyStore, resetKeyStore } from '../src/store/keys.js';
 import { ClaimMeter, getClaimMeter, resetClaimMeter, setClaimMeterAppendForTests, setClaimMeterTruncateForTests, type UsageRecord } from '../src/store/claim-meter.js';
 import { resetRateLimiter } from '../src/store/ratelimit.js';
-import { resetUsageMeter } from '../src/store/usage.js';
+import { getUsageMeter, resetUsageMeter } from '../src/store/usage.js';
 import { getScanCache, resetCache } from '../src/store/cache.js';
 import { cacheCaller } from '../src/lib/cache-caller.js';
 import { resolveVerifyPolicy } from '../src/plugins/verify-cap.js';
@@ -307,6 +307,52 @@ describe('H9 on every route that commits claims', () => {
       expect(usage(key.id)).toEqual({ used: 0, reserved: 0 });
     }
     expect(ledgerRows()).toEqual([]);
+  });
+
+  // M2: /scan/template/:id counted a monthly scan (meterScan) before its usage rows were
+  // written, so a 503 ledger_unavailable still used a slot. Every route that counts the
+  // monthly scan itself counts it only after its rows are written.
+  it('a scan refused with 503 ledger_unavailable uses no monthly scan slot, on every route that counts its own scan', async () => {
+    const key = customer(1_000);
+    const tpl = await post('/templates', key.key, { name: 'tpl', provider: ENGINE_PROVIDER });
+    expect(tpl.statusCode).toBe(201);
+    const calls: Array<[string, object]> = [
+      [`/scan/template/${tpl.json().id}`, { text: sentences(2), provider: ENGINE_PROVIDER }],
+      ['/scan/batch', { texts: [sentences(1), sentences(2)], provider: ENGINE_PROVIDER }],
+      ['/scan/diff', { before: sentences(1), after: sentences(2), provider: ENGINE_PROVIDER }],
+      ['/scan/deep', { text: sentences(2), provider: ENGINE_PROVIDER }],
+      ['/scan/compliance-gate', { text: sentences(2), provider: ENGINE_PROVIDER }],
+      ['/scan/compliance/healthcare', { text: sentences(2), provider: ENGINE_PROVIDER }],
+      ['/scan/report', { text: sentences(2), provider: ENGINE_PROVIDER }],
+      ['/scan/eu-report', { text: sentences(2), provider: ENGINE_PROVIDER }],
+    ];
+    for (const [url, payload] of calls) {
+      resetClaimMeter();
+      diskFull();
+      Object.assign(control, { extractCalls: 0, verifyCalls: 0 });
+      const res = await post(url, key.key, payload);
+      expect({ url, status: res.statusCode }).toEqual({ url, status: 503 });
+      expect(control.verifyCalls).toBeGreaterThan(0); // it ran, and the failure was at its commit
+      expect({ url, monthly: getUsageMeter().getMonthlyCount(key.id) }).toEqual({ url, monthly: 0 });
+    }
+    const streams: Array<[string, () => ReturnType<typeof post>]> = [
+      ['POST /scan/stream', () => post('/scan/stream', key.key, { text: sentences(2), provider: ENGINE_PROVIDER })],
+      ['GET /scan/stream', () => app.inject({ method: 'GET', url: `/scan/stream?provider=${ENGINE_PROVIDER}&text=${encodeURIComponent(sentences(2))}`, headers: { 'x-api-key': key.key } })],
+    ];
+    for (const [name, send] of streams) {
+      resetClaimMeter();
+      diskFull();
+      Object.assign(control, { extractCalls: 0, verifyCalls: 0 });
+      const res = await send();
+      expect({ name, status: res.statusCode }).toEqual({ name, status: 503 });
+      expect(control.verifyCalls).toBeGreaterThan(0);
+      expect({ name, monthly: getUsageMeter().getMonthlyCount(key.id) }).toEqual({ name, monthly: 0 });
+    }
+    // The control: with the disk back, the same template scan is counted once.
+    setClaimMeterAppendForTests(null);
+    resetClaimMeter();
+    expect((await post(`/scan/template/${tpl.json().id}`, key.key, { text: sentences(2), provider: ENGINE_PROVIDER })).statusCode).toBe(200);
+    expect(getUsageMeter().getMonthlyCount(key.id)).toBe(1);
   });
 
   it('the cache-hit path of /scan/deep is refused too', async () => {

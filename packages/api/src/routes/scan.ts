@@ -421,9 +421,10 @@ export async function scanRoutes(fastify: FastifyInstance): Promise<void> {
       const result = withVerificationTier(scanned, verifyPolicy.tier);
 
       getAnalyticsStore().record(keyId, result.overallRisk as RiskLevel);
-      meterScan(keyId, result.verifications);
       const delivered = issueScanId(result, request.keyId);
       commitClaims(request, delivered.scanId, result, effectiveProvider);
+      // Counted only once the rows are written: a 503 ledger_unavailable uses no monthly scan.
+      meterScan(keyId, result.verifications);
       fireWebhookEvent('scan.complete', delivered, requestOwner(request));
 
       return reply.status(200).send(withBilling(delivered));
