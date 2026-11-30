@@ -312,7 +312,8 @@ async function driveRunners(): Promise<void> {
     queue.tick();
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
-  for (const job of getJobStore().list()) await getJobScheduler().triggerJob(job.id);
+  // Each job runs once: a run of an earlier job again would be a further repeat, billed (N2).
+  for (const job of getJobStore().list()) if (job.runCount === 0) await getJobScheduler().triggerJob(job.id);
   await new Promise((resolve) => setTimeout(resolve, 20));
 }
 

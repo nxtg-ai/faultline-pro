@@ -260,3 +260,60 @@ describe('the 7 days start when the billable verdict is recorded, not when the w
     expect(expired.statusCode).toBe(410);
   });
 });
+
+describe('on a route that re-verifies, a repeat is free once per claim per key within 7 days (N2)', () => {
+  it('three identical deep scans bill rows on the first and the third, none on the second', async () => {
+    const key = customer();
+    const remaining: number[] = [];
+    const billedNow: number[] = [];
+    for (let i = 0; i < 3; i++) {
+      const res = await deep(key.key);
+      expect(res.statusCode).toBe(200);
+      remaining.push(Number(res.headers['x-ratelimit-remaining']));
+      billedNow.push(res.json().billing.billedClaims);
+    }
+    expect(billedNow).toEqual([3, 0, 3]);
+    expect(usageRows(key.id).length).toBe(6);
+    expect(used(key.id)).toBe(6);
+    // The free re-verification ran the provider and took a rate-limit token like any other request.
+    expect(control.verified.length).toBe(9);
+    expect(remaining[1]).toBe(remaining[0] - 1);
+    expect(remaining[2]).toBe(remaining[1] - 1);
+    // A fourth is billed too, and the free pass is remembered across a restart.
+    resetStores();
+    expect((await deep(key.key)).json().billing.billedClaims).toBe(3);
+    expect(usageRows(key.id).length).toBe(9);
+    // Every row has its own identifier, and every row survives a restart.
+    expect(new Set(usageRows(key.id).map((r) => r.identifier)).size).toBe(9);
+    resetStores();
+    expect(used(key.id)).toBe(9);
+  });
+
+  it('the free pass is per claim: a claim first billed on a repeat gets its own free re-verification', async () => {
+    const key = customer();
+    expect((await deep(key.key)).json().billing.billedClaims).toBe(3);
+    control.lead = ['Delta is a new fact'];
+    // Second: Alpha, Bravo, Charlie free; Delta new, billed.
+    expect((await deep(key.key)).json().billing.billedClaims).toBe(1);
+    // Third: Alpha, Bravo, Charlie billed again; Delta's first repeat is free.
+    const third = await deep(key.key);
+    expect(third.json().billing.billedClaims).toBe(3);
+    expect(alreadyBilled(third.json().billing)).toEqual(['c1']);
+    expect(usageRows(key.id).length).toBe(7);
+  });
+
+  it('POST /scan, served from its record, stays free on every repeat', async () => {
+    const key = customer();
+    for (let i = 0; i < 3; i++) await postScan(key.key);
+    expect(usageRows(key.id).length).toBe(3);
+  });
+
+  it('another key\'s repeat is that key\'s first request', async () => {
+    const a = customer();
+    const b = customer();
+    await deep(a.key);
+    await deep(a.key);
+    expect((await deep(b.key)).json().billing.billedClaims).toBe(3);
+    expect((await deep(b.key)).json().billing.billedClaims).toBe(0);
+  });
+});

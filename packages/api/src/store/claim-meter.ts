@@ -305,6 +305,28 @@ export interface ScanCommit {
    * The route reports them `already_billed`.
    */
   billedBefore?: string[];
+  /**
+   * How a repeat of a claim already billed for this request is treated (N2, docs/billing-event.md rule 3):
+   * - `record` (default): never billed again within the window. POST /scan, the
+   *   streams, hosted MCP and full scan, which return the recorded verdicts.
+   * - `once`: re-verified free once per claim per key within the window (a `reuse`
+   *   line records the free pass); a further repeat is a new verification and is
+   *   billed (one new row). Every other verifying route.
+   */
+  reuse?: 'record' | 'once';
+}
+
+/**
+ * A free re-verification (N2), written in the frame of the commit that used it:
+ * `{"kind":"reuse","keyId","replay","claim","ts","frame"}`, where `claim` is the
+ * claim's identity (its claimKey, never its text). It is not a row: no seq, not
+ * billed, never served.
+ */
+interface ReuseMark {
+  keyId: string;
+  replay: string;
+  identity: string;
+  ts: string;
 }
 
 /** How long a request's first scan id answers a repeat of it (docs/billing-event.md rule 3). */
@@ -491,7 +513,7 @@ function inspectTail(path: string): LedgerTail | null {
   let boundary = start;
   for (let i = lines.length - 1; i >= 0; i--) {
     const { value: v, text } = lines[i];
-    const unfinished = v !== null && isString(v.frame) && !closed.has(v.frame) && (v.kind === 'header' || v.kind === 'usage' || v.kind === 'void');
+    const unfinished = v !== null && isString(v.frame) && !closed.has(v.frame) && (v.kind === 'header' || v.kind === 'usage' || v.kind === 'void' || v.kind === 'reuse');
     // A blank line, or one that is no JSON at all (a fragment a later write ended), is never a row.
     if (!unfinished && v !== null && text.trim() !== '') break;
     if (unfinished) frames.add(v.frame as string);
@@ -526,6 +548,8 @@ interface LedgerRead {
   replays: Map<string, string>;
   /** The claim key (claimKeyOf) of each accepted usage row that has one, by row identifier. */
   claimKeys: Map<string, string>;
+  /** Free repeat passes (N2), each with how many accepted rows precede it in the file. */
+  reuses: Array<ReuseMark & { at: number }>;
 }
 
 /**
@@ -564,7 +588,7 @@ function readLedger(path: string): LedgerRead {
     if (frame === undefined) return true;
     if (!isString(frame) || aborted.has(frame)) return false;
     const marked = committed.get(frame);
-    return marked !== undefined && marked === rowsInFrame.get(frame);
+    return marked !== undefined && marked === (rowsInFrame.get(frame) ?? 0);
   };
   let ledgerId: string | null = null;
   let lastSeq = 0;
@@ -572,8 +596,13 @@ function readLedger(path: string): LedgerRead {
   const rows: UsageRecord[] = [];
   const replays = new Map<string, string>();
   const claimKeys = new Map<string, string>();
+  const reuses: Array<ReuseMark & { at: number }> = [];
   for (const v of values) {
     if (!counts(v.frame)) continue;
+    if (v.kind === 'reuse') {
+      if (isString(v.keyId) && isString(v.replay) && isString(v.claim) && isString(v.ts)) reuses.push({ at: rows.length, keyId: v.keyId, replay: v.replay, identity: v.claim, ts: v.ts });
+      continue;
+    }
     if (v.kind === 'header') {
       if (ledgerId === null && isString(v.ledgerId)) ledgerId = v.ledgerId;
       continue;
@@ -586,7 +615,7 @@ function readLedger(path: string): LedgerRead {
     if (row.kind === 'usage' && isString(v.replay)) replays.set(row.identifier, v.replay);
     if (row.kind === 'usage' && isString(v.claimKey)) claimKeys.set(row.identifier, v.claimKey);
   }
-  return { ledgerId, rows, replays, claimKeys };
+  return { ledgerId, rows, replays, claimKeys, reuses };
 }
 
 /** Log a count of refused claims. Never the ids themselves. */
@@ -614,6 +643,8 @@ export class ClaimMeter {
   private replays = new Map<string, ReplayRecord>();
   /** Replay key → the claims (claimIdentity) billed for it in its current window. */
   private replayClaims = new Map<string, Set<string>>();
+  /** Replay key → free repeat passes (N2) per claim identity in its current window. */
+  private replayReuse = new Map<string, Map<string, number>>();
   /** Set when a failed frame could not be cut back: nothing is reserved or committed until it is repaired. */
   private fence: { frames: string[]; sizeBefore: number | null; lineBroken: boolean } | null = null;
 
@@ -626,7 +657,12 @@ export class ClaimMeter {
     this.hydrated = true;
     const read = readLedger(claimMeterLedgerPath());
     this.ledgerId = read.ledgerId;
-    for (const row of read.rows) this.index(row, read.replays.get(row.identifier), read.claimKeys.get(row.identifier));
+    let at = 0;
+    for (const mark of read.reuses) {
+      for (; at < mark.at; at++) this.index(read.rows[at], read.replays.get(read.rows[at].identifier), read.claimKeys.get(read.rows[at].identifier));
+      this.noteReuse(mark);
+    }
+    for (; at < read.rows.length; at++) this.index(read.rows[at], read.replays.get(read.rows[at].identifier), read.claimKeys.get(read.rows[at].identifier));
     this.repairBootTail();
   }
 
@@ -683,8 +719,19 @@ export class ClaimMeter {
     if (!inWindow) {
       this.replays.set(replay, { keyId: row.keyId, scanId: row.scanId, since: Number.isFinite(ts) ? ts : 0 });
       this.replayClaims.set(replay, new Set());
+      this.replayReuse.set(replay, new Map());
     }
     this.replayClaims.get(replay)?.add(claimIdentity(claimKey, row.claimId));
+  }
+
+  /** Count a free re-verification (N2) against its request's current window; one outside it counts nothing. */
+  private noteReuse(mark: ReuseMark): void {
+    const held = this.replays.get(mark.replay);
+    const ts = Date.parse(mark.ts);
+    if (!held || held.keyId !== mark.keyId || !Number.isFinite(ts) || ts < held.since || ts - held.since >= REPLAY_WINDOW_MS) return;
+    const counts = this.replayReuse.get(mark.replay) ?? new Map<string, number>();
+    counts.set(mark.identity, (counts.get(mark.identity) ?? 0) + 1);
+    this.replayReuse.set(mark.replay, counts);
   }
 
   private count(period: string, keyId: string, verdict: string, delta: number): void {
@@ -765,8 +812,8 @@ export class ClaimMeter {
    * and the file and the reader see rows in seq order. Returns false when the
    * meter is fenced or the write failed: then no row is indexed and no seq is used.
    */
-  private appendRows(fields: RowFields[], now: Date): boolean {
-    if (fields.length === 0) return true;
+  private appendRows(fields: RowFields[], now: Date, reuses: ReuseMark[] = []): boolean {
+    if (fields.length === 0 && reuses.length === 0) return true;
     if (!this.repairFence()) return false;
     const frame = randomUUID();
     const header = this.pendingHeader(now);
@@ -774,11 +821,13 @@ export class ClaimMeter {
     const lines = [
       ...(header ? [JSON.stringify({ ...header, frame })] : []),
       ...written.map((r) => JSON.stringify({ ...r, frame })),
+      ...reuses.map((m) => JSON.stringify({ kind: 'reuse', keyId: m.keyId, replay: m.replay, claim: m.identity, ts: m.ts, frame })),
       JSON.stringify({ kind: 'commit', frame, rows: written.length }),
     ];
     if (!this.writeLines(lines, frame)) return false;
     if (header) this.ledgerId = header.ledgerId;
     for (const { replay, claimKey, ...row } of written) this.index(row, replay, claimKey);
+    for (const mark of reuses) this.noteReuse(mark);
     return true;
   }
 
@@ -888,6 +937,8 @@ export class ClaimMeter {
     // across the scans of this commit.
     const billedUnder = new Map<string, string>();
     const pending = new Map<string, Set<string>>();
+    const reuses: ReuseMark[] = [];
+    const reused = new Set<string>();
     for (const commit of scans) {
       const { claims, replay } = commit;
       commit.billedBefore = [];
@@ -906,19 +957,38 @@ export class ClaimMeter {
       const added: string[] = [];
       for (const claim of claims) {
         if (!VERDICTS.has(claim.verdict)) continue;
+        let rebilled = false;
         if (replay !== undefined) {
           const identity = claimIdentity(claim.claimKey, claim.claimId);
           // A row written before claims had keys is matched on its claim id, as it was billed.
           const billed = (set: Set<string> | undefined) => set !== undefined && (set.has(identity) || set.has(`id:${claim.claimId}`));
-          if (billed(known) || billed(earlier)) {
+          if (billed(earlier)) {
             commit.billedBefore.push(claim.claimId);
             continue;
+          }
+          if (billed(known)) {
+            // FREE ONCE (N2): on a route that re-verifies, the first repeat of a claim by this
+            // key within the window is free and leaves a reuse mark; a further one is billed.
+            // The same claim twice in one commit (a batch or diff of one text) is one repeat.
+            const sameCall = reused.has(`${replay}\u0000${identity}`);
+            const freePasses = this.replayReuse.get(replay)?.get(identity) ?? 0;
+            if (commit.reuse !== 'once' || sameCall || freePasses === 0) {
+              if (commit.reuse === 'once' && !sameCall) {
+                reuses.push({ keyId, replay, identity, ts: now.toISOString() });
+                reused.add(`${replay}\u0000${identity}`);
+              }
+              commit.billedBefore.push(claim.claimId);
+              continue;
+            }
+            rebilled = true;
           }
           added.push(identity);
         }
         let rowScanId = scanId;
         let identifier = claimIdentifier(rowScanId, claim.claimId);
-        if (replay !== undefined && (this.byIdentifier.has(identifier) || seen.has(identifier))) {
+        // A repeat billed again is a new verification: its own scan id, as is a different
+        // fact under an id the request's scan id already used.
+        if (replay !== undefined && (rebilled || this.byIdentifier.has(identifier) || seen.has(identifier))) {
           // A different fact under an id the request's scan id already used: its own scan id.
           rowScanId = commit.scanId !== scanId && !this.byIdentifier.has(claimIdentifier(commit.scanId, claim.claimId)) ? commit.scanId : randomUUID();
           identifier = claimIdentifier(rowScanId, claim.claimId);
@@ -964,7 +1034,7 @@ export class ClaimMeter {
         });
       }
     }
-    if (!this.appendRows(rows, now)) throw new ClaimLedgerUnavailableError();
+    if (!this.appendRows(rows, now, reuses)) throw new ClaimLedgerUnavailableError();
     return rows.length;
   }
 

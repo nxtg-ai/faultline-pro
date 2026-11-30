@@ -12,6 +12,7 @@ import {
   ClaimLedgerUnavailableError,
   ClaimMeter,
   claimIdentifier,
+  claimKeyOf,
   getClaimMeter,
   periodResetsAt,
   resetClaimMeter,
@@ -20,6 +21,7 @@ import {
   voidIdentifier,
   MAX_CLAIM_ID_LENGTH,
   type CommittedClaim,
+  type ScanCommit,
   type UsageRecord,
 } from '../src/store/claim-meter.js';
 import {
@@ -736,5 +738,47 @@ describe('a restart repairs the ledger tail before it serves or writes (N1)', ()
     const next = randomUUID();
     expect(restarted.commitUsage('k', next, [supported('c1')], null, JUNE)).toBe(1);
     expect(scans(new ClaimMeter())).toEqual([[1, delivered], [2, next]]);
+  });
+});
+
+describe('a re-verified repeat is free once per claim per key (N2)', () => {
+  const replay = 'r'.repeat(64);
+  const claim = (claimId: string, text: string): CommittedClaim => ({ ...supported(claimId), claimKey: claimKeyOf(text) });
+  const run = (meter: ClaimMeter, reuse: 'once' | 'record') => {
+    const commit: ScanCommit = { scanId: randomUUID(), claims: [claim('c1', 'Alpha holds.'), claim('c2', 'Bravo holds.')], replay, reuse };
+    const added = meter.commitScans('k', [commit], null, JUNE);
+    return { added, billedBefore: commit.billedBefore };
+  };
+
+  it('once: the first run and the third bill, the second is free and leaves a reuse line that a restart keeps', () => {
+    const meter = new ClaimMeter();
+    expect(run(meter, 'once')).toEqual({ added: 2, billedBefore: [] });
+    expect(run(meter, 'once')).toEqual({ added: 0, billedBefore: ['c1', 'c2'] });
+    const reuse = fileLines().filter((l) => l.kind === 'reuse');
+    expect(reuse.length).toBe(2);
+    // The claim's identity is a hash, never its text, and the mark is not a row.
+    expect(readFileSync(ledger, 'utf8')).not.toContain('Alpha');
+    expect(meter.page(0, 10).records.length).toBe(2);
+    const restarted = new ClaimMeter();
+    expect(run(restarted, 'once')).toEqual({ added: 2, billedBefore: [] });
+    expect(run(new ClaimMeter(), 'once').added).toBe(2);
+    expect(new ClaimMeter().usageFor('k', '2026-06').used).toBe(6);
+  });
+
+  it('record: every repeat in the window is free, and writes no reuse line', () => {
+    const meter = new ClaimMeter();
+    expect(run(meter, 'record').added).toBe(2);
+    for (let i = 0; i < 3; i++) expect(run(meter, 'record').added).toBe(0);
+    expect(fileLines().filter((l) => l.kind === 'reuse')).toEqual([]);
+  });
+
+  it('a free pass that cannot be written is refused like a row: nothing is served as free', () => {
+    const meter = new ClaimMeter();
+    run(meter, 'once');
+    setClaimMeterAppendForTests(() => { throw new Error('EIO'); });
+    expect(() => run(meter, 'once')).toThrow(ClaimLedgerUnavailableError);
+    setClaimMeterAppendForTests(null);
+    // The refused pass was not counted: the next repeat is still the free one.
+    expect(run(meter, 'once').added).toBe(0);
   });
 });

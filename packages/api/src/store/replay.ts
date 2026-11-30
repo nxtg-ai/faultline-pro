@@ -93,7 +93,7 @@ export function replayKey(request: ReplayRequest): string {
  * The same request on a route that does not serve from a record (every verifying
  * route but POST /scan and the streams): the caller, the route (`family`), the
  * SHA-256 of the whole input, the provider and the grounding mode. It keys billing
- * dedup only: a repeat is verified again and billed nothing new (ClaimMeter.commitScans).
+ * dedup only: a repeat is verified again, free once per claim per key within the window, then billed (N2, ClaimMeter.commitScans).
  */
 export function routeRequestKey(caller: string, family: string, inputSha256: string, provider: string): string {
   return sha256(JSON.stringify(['route-v1', caller, family, inputSha256, provider, requestGrounding()]));

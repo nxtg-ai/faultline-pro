@@ -222,9 +222,12 @@ export function commitClaimsAll(request: FastifyRequest, scans: Array<{ scanId: 
     const scanId = recordScanId(s.scanId);
     // POST /scan and the streams carry their record; every other route keys its repeats here.
     const sha = (s.result as { inputSha256?: unknown } | null)?.inputSha256;
-    const replay = replayFor(request, scanId)
+    const record = replayFor(request, scanId);
+    const replay = record
       ?? (caller !== null && typeof sha === 'string' ? routeRequestKey(caller, requestFamily(request), sha, s.provider) : undefined);
-    return { scanId, claims: billableClaims(s.result, s.provider), ...(replay !== undefined ? { replay } : {}) };
+    // A route that serves its record keeps every repeat free; any other re-verifies a repeat free once per claim (N2).
+    const reuse = record !== undefined ? 'record' as const : 'once' as const;
+    return { scanId, claims: billableClaims(s.result, s.provider), ...(replay !== undefined ? { replay, reuse } : {}) };
   });
   const added = reservation.commitScans(commits);
   // A repeat on any route: claims billed earlier for the same request are reported already billed.

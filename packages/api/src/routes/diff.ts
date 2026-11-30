@@ -8,7 +8,7 @@ import { meterScan } from '../lib/scan-quota.js';
 import { scanInRequestMode } from '../lib/grounding.js';
 import { commitClaimsAll, engineVerifyCap, reserveClaims, type RequestInputs } from '../plugins/claim-meter.js';
 
-/** Both texts of a diff, for the record lookup (a repeat of both is billed nothing new). */
+/** Both texts of a diff, for the record lookup (a repeat of both is admitted on the room left). */
 const diffInputs: RequestInputs = (request) => {
   const { before, after, provider } = request.body as { before: string; after: string; provider?: string };
   return [before, after].map((text) => ({ text, provider: provider ?? 'gemini' }));

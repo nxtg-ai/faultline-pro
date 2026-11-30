@@ -243,7 +243,8 @@ export async function meteredScan<T>(
     const result = await run();
     const sha = (result as { inputSha256?: unknown } | null)?.inputSha256;
     const replay = typeof sha === 'string' ? keyOf(sha) : undefined;
-    outcome.reservation?.commitScans([{ scanId, claims: billableClaims(result, provider), ...(replay !== undefined ? { replay } : {}) }]);
+    // Background runs re-verify a repeat: free once per claim per key within the window, then billed (N2).
+    outcome.reservation?.commitScans([{ scanId, claims: billableClaims(result, provider), ...(replay !== undefined ? { replay, reuse: 'once' as const } : {}) }]);
     return result;
   } finally {
     outcome.reservation?.release();
