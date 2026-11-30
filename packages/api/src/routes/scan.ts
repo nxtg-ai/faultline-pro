@@ -36,6 +36,7 @@ import { resolveVerifyPolicy, withVerificationTier } from '../plugins/verify-cap
 import { isExtractionError, type ExtractionError } from '@nxtg/faultline/providers/extraction-error.js';
 import { sendExtractionFailed } from '../lib/extraction-failure.js';
 import { commitClaims, planVerifyCap, reserveClaims } from '../plugins/claim-meter.js';
+import { isClaimLedgerUnavailable } from '../store/claim-meter.js';
 
 
 const PROVIDER_ENUM = ['gemini', 'openai', 'claude', 'perplexity', 'mock'] as const;
@@ -169,6 +170,8 @@ export async function scanRoutes(fastify: FastifyInstance): Promise<void> {
           fireWebhookEvent('scan.complete', delivered, requestOwner(request));
           return reply.status(200).send(withBilling(delivered));
         } catch (err) {
+          // No usage row, no result: the server answers 503 ledger_unavailable.
+          if (isClaimLedgerUnavailable(err)) throw err;
           if (isConsensusUnavailableError(err)) {
             return reply.status(503).send({ error: 'consensus_unavailable', message: CONSENSUS_UNAVAILABLE_MESSAGE });
           }
@@ -234,6 +237,8 @@ export async function scanRoutes(fastify: FastifyInstance): Promise<void> {
       const startTime = Date.now();
 
       for (const p of chain) {
+        // Once this provider's rows are written, no failure may fail over and bill a second scan.
+        let committed = false;
         try {
           // Real measured usage composed across the fan-out, in the cost store, the
           // scan-cost log and the provider-spend ledger. A provider that fails after
@@ -262,10 +267,11 @@ export async function scanRoutes(fastify: FastifyInstance): Promise<void> {
             keyId,
             tenantId: resolveRequestTenantId(keyId),
           });
-
-
-          if (caller !== null) getScanCache().set(caller, text, effectiveProvider, result as unknown as Record<string, unknown>, verifyPolicy.cap);
+          // Billed before anything can serve it (the cache, the claim index, the reply).
+          // A row that cannot be written throws: no result is kept or sent (H9).
           const scanId = `scan-${randomUUID()}`;
+          committed = commitClaims(request, scanId, result, p) > 0;
+          if (caller !== null) getScanCache().set(caller, text, effectiveProvider, result as unknown as Record<string, unknown>, verifyPolicy.cap);
           getClaimIndex().ingest(
             Array.isArray(result.claims) ? (result.claims as Array<{ id: string; text: string; type?: string }>) : [],
             (result.verifications ?? {}) as Record<string, { status?: string; sources?: Array<{ title: string; uri: string }> }>,
@@ -296,12 +302,13 @@ export async function scanRoutes(fastify: FastifyInstance): Promise<void> {
             compliancePass: compGate.pass,
           }, verifyPolicy.tier);
           const delivered = issueScanId(enriched, request.keyId, scanId);
-          commitClaims(request, delivered.scanId, result, p);
           recordDeliveredScan(request, delivered.verifications);
           fireWebhookEvent('scan.complete', delivered, requestOwner(request));
           return reply.status(200).send(withBilling(delivered));
         } catch (err) {
-          if (isInvalidVerdictError(err)) throw err;
+          // None is a provider failure: no failover to another paid provider (a committed
+          // scan is billed; a second provider would bill it again).
+          if (isInvalidVerdictError(err) || isClaimLedgerUnavailable(err) || committed) throw err;
           cb.recordFailure(p);
           attempted.push(p);
           lastFailure = err;

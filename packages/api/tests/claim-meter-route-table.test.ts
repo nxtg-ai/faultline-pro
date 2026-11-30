@@ -19,6 +19,10 @@
 //     the binding is changed (then, in a second pass, cleared) while the
 //     provider verifies that route's claim. Every row the route commits carries
 //     the customer bound when it reserved.
+//  5. Each verifying route is called while every append to the usage record
+//     fails (a full volume). No verdict reaches the caller or any other surface:
+//     the response, a stream event, a job or queue result, a full-scan poll, a
+//     webhook, the claim index or the scan store. Nothing is debited or held.
 //  Red control: a route added to the test server that calls the engine without
 //  the meter is found in step 1 and flagged in step 2.
 //
@@ -37,7 +41,10 @@ import { scan } from '@nxtg/faultline/cli/scan.js';
 import { buildServer } from '../src/server.js';
 import { requireApiKey } from '../src/plugins/auth.js';
 import { getKeyStore, resetKeyStore } from '../src/store/keys.js';
-import { getClaimMeter, resetClaimMeter } from '../src/store/claim-meter.js';
+import { getClaimMeter, resetClaimMeter, setClaimMeterAppendForTests } from '../src/store/claim-meter.js';
+import { getClaimIndex } from '../src/store/claims.js';
+import { getScanStore } from '../src/store/scans.js';
+import { cacheCaller } from '../src/lib/cache-caller.js';
 import { resetRateLimiter } from '../src/store/ratelimit.js';
 import { resetCache } from '../src/store/cache.js';
 import { getTemplateStore } from '../src/store/templates.js';
@@ -82,6 +89,19 @@ vi.mock('@nxtg/faultline/providers/registry.js', async (importOriginal) => {
   }));
 });
 
+/** Every webhook event fired, with its data, as JSON (step 5 checks no verdict leaves this way). */
+const fired: string[] = [];
+vi.mock('../src/store/webhooks.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/store/webhooks.js')>();
+  return {
+    ...actual,
+    fireWebhookEvent: ((...args: Parameters<typeof actual.fireWebhookEvent>) => {
+      fired.push(JSON.stringify(args.slice(0, 2)));
+      return actual.fireWebhookEvent(...args);
+    }) as typeof actual.fireWebhookEvent,
+  };
+});
+
 /**
  * Routes that reach a provider and do not reserve through the claim meter, each
  * with the reason. Everything else that reaches a provider must be metered.
@@ -122,6 +142,7 @@ beforeEach(() => {
 
 afterEach(() => {
   onVerify = null;
+  setClaimMeterAppendForTests(null);
   for (const k of ENV_KEYS) {
     if (saved[k] === undefined) delete process.env[k];
     else process.env[k] = saved[k];
@@ -206,7 +227,7 @@ function multipart(parts: Array<{ name: string; value?: string; file?: { filenam
 
 const sentence = (marker: string) => `${marker} says the Eiffel Tower is in Paris.`;
 
-interface Probe { statusCode: number }
+interface Probe { statusCode: number; body?: string }
 
 /** Call one route as `key`, its submitted text carrying `marker`. Routes that need set-up get it here. */
 async function probe(app: FastifyInstance, r: RouteRow, key: Key, marker: string): Promise<Probe> {
@@ -261,7 +282,8 @@ async function probe(app: FastifyInstance, r: RouteRow, key: Key, marker: string
       const result = (res.json() as { result?: { isError?: boolean; content?: Array<{ text?: string }> } }).result;
       const message = result?.content?.[0]?.text ?? '';
       if (res.statusCode === 200 && result?.isError && /\(402\)/.test(message) && /claim_cap_reached/.test(message)) return { statusCode: 402 };
-      return { statusCode: res.statusCode };
+      if (res.statusCode === 200 && result?.isError && /\(503\)/.test(message) && /ledger_unavailable/.test(message)) return { statusCode: 503, body: res.body };
+      return { statusCode: res.statusCode, body: res.body };
     }
     default: break;
   }
@@ -379,6 +401,53 @@ async function sweepRebind(app: FastifyInstance, verifying: RouteRow[], to: (i: 
   return violations;
 }
 
+/** The verdict status every fixture verify returns: a body carrying it carries a served verdict. */
+const SERVED_VERDICT = '"status":"supported"';
+
+/**
+ * Step 5: each verifying route, called in a fresh process whose usage record cannot be
+ * written. The route may verify (the failure is at its commit), but no verdict may reach
+ * any surface, and nothing may stay debited or held.
+ */
+async function sweepLedgerDown(app: FastifyInstance, verifying: RouteRow[], key: Key): Promise<Violation[]> {
+  const violations: Violation[] = [];
+  const caller = cacheCaller({ keyId: key.id, headers: {} } as never);
+  for (const [i, r] of verifying.entries()) {
+    const route = `${r.method} ${r.url}`;
+    resetState();
+    resetClaimMeter(); // admission open: the failure is at the route's commit
+    fired.length = 0;
+    setClaimMeterAppendForTests(() => { throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' }); });
+    const marker = markerFor('E', i);
+    const res = await probe(app, r, key, marker);
+    await driveRunners();
+    const surfaces = [res.body ?? ''];
+    if (route === 'POST /scan/full') {
+      const jobId = (JSON.parse(res.body ?? '{}') as { jobId?: string }).jobId;
+      for (let t = 0; jobId && t < 200; t++) {
+        const poll = await app.inject({ method: 'GET', url: `/scan/full/${jobId}`, headers: { 'x-api-key': key.key } });
+        surfaces.push(poll.body);
+        const status = (poll.json() as { status?: string }).status;
+        if (status === 'done' || status === 'failed' || status === 'stopped') break;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+    }
+    surfaces.push(
+      JSON.stringify(getScanQueue().list().map((item) => item.result ?? null)),
+      JSON.stringify(getScanStore().list(key.id)),
+      JSON.stringify(getClaimIndex().getTrending(caller, 1_000)),
+      ...fired,
+    );
+    if (!reached(marker)) violations.push({ route, reason: 'never verified, so the sweep proves nothing' });
+    else if (surfaces.some((surface) => surface.includes(SERVED_VERDICT))) violations.push({ route, reason: 'served a verdict that has no usage row' });
+    else if (getClaimMeter().usageFor(key.id).used !== 0 || getClaimMeter().reservedFor(key.id) !== 0) {
+      violations.push({ route, reason: 'debited or held claims with no usage row' });
+    }
+    setClaimMeterAppendForTests(null);
+  }
+  return violations;
+}
+
 describe('every verifying route is metered', () => {
   it('finds the verifying routes by behaviour, and each refuses a zero-cap key before any provider call', async () => {
     verified.length = 0;
@@ -410,6 +479,10 @@ describe('every verifying route is metered', () => {
       // Step 4: a payer rebound, or cleared, while a route's provider call is in flight bills nothing to the new binding.
       expect(await sweepRebind(app, verifying, (i) => `cus_Rebound${i}`)).toEqual([]);
       expect(await sweepRebind(app, verifying, () => null)).toEqual([]);
+
+      // Step 5: with the usage record unwritable, no route serves a verdict anywhere.
+      const unwritable = getKeyStore().create('unwritable', ['scan', 'pro'], undefined, { claimCap: 1_000_000, metered: true });
+      expect(await sweepLedgerDown(app, verifying, unwritable)).toEqual([]);
 
       // Step 3: nothing else reaches a provider unless it is listed with a reason.
       resetState();

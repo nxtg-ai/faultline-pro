@@ -17,6 +17,7 @@ import { getScanCache } from '../store/cache.js';
 import { cacheCaller, requestOwner } from '../lib/cache-caller.js';
 import { buildEvidenceLinks } from '../lib/url-validator.js';
 import { commitClaims, engineVerifyCap, reserveClaims } from '../plugins/claim-meter.js';
+import { isClaimLedgerUnavailable } from '../store/claim-meter.js';
 
 const BODY_SCHEMA = {
   type: 'object',
@@ -97,6 +98,8 @@ export async function deepRoutes(fastify: FastifyInstance): Promise<void> {
 
           return reply.status(200).send(withBilling(delivered));
         } catch (err) {
+          // Not a provider failure: no failover. No usage row, no result (503 ledger_unavailable).
+          if (isClaimLedgerUnavailable(err)) throw err;
           cb.recordFailure(p);
           lastError = err instanceof Error ? err.message : String(err);
         }

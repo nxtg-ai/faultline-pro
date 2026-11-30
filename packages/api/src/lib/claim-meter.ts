@@ -41,12 +41,14 @@ export interface ClaimCapReachedBody {
 export type MeterRefusal =
   | { ok: false; statusCode: 402; body: ClaimCapReachedBody }
   | { ok: false; statusCode: 402; body: { error: 'claim_cap_unset' } }
-  | { ok: false; statusCode: 403; body: { error: 'key_revoked' } };
+  | { ok: false; statusCode: 403; body: { error: 'key_revoked' } }
+  | { ok: false; statusCode: 503; body: { error: 'ledger_unavailable' } };
 
 export type MeterOutcome = { ok: true; reservation?: ClaimReservation } | MeterRefusal;
 
 const CAP_UNSET: MeterRefusal = { ok: false, statusCode: 402, body: { error: 'claim_cap_unset' } };
 const KEY_REVOKED: MeterRefusal = { ok: false, statusCode: 403, body: { error: 'key_revoked' } };
+const LEDGER_UNAVAILABLE: MeterRefusal = { ok: false, statusCode: 503, body: { error: 'ledger_unavailable' } };
 
 type MeterCheck =
   | { kind: 'unmetered' }
@@ -104,7 +106,8 @@ export function claimCapReachedBody(refusal: ClaimCapRefusal): ClaimCapReachedBo
 /**
  * Hold `claims` for `keyId`. An unmetered key gets `{ ok: true }` with no
  * reservation; a metered key over its cap, without a cap, or revoked gets the
- * refusal and nothing is held.
+ * refusal and nothing is held, and so does every metered key while the usage
+ * record cannot be written (503 ledger_unavailable).
  *
  * The payer is taken here, at admission: the reservation carries the key's
  * `stripeCustomerId` as it is now, and every row it commits is billed to that
@@ -117,7 +120,11 @@ export function reserveClaimsFor(keyId: string | undefined, claims: number, now:
   if (check.kind === 'unmetered') return { ok: true };
   if (check.kind === 'refused') return check.refusal;
   const outcome = getClaimMeter().reserve(check.key.id, claims, check.key.claimCap, check.key.stripeCustomerId ?? null, now);
-  if (outcome.ok === false) return { ok: false, statusCode: 402, body: claimCapReachedBody(outcome) };
+  if (outcome.ok === false) {
+    // The usage record cannot be written: refused before any provider call (store/claim-meter.ts, H9).
+    if ('error' in outcome) return LEDGER_UNAVAILABLE;
+    return { ok: false, statusCode: 402, body: claimCapReachedBody(outcome) };
+  }
   return outcome;
 }
 
@@ -186,6 +193,9 @@ export function jobRecordScanId(jobId: string): string {
  * Run engine work for a key outside a request: reserve `maxClaims` first, run,
  * commit the verdicts of the result under `scanId`, release the rest. A key
  * that may not reserve throws ClaimMeterRefusedError before `run` is called.
+ * When the result's rows cannot be written the commit throws
+ * ClaimLedgerUnavailableError and the result is never returned, so no runner
+ * stores or delivers a verdict that has no usage row.
  */
 export async function meteredScan<T>(
   keyId: string | undefined,
