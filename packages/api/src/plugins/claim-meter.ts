@@ -36,8 +36,13 @@ declare module 'fastify' {
     claimReservation?: ClaimReservation;
     /** The record of this request, when it is replayable (openReplay). */
     replay?: ReplayEntry;
-    /** Claim ids already billed under the record's scan id when this request arrived. */
-    replayBilled?: ReadonlySet<string>;
+    /**
+     * Claim ids this request serves that were billed under the record's scan id
+     * before it, not by it: taken when the request arrives (what a repeat re-sends
+     * from the record) and again at each of its commits (what another request in
+     * flight billed meanwhile). Its billing metadata lists them `already_billed`.
+     */
+    replayBilled?: Set<string>;
   }
 }
 
@@ -114,6 +119,21 @@ function replayFor(request: FastifyRequest, scanId: string): string | undefined 
   return request.replay && request.replay.scanId === scanId ? request.replay.key : undefined;
 }
 
+/**
+ * Just before a commit under the record's scan id (no await in between): of the
+ * claims about to be committed, those that already have a row were billed by
+ * another request (an identical one in flight, a stream still running), not by
+ * this one. The commit writes no row for them, and this request reports them
+ * `already_billed`.
+ */
+function noteBilledElsewhere(request: FastifyRequest, scanId: string, claimIds: string[]): void {
+  if (replayFor(request, scanId) === undefined || !request.keyId || claimIds.length === 0) return;
+  const existing = new Set(getClaimMeter().committedClaimIds(request.keyId, scanId));
+  const billed = request.replayBilled ?? new Set<string>();
+  for (const id of claimIds) if (existing.has(id)) billed.add(id);
+  request.replayBilled = billed;
+}
+
 function refuse(reply: FastifyReply, refusal: MeterRefusal): void {
   reply.status(refusal.statusCode).send(refusal.body);
 }
@@ -159,11 +179,13 @@ export function commitClaims(request: FastifyRequest, issuedScanId: string, resu
 export function commitClaimsAll(request: FastifyRequest, scans: Array<{ scanId: string; result: unknown; provider: string }>): number {
   const reservation = request.claimReservation;
   if (!reservation) return 0;
-  return reservation.commitScans(scans.map((s) => {
+  const commits = scans.map((s) => {
     const scanId = recordScanId(s.scanId);
     const replay = replayFor(request, scanId);
     return { scanId, claims: billableClaims(s.result, s.provider), ...(replay !== undefined ? { replay } : {}) };
-  }));
+  });
+  for (const c of commits) noteBilledElsewhere(request, c.scanId, c.claims.map((claim) => claim.claimId));
+  return reservation.commitScans(commits);
 }
 
 /** Commit one streamed claim verdict before it is sent. Throws ClaimLedgerUnavailableError. */
@@ -177,7 +199,9 @@ export function commitStreamedClaim(
   const reservation = request.claimReservation;
   const claim = committedClaim(claimId, verdict, provider);
   const replay = replayFor(request, scanId);
-  if (reservation && claim) reservation.commitScans([{ scanId, claims: [claim], ...(replay !== undefined ? { replay } : {}) }]);
+  if (!reservation || !claim) return;
+  noteBilledElsewhere(request, scanId, [claim.claimId]);
+  reservation.commitScans([{ scanId, claims: [claim], ...(replay !== undefined ? { replay } : {}) }]);
 }
 
 /** Free whatever the request still holds. Safe to call more than once. */

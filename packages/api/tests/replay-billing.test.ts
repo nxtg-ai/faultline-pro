@@ -19,7 +19,7 @@ import { buildServer } from '../src/server.js';
 import { getKeyStore, resetKeyStore } from '../src/store/keys.js';
 import { getClaimMeter, resetClaimMeter } from '../src/store/claim-meter.js';
 import { resetRateLimiter } from '../src/store/ratelimit.js';
-import { resetUsageMeter } from '../src/store/usage.js';
+import { getUsageMeter, resetUsageMeter } from '../src/store/usage.js';
 import { resetCache } from '../src/store/cache.js';
 import { resetProviderSpendLedger } from '../src/store/provider-spend.js';
 import { resetCircuitBreaker } from '../src/store/circuit-breaker.js';
@@ -190,6 +190,8 @@ describe('POST /scan: a repeat within 7 days is served from the record, unbilled
     expect([control.extractCalls, control.verified]).toEqual([0, []]);
     expect(billed(key.id)).toEqual(['c1', 'c2', 'c3']);
     expect(usage(key.id)).toEqual({ used: 3, reserved: 0 });
+    // The repeat counts no scan toward the monthly quota either.
+    expect(getUsageMeter().getMonthlyCount(key.id)).toBe(1);
   });
 
   it('a repeat by a key at its cap is served, not refused: the record is read before the claims are reserved (H6 a)', async () => {
@@ -263,7 +265,8 @@ describe('POST /scan: a repeat within 7 days is served from the record, unbilled
     expect([a.statusCode, b.statusCode]).toEqual([200, 200]);
     expect(a.json().scanId).toBe(b.json().scanId);
     expect(billed(key.id).sort()).toEqual(['c1', 'c2', 'c3']);
-    expect(a.json().billing.billedClaims + b.json().billing.billedClaims).toBeGreaterThanOrEqual(3);
+    // Billing metadata agrees with the record: one response billed 3, the other 0 (H6 c).
+    expect([a.json().billing.billedClaims, b.json().billing.billedClaims].sort()).toEqual([0, 3]);
     expect(usage(key.id)).toEqual({ used: 3, reserved: 0 });
   });
 
@@ -337,6 +340,24 @@ describe.each(['GET', 'POST'] as const)('%s /scan/stream: billed when recorded, 
       unbilled: [{ claimId: 'c1', reason: 'already_billed' }, { claimId: 'c3', reason: 'already_billed' }],
     });
     expect(billed(key.id).sort()).toEqual(['c1', 'c2', 'c3']);
+    expect(usage(key.id)).toEqual({ used: 3, reserved: 0 });
+  });
+
+  it('a reconnect while the first stream is still running bills each claim once across both, and their billing agrees (H6 b, c)', async () => {
+    const key = customer();
+    const openC2 = gate('c2');
+    const openC3 = gate('c3');
+    const first = openStream(method, key.key, THREE);
+    await until(() => streamed(first).includes('c1'), 'c1 to arrive');
+    const second = openStream(method, key.key, THREE);
+    await until(() => streamed(second).includes('c1'), 'the reconnect to re-send c1');
+    openC2();
+    openC3();
+    await until(() => first.ended() && second.ended(), 'both streams to end');
+    expect(streamed(second)).toEqual(['c1', 'c2', 'c3']);
+    expect(control.extractCalls).toBe(1);
+    expect(billed(key.id).sort()).toEqual(['c1', 'c2', 'c3']);
+    expect((complete(first)?.billing.billedClaims ?? 0) + (complete(second)?.billing.billedClaims ?? 0)).toBe(3);
     expect(usage(key.id)).toEqual({ used: 3, reserved: 0 });
   });
 
