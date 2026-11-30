@@ -14,7 +14,7 @@ This is the one rule for when a Faultline claim is billed. The API's claim meter
 
 - Usage is written before anything is shown, on every path that verifies a claim.
 - A retry or a reconnect is billed again; a `POST /scan` or `POST /scan/deep` cache hit within 24 hours is not. A full-scan job keeps its result for 24 hours; a job lost before it finishes is voided (`job_lost`).
-- Voids are for verdicts that were never recorded (a failed provider call, a lost job), not for verdicts a caller did not read.
+- Voids are for verdicts that were never recorded (a failed provider call, a lost job), not for verdicts a caller did not read. One exception in the caller's favour, kept from the existing full-scan behaviour until full-scan results are stored durably: a finished full-scan job whose result was lost to a restart before its owner fetched it is voided, because the owner can no longer get what was billed.
 - What is billable, the price and the monthly cap do not change.
 
 ## Where it is stated to customers
