@@ -86,13 +86,24 @@ interface ScanBody {
 /**
  * The verify cap of a POST /scan: the plan's cap, or the request's `maxClaims` when
  * that is lower. Server-side only: the plan cap comes from the entitled tier, and
- * maxClaims can only lower it. The reservation, the cache key and
- * the engine all use this one number.
+ * maxClaims can only lower it. The reservation, the cache key (beside
+ * requestedMaxClaims) and the engine all use this one number.
  */
 export function scanVerifyCap(request: FastifyRequest): number {
   const plan = resolveVerifyPolicy(request.keyId ?? 'unknown', request.headers['x-user-tier']).cap;
+  const limit = requestedMaxClaims(request);
+  return limit === undefined ? plan : Math.min(plan, limit);
+}
+
+/**
+ * The `maxClaims` a POST /scan sent, as sent (the schema allows 1 to 1000), or
+ * undefined when it sent none. Part of the cache key beside the verify cap, at
+ * lookup and at insertion: two requests that differ only in it are different
+ * requests, even when the plan's cap makes them verify the same claims.
+ */
+export function requestedMaxClaims(request: FastifyRequest): number | undefined {
   const limit = (request.body as { maxClaims?: unknown } | undefined)?.maxClaims;
-  return typeof limit === 'number' && Number.isInteger(limit) && limit >= 1 ? Math.min(plan, limit) : plan;
+  return typeof limit === 'number' && Number.isInteger(limit) && limit >= 1 ? limit : undefined;
 }
 
 const SCAN_TEMPLATE_SCHEMA = {
@@ -125,7 +136,7 @@ function scanCacheLookup(request: FastifyRequest): CacheLookup | null {
   const body = (request.body ?? {}) as Partial<ScanBody>;
   if (body.pipelineConfig || typeof body.text !== 'string') return null;
   const provider = body.provider ?? 'gemini';
-  return { text: body.text, cacheProvider: provider, billingProvider: provider, verifyCap: scanVerifyCap(request) };
+  return { text: body.text, cacheProvider: provider, billingProvider: provider, verifyCap: scanVerifyCap(request), requestedLimit: requestedMaxClaims(request) };
 }
 
 export async function scanRoutes(fastify: FastifyInstance): Promise<void> {
@@ -217,7 +228,7 @@ export async function scanRoutes(fastify: FastifyInstance): Promise<void> {
 
       const caller = cacheCaller(request);
       // The lookup made when the reservation was sized (lib/cache-billing.ts): one lookup per request.
-      const hit = request.scanCacheHit !== undefined ? request.scanCacheHit : (caller === null ? null : getScanCache().get(caller, text, effectiveProvider, verifyCap));
+      const hit = request.scanCacheHit !== undefined ? request.scanCacheHit : (caller === null ? null : getScanCache().get(caller, text, effectiveProvider, verifyCap, requestedMaxClaims(request)));
       const cached = hit?.result;
       if (hit && cached) {
         reply.header('X-Cache', 'HIT');
@@ -302,7 +313,7 @@ export async function scanRoutes(fastify: FastifyInstance): Promise<void> {
           const scanId = `scan-${randomUUID()}`;
           committed = commitClaims(request, scanId, result, p) > 0;
           // The entry keeps this scan id, so a cache hit bills under it (not again).
-          if (caller !== null) getScanCache().set(caller, text, effectiveProvider, result as unknown as Record<string, unknown>, verifyCap, scanId);
+          if (caller !== null) getScanCache().set(caller, text, effectiveProvider, result as unknown as Record<string, unknown>, verifyCap, scanId, requestedMaxClaims(request));
           // Only recorded verdicts are published: a claim the scan did not verify (past the
           // verify cap or maxClaims) is not indexed as if it had been checked.
           getClaimIndex().ingest(

@@ -249,3 +249,43 @@ describe.each(['/scan', '/scan/deep'] as const)('%s: nothing is cached for verdi
     expect(getClaimMeter().usageFor(key.id).used).toBe(2);
   });
 });
+
+// H2: two POST /scan requests that differ only in maxClaims, both above the plan's cap,
+// verify the same number of claims; they still are different requests and must not share
+// one cache entry (and so one billedScanId). The requested limit, as sent, is in the key.
+describe('POST /scan: the requested maxClaims is part of the cache key', () => {
+  const send = (apiKey: string, maxClaims?: number) => app.inject({
+    method: 'POST', url: '/scan',
+    headers: { 'x-api-key': apiKey, 'content-type': 'application/json' },
+    payload: { text: TEXT, provider: 'openai', ...(maxClaims === undefined ? {} : { maxClaims }) },
+  });
+
+  it('maxClaims 9 and 10 over a plan cap of 8 are two entries: the second runs and is billed under its own scan', async () => {
+    const key = metered();
+    const nine = await send(key.key, 9);
+    expect([nine.statusCode, nine.headers['x-cache']]).toEqual([200, 'MISS']);
+    const ten = await send(key.key, 10);
+    expect([ten.statusCode, ten.headers['x-cache']]).toEqual([200, 'MISS']);
+    expect(ten.json().cache).toBeUndefined();
+    expect(fixture.scanCalls).toBe(2);
+    expect(ten.json().scanId).not.toBe(nine.json().scanId);
+    // Each request is billed under its own scan.
+    expect(billedClaims(key.id)).toHaveLength(4);
+    // The same request again is still a hit on its own entry, billed under its own scan.
+    const tenAgain = await send(key.key, 10);
+    expect(tenAgain.headers['x-cache']).toBe('HIT');
+    expect(tenAgain.json().cache.billedScanId).toBe(ten.json().scanId);
+    const nineAgain = await send(key.key, 9);
+    expect(nineAgain.headers['x-cache']).toBe('HIT');
+    expect(nineAgain.json().cache.billedScanId).toBe(nine.json().scanId);
+    expect(fixture.scanCalls).toBe(2);
+  });
+
+  it('no maxClaims and maxClaims equal to the plan cap are two entries', async () => {
+    const key = metered();
+    expect((await send(key.key)).headers['x-cache']).toBe('MISS');
+    expect((await send(key.key, 8)).headers['x-cache']).toBe('MISS');
+    expect((await send(key.key)).headers['x-cache']).toBe('HIT');
+    expect(fixture.scanCalls).toBe(2);
+  });
+});

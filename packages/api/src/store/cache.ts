@@ -22,10 +22,15 @@ const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
  * The verify cap is part of the key: a result verified under one plan's cap
  * must never be served to a plan with a different cap. The cap is normalised
  * the way the engine normalises it, so 8 and an invalid value share an entry.
+ * The limit the request asked for (POST /scan `maxClaims` as sent, or its
+ * absence) is part of the key too: two requests that differ only in it are
+ * different requests, even when the plan's cap makes them verify the same
+ * number of claims, so they never share an entry or the scan it is billed under.
  */
-function cacheKey(caller: string, text: string, provider: string, verifyCap: number): string {
+function cacheKey(caller: string, text: string, provider: string, verifyCap: number, requestedLimit?: number): string {
+  const limit = requestedLimit === undefined ? '' : `\0max=${requestedLimit}`;
   return createHash('sha256')
-    .update(`${caller}\0${text}\0${provider}\0cap=${resolveVerifyCap(verifyCap)}`)
+    .update(`${caller}\0${text}\0${provider}\0cap=${resolveVerifyCap(verifyCap)}${limit}`)
     .digest('hex');
 }
 
@@ -120,9 +125,12 @@ class ScanCache {
     this.ttlMs = ttlMs;
   }
 
-  /** `verifyCap` defaults to the engine default, the cap a scan() without options runs at. */
-  get(caller: string, text: string, provider: string, verifyCap: number = DEFAULT_VERIFY_CAP): CacheHit | null {
-    const key = cacheKey(caller, text, provider, verifyCap);
+  /**
+   * `verifyCap` defaults to the engine default, the cap a scan() without options runs at.
+   * `requestedLimit` is the limit the request sent (POST /scan `maxClaims`), undefined when it sent none.
+   */
+  get(caller: string, text: string, provider: string, verifyCap: number = DEFAULT_VERIFY_CAP, requestedLimit?: number): CacheHit | null {
+    const key = cacheKey(caller, text, provider, verifyCap, requestedLimit);
     const entry = this.store.get(key);
     if (!entry) { this._misses++; return null; }
     if (Date.now() > entry.expiresAt) {
@@ -138,6 +146,7 @@ class ScanCache {
   /**
    * Store a result for `caller`. Returns false when the result may not be cached.
    * `billedScanId` is the scan id the route bills the result under (minted when absent).
+   * `requestedLimit` is the limit the request sent, as at `get`.
    */
   set(
     caller: string,
@@ -146,6 +155,7 @@ class ScanCache {
     result: ScanResult,
     verifyCap: number = DEFAULT_VERIFY_CAP,
     billedScanId: string = `scan-${randomUUID()}`,
+    requestedLimit?: number,
   ): boolean {
     // Never cache a scan whose verification did not run (provider quota/auth/5xx).
     // A cached error report is a served defect that survives the key/config fix —
@@ -155,7 +165,7 @@ class ScanCache {
     if (hasUncheckedClaim(result)) return false;
     assertValidScanResult(result);
     if (holdsGroundedResults(result)) return false;
-    const key = cacheKey(caller, text, provider, verifyCap);
+    const key = cacheKey(caller, text, provider, verifyCap, requestedLimit);
     const now = Date.now();
     this.store.set(key, { result, cachedAt: now, expiresAt: now + this.ttlMs, billedScanId });
     return true;

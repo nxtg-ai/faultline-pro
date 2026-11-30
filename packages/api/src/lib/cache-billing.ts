@@ -43,6 +43,8 @@ export interface CacheLookup {
   /** The provider a billed row names when the verdict names none. */
   billingProvider: string;
   verifyCap?: number;
+  /** The limit the request sent (POST /scan `maxClaims`), undefined when none: part of the cache key. */
+  requestedLimit?: number;
 }
 
 /** A hit's billable claims that have no usage row yet under the scan id it is billed under. */
@@ -61,7 +63,7 @@ export function cacheHitOr(lookupOf: (request: FastifyRequest) => CacheLookup | 
   return (request) => {
     const lookup = lookupOf(request);
     const caller = lookup === null ? null : cacheCaller(request);
-    const hit = lookup === null || caller === null ? null : getScanCache().get(caller, lookup.text, lookup.cacheProvider, lookup.verifyCap);
+    const hit = lookup === null || caller === null ? null : getScanCache().get(caller, lookup.text, lookup.cacheProvider, lookup.verifyCap, lookup.requestedLimit);
     request.scanCacheHit = hit;
     return hit !== null && lookup !== null ? unbilledCachedClaims(hit, lookup.billingProvider) : miss(request);
   };
