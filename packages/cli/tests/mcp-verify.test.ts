@@ -628,6 +628,14 @@ describe('max_claims is the scan\'s verify limit', () => {
     expect(bodies.map((b) => JSON.parse(b))).toEqual([{ text: 'check this', maxClaims: 2 }]);
   });
 
+  // H3: POST /scan's schema takes maxClaims up to 1000; a larger max_claims got a 400 and a tool error.
+  it('hosted: a max_claims above POST /scan\'s maximum is sent as that maximum (1000)', async () => {
+    const bodies: string[] = [];
+    await verifyClaims({ text: 'check this', max_claims: 1001 }, { fetchImpl: capturingFetch(scanResult(), bodies), transport: hosted, audit: false });
+    await verifyClaims({ text: 'check this', max_claims: 1000 }, { fetchImpl: capturingFetch(scanResult(), bodies), transport: hosted, audit: false });
+    expect(bodies.map((b) => JSON.parse(b))).toEqual([{ text: 'check this', maxClaims: 1000 }, { text: 'check this', maxClaims: 1000 }]);
+  });
+
   it('hosted: without max_claims no limit is sent (the plan cap applies)', async () => {
     const bodies: string[] = [];
     await verifyClaims({ text: 'check this' }, { fetchImpl: capturingFetch(scanResult(), bodies), transport: hosted, audit: false });

@@ -91,8 +91,9 @@ function explainStatus(status: number, body: string): string {
 /** Options of one scan, on either transport. */
 export interface RunScanOptions {
   /**
-   * Verify at most this many claims. Hosted: sent as POST /scan `maxClaims`, which
-   * the API clamps to the plan's cap, so it verifies, records and bills no more.
+   * Verify at most this many claims. Hosted: sent as POST /scan `maxClaims` (at most
+   * HOSTED_MAX_CLAIMS, the schema's maximum), which the API clamps to the plan's cap,
+   * so it verifies, records and bills no more.
    * Local: the engine's verify cap, never above its default.
    */
   maxClaims?: number;
@@ -102,6 +103,19 @@ export interface RunScanOptions {
 function claimLimit(options: RunScanOptions): number | undefined {
   const n = options.maxClaims;
   return typeof n === 'number' && Number.isFinite(n) && n >= 1 ? Math.floor(n) : undefined;
+}
+
+/**
+ * The largest `maxClaims` POST /scan accepts (its body schema's maximum). A larger
+ * limit would be refused with 400, so the hosted transport sends this instead: the
+ * API clamps it to the plan's cap anyway, so the scan is the same plan-limited scan.
+ */
+export const HOSTED_MAX_CLAIMS = 1000;
+
+/** The `maxClaims` the hosted transport sends: the usable limit, never above POST /scan's maximum. */
+export function hostedClaimLimit(options: RunScanOptions): number | undefined {
+  const limit = claimLimit(options);
+  return limit === undefined ? undefined : Math.min(limit, HOSTED_MAX_CLAIMS);
 }
 
 /** Run a scan through the hosted API. */
@@ -120,12 +134,13 @@ export async function hostedScan(
   }
 
   const url = `${transport.apiUrl!.replace(/\/+$/, '')}/scan`;
+  const maxClaims = hostedClaimLimit(options);
   let res: Response;
   try {
     res = await fetchImpl(url, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-api-key': transport.apiKey },
-      body: JSON.stringify({ text, ...(provider ? { provider } : {}), ...(claimLimit(options) !== undefined ? { maxClaims: claimLimit(options) } : {}) }),
+      body: JSON.stringify({ text, ...(provider ? { provider } : {}), ...(maxClaims !== undefined ? { maxClaims } : {}) }),
     });
   } catch (err) {
     throw new HostedScanError(

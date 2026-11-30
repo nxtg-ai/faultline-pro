@@ -69,6 +69,7 @@ const BODY_SCHEMA = {
     },
     // Verify at most this many claims (never more than the plan's cap). The hosted MCP
     // tool sends its max_claims here, so it verifies, records and bills only what it shows.
+    // The maximum is HOSTED_MAX_CLAIMS in packages/cli/cli/transport.ts, which clamps to it.
     maxClaims: { type: 'integer', minimum: 1, maximum: 1000 },
   },
   additionalProperties: false,

@@ -268,4 +268,18 @@ describe('POST /mcp: max_claims is the inner scan\'s verify limit', () => {
     const zero = await app.inject({ method: 'POST', url: '/scan', headers: { 'content-type': 'application/json', 'x-api-key': key.key }, payload: { text: ten, provider: ENGINE_PROVIDER, maxClaims: 0 } });
     expect(zero.statusCode).toBe(400);
   });
+
+  // H3: POST /scan's schema takes maxClaims up to 1000. A max_claims above it got a 400 from
+  // the inner POST /scan and a tool error; it is clamped to 1000 before it is sent, so the
+  // call is a normal plan-limited scan.
+  it('max_claims above POST /scan\'s maximum (1001) is a normal plan-limited scan, not a tool error', async () => {
+    const key = meteredKey('over-max', 1_000);
+    const result = toolResult(await callTool(key.key, { text: THREE, provider: ENGINE_PROVIDER, max_claims: 1001 }));
+    expect(result.isError).toBeFalsy();
+    const out = result.structuredContent!;
+    expect(control.verifyCalls).toBe(3);
+    expect(verdicted(out).length).toBe(3);
+    expect(out.billing).toEqual(expect.objectContaining({ billedClaims: 3 }));
+    expect(rows(key.id).length).toBe(3);
+  });
 });
