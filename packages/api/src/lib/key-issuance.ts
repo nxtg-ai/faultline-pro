@@ -16,6 +16,19 @@ export const CUSTOMER_KEYS_CLOSED = {
   message: 'Customer API keys are not being issued yet. Only admin keys can be created.',
 } as const;
 
+/**
+ * An org key is a new key id, and the claim meter keeps one allowance per key
+ * id with the payer read from that key. An org key minted by a customer would
+ * get a fresh default cap and no `stripeCustomerId`, so its claims would be
+ * recorded with no payer, outside the caller's cap. Until an org key can carry
+ * its caller's payer and share the caller's allowance, only an API admin caller
+ * may mint one.
+ */
+export const ORG_KEY_REQUIRES_PAYER = {
+  error: 'org_key_requires_payer',
+  message: 'Org API keys are issued by an admin caller only. An org key minted by a customer key would have no payer and its own claim cap.',
+} as const;
+
 /** True when a key with these permissions may be issued now. */
 export function mayIssueKey(permissions: Permission[] | undefined): boolean {
   const perms = permissions ?? ['scan'];
