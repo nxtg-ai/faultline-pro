@@ -44,7 +44,14 @@ const JUNE = new Date('2026-06-15T12:00:00Z');
 
 function fileLines(): Array<Record<string, unknown>> {
   if (!existsSync(ledger)) return [];
-  return readFileSync(ledger, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>);
+  // A line spoiled by the '#' that ends a broken fragment is no JSON and never a row (N1): skipped.
+  return readFileSync(ledger, 'utf8').split('\n').filter(Boolean).flatMap((l) => {
+    try {
+      return [JSON.parse(l) as Record<string, unknown>];
+    } catch {
+      return [];
+    }
+  });
 }
 // A row line also carries `frame`, the id of the append it was written in (H9 b); the
 // contract fields are the rest, and the frame's own marker lines are not rows.
@@ -528,9 +535,13 @@ describe('meteredScan (work outside a request)', () => {
 // row on disk with no mark that it was refused. The next commit reused its seq, and a
 // restart kept the refused row and dropped the delivered one (seq not advancing).
 describe('a failed rollback fences the ledger (H9 b)', () => {
-  /** The append lands everything it was given, then reports a failure. */
+  /**
+   * The append lands everything it was given but the last newline, then reports a
+   * failure. (Changed for the N1 residual: an append that lands in full, newline
+   * included, is a commit, so a refused frame is one whose marker is incomplete.)
+   */
   const landThenFail = () => setClaimMeterAppendForTests((path, data) => {
-    writeFileSync(path, data, { flag: 'a' });
+    writeFileSync(path, data.slice(0, -1), { flag: 'a' });
     throw new Error('EIO after write');
   });
   const truncateFails = () => setClaimMeterTruncateForTests(() => { throw new Error('EIO on truncate'); });

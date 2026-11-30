@@ -347,10 +347,13 @@ describe('H9 on every route that commits claims', () => {
   // H9 (b): the batch's append landed its rows and failed, and the cut-back failed too.
   // The refused rows stayed unmarked, the next commit reused their seq, and a restart
   // kept the refused rows and dropped the delivered ones.
+  // Changed for the N1 residual: the append lands every byte but its commit marker's
+  // newline. An append that lands in full is a commit now (served, see below), so the
+  // refused case is a frame that landed all its rows but not a complete marker.
   it('a batch refused after its rows landed, with a failed cut-back, is never billed: later scans wait for the repair and survive a restart', async () => {
     const key = customer(1_000);
     setClaimMeterAppendForTests((path, data) => {
-      appendFileSync(path, data);
+      appendFileSync(path, data.slice(0, -1));
       throw new Error('EIO after write');
     });
     setClaimMeterTruncateForTests(() => { throw new Error('EIO on truncate'); });
@@ -376,6 +379,60 @@ describe('H9 on every route that commits claims', () => {
     const rebuilt = new ClaimMeter();
     expect(rebuilt.page(0, 100).records.map((r) => [r.seq, r.scanId])).toEqual([[1, scanId], [2, scanId]]);
     expect(rebuilt.usageFor(key.id).used).toBe(2);
+  });
+
+  // Residual of N1 (fault model: one failed append, then a restart). The append landed its
+  // whole frame, commit marker and newline included, and then reported an error; the
+  // cut-back failed. The request was answered 503, and a restart read the complete frame
+  // and counted the refused request. A frame that is on disk in full is a commit.
+  it('an append that lands its whole frame and then reports an error is a commit: served, and counted once after a restart', async () => {
+    const key = customer(1_000);
+    setClaimMeterAppendForTests((path, data) => {
+      appendFileSync(path, data);
+      setClaimMeterAppendForTests(null); // the one failed write
+      throw new Error('EIO reported after the write landed');
+    });
+    setClaimMeterTruncateForTests(() => { throw new Error('EIO on truncate'); });
+    const res = await post('/scan', key.key, { text: sentences(2), provider: ENGINE_PROVIDER });
+    expect(res.statusCode).toBe(200);
+    expect(Object.keys(res.json().verifications)).toHaveLength(2);
+    const scanId = (res.json().scanId as string).replace(/^scan-/, '');
+    expect(usage(key.id)).toEqual({ used: 2, reserved: 0 });
+    expect(ledgerText()).not.toContain('"kind":"abort"');
+
+    // A restart: a fresh meter reading the same file counts the served scan once.
+    resetClaimMeter();
+    expect(usage(key.id)).toEqual({ used: 2, reserved: 0 });
+    expect((await feed()).map((r) => [r.seq, r.scanId])).toEqual([[1, scanId], [2, scanId]]);
+    const next = await post('/scan', key.key, { text: sentences(1), provider: ENGINE_PROVIDER });
+    expect(next.statusCode).toBe(200);
+    expect(ledgerRows().map((r) => r.seq)).toEqual([1, 2, 3]);
+    expect(new ClaimMeter().usageFor(key.id).used).toBe(3);
+  });
+
+  it('an append that lands only part of its frame, with a failed cut-back, is marked aborted at once: refused, and never counted after a restart', async () => {
+    const key = customer(1_000);
+    expect((await post('/scan', key.key, { text: sentences(1), provider: ENGINE_PROVIDER })).statusCode).toBe(200);
+    // Everything but the commit marker's newline lands: the marker is not complete.
+    setClaimMeterAppendForTests((path, data) => {
+      appendFileSync(path, data.slice(0, -1));
+      setClaimMeterAppendForTests(null); // the one failed write
+      throw new Error('EIO part-way');
+    });
+    setClaimMeterTruncateForTests(() => { throw new Error('EIO on truncate'); });
+    const refused = await post('/scan', key.key, { text: sentences(2), provider: ENGINE_PROVIDER });
+    expect([refused.statusCode, refused.json()]).toEqual([503, { error: 'ledger_unavailable' }]);
+    expect(usage(key.id)).toEqual({ used: 1, reserved: 0 });
+    // Marked aborted before any later request or restart.
+    expect(ledgerText()).toMatch(/"rows":2\}#\n\{"kind":"abort","frame":"[^"]+"\}\n$/);
+
+    // A restart (the truncate still fails) counts only the first scan.
+    resetClaimMeter();
+    expect(usage(key.id)).toEqual({ used: 1, reserved: 0 });
+    const ok = await post('/scan', key.key, { text: sentences(1), provider: ENGINE_PROVIDER });
+    expect(ok.statusCode).toBe(200);
+    expect((await feed()).map((r) => r.seq)).toEqual([1, 2]);
+    expect(new ClaimMeter().usageFor(key.id).used).toBe(2);
   });
 
   it('GET and POST /scan/stream send no claim_verified event for a verdict they could not bill, and end with ledger_unavailable', async () => {

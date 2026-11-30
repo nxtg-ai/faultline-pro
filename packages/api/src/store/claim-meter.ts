@@ -349,6 +349,27 @@ function readLines(path: string): string[] {
   }
 }
 
+/**
+ * True when the file is exactly `sizeBefore` bytes followed by `data`: an append
+ * that reported an error landed every byte (the last one a newline). Any read
+ * error, a size that differs or a byte that differs is false.
+ */
+function landedInFull(path: string, sizeBefore: number | null, data: string): boolean {
+  if (sizeBefore === null) return false;
+  const expected = Buffer.from(data, 'utf8');
+  let fd: number | null = null;
+  try {
+    if (regularFileSize(path) !== sizeBefore + expected.length) return false;
+    fd = openSync(path, 'r');
+    const actual = Buffer.alloc(expected.length);
+    return readSync(fd, actual, 0, expected.length, sizeBefore) === expected.length && actual.equals(expected);
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) closeSync(fd);
+  }
+}
+
 /** True when the file is empty or its last byte is a newline (the next append starts a fresh line). */
 function endsOnLineBreak(path: string): boolean {
   let fd: number | null = null;
@@ -596,27 +617,55 @@ export class ClaimMeter {
    * Write lines in one append. False when they did not reach the file: the bytes
    * a failed append landed are cut back, so no partial row is left for a restart
    * to read. A failure counts in `ledgerWriteFailures` and closes admission. When
-   * the lines are a frame and the cut-back fails too, the meter is fenced.
+   * the lines are a frame and the cut-back fails too, the meter is fenced and the
+   * frame is marked aborted at once (abortFencedNow).
+   *
+   * An append that reports an error may still have landed in full (an error
+   * reported after the bytes reached the file). The tail is read back first: when
+   * every byte of this append is on disk, newline-terminated commit marker
+   * included, a restart would count it, so it IS a commit and true is returned.
+   * Answering 503 for it would refuse a request that a restart then bills.
    */
   private writeLines(lines: string[], frame?: string): boolean {
     const path = claimMeterLedgerPath();
     const sizeBefore = regularFileSize(path);
     const lineBroken = this.lineBroken;
+    // After a broken line, '#' spoils whatever fragment it ends (no longer JSON),
+    // so a write that lands only this prefix never completes a refused marker (N1).
+    const data = (lineBroken ? '#\n' : '') + lines.map((l) => l + '\n').join('');
     try {
-      // After a broken line, '#' spoils whatever fragment it ends (no longer JSON),
-      // so a write that lands only this prefix never completes a refused marker (N1).
-      appendToLedger(path, (lineBroken ? '#\n' : '') + lines.map((l) => l + '\n').join(''));
+      appendToLedger(path, data);
       this.lineBroken = false;
       return true;
     } catch {
+      if (landedInFull(path, sizeBefore, data)) {
+        this.lineBroken = false;
+        return true;
+      }
       this.writeFailures += 1;
       this.admissionClosed = true;
       if (!cutBack(path, sizeBefore)) {
         this.lineBroken = !endsOnLineBreak(path);
-        if (frame !== undefined && this.fence === null) this.fence = { frames: [frame], sizeBefore, lineBroken };
+        if (frame !== undefined && this.fence === null) {
+          this.fence = { frames: [frame], sizeBefore, lineBroken };
+          this.abortFencedNow();
+        }
       }
       return false;
     }
+  }
+
+  /**
+   * A refused frame could not be cut back: write its abort line now, so that a
+   * restart before the next write reads the fragment as refused, not only when
+   * the next reserve or commit repairs the fence. Admission stays closed (a probe
+   * reopens it). If the abort does not land either, the fence stays and boot
+   * repair (repairBootTail) handles the tail.
+   */
+  private abortFencedNow(): void {
+    const fence = this.fence;
+    if (fence === null) return;
+    if (this.writeLines(fence.frames.map((f) => JSON.stringify({ kind: 'abort', frame: f }))) && this.reconciles()) this.fence = null;
   }
 
   /**
