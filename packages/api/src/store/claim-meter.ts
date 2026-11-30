@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, truncateSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync, truncateSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { isBillableVerdict, MAX_CLAIM_ID_LENGTH, VERDICT_STATUSES, type VerdictStatus } from '@nxtg/faultline/lib/verdict-guard.js';
@@ -51,6 +51,13 @@ import { currentMonth } from './provider-spend.js';
  * frame, and the file then reads back exactly as memory holds it (reconciled). A
  * probe row never lifts a fence. Without the fence, the next commit would reuse
  * the refused rows' seqs.
+ *
+ * BOOT TAIL (N1). A line counts only once its newline landed, so a commit marker
+ * written without its newline never accepts its frame. On boot, before anything
+ * is served or written, a partial tail (an unterminated fragment, or the lines of
+ * a frame whose marker never landed) is cut back to the last complete line, or
+ * failing that each open frame is aborted on a fresh line; if neither write
+ * lands, the meter starts fenced. So no append is ever joined to a fragment.
  *
  * RESERVATIONS live in memory only. A route reserves the most claims it may
  * verify BEFORE any provider call; `reserve` is one synchronous
@@ -325,14 +332,101 @@ function cutBack(path: string, size: number | null): boolean {
   }
 }
 
+/**
+ * The file's newline-terminated lines. Bytes after the last newline are a
+ * fragment of a write that did not finish, never a line: a commit marker counts
+ * only once its newline landed (N1).
+ */
 function readLines(path: string): string[] {
   try {
     // A regular file only: a device such as /dev/full reads forever.
     if (!existsSync(path) || !statSync(path).isFile()) return [];
-    return readFileSync(path, 'utf8').split('\n');
+    const lines = readFileSync(path, 'utf8').split('\n');
+    lines.pop();
+    return lines;
   } catch {
     return [];
   }
+}
+
+/** True when the file is empty or its last byte is a newline (the next append starts a fresh line). */
+function endsOnLineBreak(path: string): boolean {
+  let fd: number | null = null;
+  try {
+    const size = regularFileSize(path);
+    if (size === null) return false;
+    if (size === 0) return true;
+    fd = openSync(path, 'r');
+    const last = Buffer.alloc(1);
+    return readSync(fd, last, 0, 1, size - 1) === 1 && last[0] === 0x0a;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) closeSync(fd);
+  }
+}
+
+/** The end of the file a restart may append after, and the frames left open past it. */
+interface LedgerTail {
+  /** Byte offset just after the last line that is not part of an unfinished write. */
+  boundary: number;
+  /** Frames with lines past the boundary: never committed, so they are refused. */
+  frames: string[];
+  /** True when the file does not end with a newline. */
+  fragment: boolean;
+}
+
+const FRAME_IN_TEXT = /"frame":"([^"\\]+)"/;
+
+function parseObject(text: string): Record<string, unknown> | null {
+  try {
+    const v = JSON.parse(text) as unknown;
+    return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Find a partial tail at the end of the file: an unterminated fragment, and the
+ * newline-terminated lines of frames whose commit or abort marker never landed
+ * with its newline. Null when the file ends on a complete line and leaves no
+ * frame open. Only the end is inspected: an unfinished frame in the middle of the
+ * file is already never read as rows, and the rows after it are kept.
+ */
+function inspectTail(path: string): LedgerTail | null {
+  let buf: Buffer;
+  try {
+    if (!existsSync(path) || !statSync(path).isFile()) return null;
+    buf = readFileSync(path);
+  } catch {
+    return null;
+  }
+  const lines: Array<{ start: number; text: string; value: Record<string, unknown> | null }> = [];
+  let start = 0;
+  for (let i = 0; i < buf.length; i++) {
+    if (buf[i] !== 0x0a) continue;
+    const text = buf.subarray(start, i).toString('utf8');
+    lines.push({ start, text, value: parseObject(text) });
+    start = i + 1;
+  }
+  const fragmentText = start < buf.length ? buf.subarray(start).toString('utf8') : null;
+  const closed = new Set<string>();
+  for (const { value: v } of lines) if (v && isString(v.frame) && (v.kind === 'commit' || v.kind === 'abort')) closed.add(v.frame);
+  const frames = new Set<string>();
+  const fragmentFrame = fragmentText === null ? undefined : FRAME_IN_TEXT.exec(fragmentText)?.[1];
+  if (fragmentFrame !== undefined) frames.add(fragmentFrame);
+  let boundary = start;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const { value: v, text } = lines[i];
+    const unfinished = v !== null && isString(v.frame) && !closed.has(v.frame) && (v.kind === 'header' || v.kind === 'usage' || v.kind === 'void');
+    // A blank line, or one that is no JSON at all (a fragment a later write ended), is never a row.
+    if (!unfinished && v !== null && text.trim() !== '') break;
+    if (unfinished) frames.add(v.frame as string);
+    boundary = lines[i].start;
+  }
+  if (fragmentText === null && frames.size === 0) return null;
+  return { boundary, frames: [...frames], fragment: fragmentText !== null };
 }
 
 const isString = (v: unknown): v is string => typeof v === 'string';
@@ -437,15 +531,39 @@ export class ClaimMeter {
   /** Set after a failed write: `reserve` refuses until a probe write reaches the file. */
   private admissionClosed = false;
   /** Set when a failed frame could not be cut back: nothing is reserved or committed until it is repaired. */
-  private fence: { frame: string; sizeBefore: number | null; lineBroken: boolean } | null = null;
+  private fence: { frames: string[]; sizeBefore: number | null; lineBroken: boolean } | null = null;
 
-  /** Read the file once per process, before the first read or write (readLedger's rules). */
+  /**
+   * Read the file once per process, before the first read or write (readLedger's
+   * rules), then repair a partial tail an earlier failed write left (repairBootTail).
+   */
   private ensureHydrated(): void {
     if (this.hydrated) return;
     this.hydrated = true;
     const read = readLedger(claimMeterLedgerPath());
     this.ledgerId = read.ledgerId;
     for (const row of read.rows) this.index(row);
+    this.repairBootTail();
+  }
+
+  /**
+   * BOOT TAIL (N1). A write that failed in an earlier process can leave an
+   * unterminated fragment, or a frame whose commit marker never landed with its
+   * newline, at the end of the file. Before anything is served or written, the
+   * tail is cut back to the last complete line; failing that, each open frame gets
+   * an abort line, written on a fresh line. If neither reaches the file, the meter
+   * starts fenced: nothing is reserved or committed until a repair works, so no
+   * append is ever joined to the fragment.
+   */
+  private repairBootTail(): void {
+    const path = claimMeterLedgerPath();
+    const tail = inspectTail(path);
+    if (tail === null) return;
+    if (cutBack(path, tail.boundary)) return;
+    this.lineBroken = tail.fragment;
+    if (this.writeLines(tail.frames.map((frame) => JSON.stringify({ kind: 'abort', frame }))) && this.reconciles()) return;
+    this.fence = { frames: tail.frames, sizeBefore: tail.boundary, lineBroken: false };
+    this.admissionClosed = true;
   }
 
   /** Count a row into memory. */
@@ -485,15 +603,17 @@ export class ClaimMeter {
     const sizeBefore = regularFileSize(path);
     const lineBroken = this.lineBroken;
     try {
-      appendToLedger(path, (lineBroken ? '\n' : '') + lines.map((l) => l + '\n').join(''));
+      // After a broken line, '#' spoils whatever fragment it ends (no longer JSON),
+      // so a write that lands only this prefix never completes a refused marker (N1).
+      appendToLedger(path, (lineBroken ? '#\n' : '') + lines.map((l) => l + '\n').join(''));
       this.lineBroken = false;
       return true;
     } catch {
       this.writeFailures += 1;
       this.admissionClosed = true;
       if (!cutBack(path, sizeBefore)) {
-        this.lineBroken = true;
-        if (frame !== undefined && this.fence === null) this.fence = { frame, sizeBefore, lineBroken };
+        this.lineBroken = !endsOnLineBreak(path);
+        if (frame !== undefined && this.fence === null) this.fence = { frames: [frame], sizeBefore, lineBroken };
       }
       return false;
     }
@@ -514,7 +634,7 @@ export class ClaimMeter {
       this.lineBroken = fence.lineBroken;
       repaired = true;
     } else {
-      repaired = this.writeLines([JSON.stringify({ kind: 'abort', frame: fence.frame })]);
+      repaired = this.writeLines(fence.frames.map((frame) => JSON.stringify({ kind: 'abort', frame })));
     }
     if (!repaired || !this.reconciles()) return false;
     this.fence = null;
