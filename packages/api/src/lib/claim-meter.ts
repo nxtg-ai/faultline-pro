@@ -8,13 +8,15 @@
  * measurement key (FAULTLINE_MEASUREMENT_KEY, keyId 'measurement'), admin keys
  * and every key without `metered: true` run exactly as they do with the meter
  * off. A metered key with no `claimCap` is refused (402 claim_cap_unset): the
- * meter fails closed. A metered key that was disabled, expired or deleted gets
+ * meter fails closed. A metered org key with no `stripeCustomerId` is refused
+ * (402 org_key_requires_payer): its rows would be billed to no one. A metered key that was disabled, expired or deleted gets
  * no new reservation (403 key_revoked); rows it already committed stay.
  */
 import { DEFAULT_VERIFY_CAP } from '@nxtg/faultline/cli/verify-cap.js';
 import { isBillableVerdict } from '@nxtg/faultline/lib/verdict-guard.js';
 import type { VerificationResult } from '@nxtg/faultline/types.js';
 import { getKeyStore, type ApiKey } from '../store/keys.js';
+import { getOrgStore } from '../store/orgs.js';
 import { MEASUREMENT_KEY_ID } from '../plugins/auth.js';
 import {
   getClaimMeter,
@@ -41,6 +43,7 @@ export interface ClaimCapReachedBody {
 export type MeterRefusal =
   | { ok: false; statusCode: 402; body: ClaimCapReachedBody }
   | { ok: false; statusCode: 402; body: { error: 'claim_cap_unset' } }
+  | { ok: false; statusCode: 402; body: { error: 'org_key_requires_payer' } }
   | { ok: false; statusCode: 403; body: { error: 'key_revoked' } };
 
 export type MeterOutcome = { ok: true; reservation?: ClaimReservation } | MeterRefusal;
@@ -56,6 +59,14 @@ type MeterCheck =
 const UNMETERED: MeterCheck = { kind: 'unmetered' };
 const REVOKED_CHECK: MeterCheck = { kind: 'refused', refusal: KEY_REVOKED };
 const CAP_UNSET_CHECK: MeterCheck = { kind: 'refused', refusal: CAP_UNSET };
+const ORG_KEY_NO_PAYER_CHECK: MeterCheck = { kind: 'refused', refusal: { ok: false, statusCode: 402, body: { error: 'org_key_requires_payer' } } };
+
+/**
+ * An org key: issued for an org (it carries `orgId`, which survives a restart
+ * and the org's deletion), or listed as one of an org's keys (a key issued
+ * before keys recorded their org).
+ */
+const isOrgKey = (key: ApiKey): boolean => key.orgId !== undefined || getOrgStore().isOrgKey(key.id);
 
 /**
  * Identities that are never metered, whatever the keystore holds: no owner
@@ -80,6 +91,9 @@ export function meterCheck(keyId: string | undefined, now: Date = new Date()): M
   if (isRevoked(key, now)) return REVOKED_CHECK;
   const cap = key.claimCap;
   if (typeof cap !== 'number' || !Number.isInteger(cap) || cap < 0) return CAP_UNSET_CHECK;
+  // A metered org key with no payer would write rows billed to no one (H3): refused
+  // until an admin gives it a stripeCustomerId.
+  if (key.stripeCustomerId === undefined && isOrgKey(key)) return ORG_KEY_NO_PAYER_CHECK;
   return { kind: 'metered', key: key as ApiKey & { claimCap: number } };
 }
 

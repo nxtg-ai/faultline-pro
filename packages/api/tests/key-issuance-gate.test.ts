@@ -59,8 +59,12 @@ describe('customer key issuance is closed', () => {
     const escalate = await server.inject({ method: 'POST', url: `/orgs/${org.id}/keys`, headers: asOrgAdmin, body: JSON.stringify({ name: 'k', permissions: ['admin'] }) });
     expect(escalate.statusCode).toBe(403);
     expect(getKeyStore().list().filter((k) => k.permissions.includes('admin')).length).toBe(0);
+    // Open or not, a customer org admin never mints an org key: it would have no
+    // payer and a fresh claim cap (H3, org-key-payer.test.ts).
     const open = await server.inject({ method: 'POST', url: `/orgs/${org.id}/keys`, headers: asOrgAdmin, body: JSON.stringify({ name: 'k', permissions: ['scan'] }) });
-    expect(open.statusCode).toBe(201);
+    expect(open.statusCode).toBe(403);
+    expect(JSON.parse(open.body).error).toBe('org_key_requires_payer');
+    expect(getKeyStore().list().length).toBe(1);
   });
 
   it('KG-6. PATCH cannot re-scope a key into a customer key while closed', async () => {

@@ -1,4 +1,4 @@
-import { mayIssueKey, CUSTOMER_KEYS_CLOSED } from '../lib/key-issuance.js';
+import { mayIssueKey, CUSTOMER_KEYS_CLOSED, ORG_KEY_REQUIRES_PAYER } from '../lib/key-issuance.js';
 import { isAdminKeyId } from '../plugins/auth.js';
 /**
  * Organization routes (D-162)
@@ -363,7 +363,7 @@ export async function orgRoutes(fastify: FastifyInstance): Promise<void> {
       preHandler: [requireApiKey],
       schema: {
         tags: ['Organizations'],
-        summary: 'Create a scoped API key for the org (admin only)',
+        summary: 'Create a scoped API key for the org (org admin and API admin caller only)',
         params: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
         body: {
           type: 'object',
@@ -392,6 +392,11 @@ export async function orgRoutes(fastify: FastifyInstance): Promise<void> {
       // admin could before; same audit, al:837ec6cea3437a7d).
       if (permissions.includes('admin') ? !isAdminKeyId(request.keyId) : !mayIssueKey(permissions)) {
         return reply.status(403).send(CUSTOMER_KEYS_CLOSED);
+      }
+      // An org role is not a payer: a customer caller's org key would get a
+      // fresh cap and no stripeCustomerId (H3). Only an API admin mints one.
+      if (!isAdminKeyId(request.keyId)) {
+        return reply.status(403).send(ORG_KEY_REQUIRES_PAYER);
       }
       try {
         const { orgKey, apiKey } = getOrgStore().createOrgKey(

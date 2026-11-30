@@ -272,7 +272,9 @@ class OrgStore {
       throw new Error(`Org key limit reached (max ${MAX_ORG_KEYS}).`);
     }
     // A non-admin org key is metered at the default cap, like every issued key.
-    const apiKey = getKeyStore().create(`[${org.slug}] ${keyName}`, permissions, undefined, issuedKeyBilling(permissions));
+    // The key records its org, so it is still known as an org key after a restart
+    // (this store is in memory) or the org's deletion.
+    const apiKey = getKeyStore().create(`[${org.slug}] ${keyName}`, permissions, undefined, issuedKeyBilling(permissions), { orgId });
     const orgKey: OrgKey = {
       keyId:   apiKey.id,
       keyName,
@@ -282,6 +284,14 @@ class OrgStore {
     org.keys.push(orgKey);
     org.updatedAt = new Date().toISOString();
     return { orgKey, apiKey };
+  }
+
+  /** True when `keyId` is listed as a key of any org. */
+  isOrgKey(keyId: string): boolean {
+    for (const org of this.orgs.values()) {
+      if (org.keys.some((k) => k.keyId === keyId)) return true;
+    }
+    return false;
   }
 
   revokeOrgKey(orgId: string, keyId: string): boolean {
