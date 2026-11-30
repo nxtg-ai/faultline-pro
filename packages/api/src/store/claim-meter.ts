@@ -482,6 +482,12 @@ export class ClaimMeter {
     return [...(this.usageByScan.get(usageKey(keyId, scanId)) ?? [])];
   }
 
+  /** Usage identifiers `keyId` committed under `scanId` that no void row cancels yet. */
+  unvoidedIdentifiers(keyId: string, scanId: string): string[] {
+    this.ensureHydrated();
+    return this.committedIdentifiers(keyId, scanId).filter((id) => !this.byIdentifier.has(voidIdentifier(id)));
+  }
+
   /**
    * Rows with seq > `after`, in seq order, at most `limit`. Read only: it
    * changes nothing in memory or on disk (hydration reads the file once).

@@ -15,7 +15,7 @@ import type { Claim, VerificationResult } from '@nxtg/faultline/types.js';
 import { ENGINE_PROVIDER, ONE_SOURCE, placeholderProviderKey } from './helpers/engine-stand-in.js';
 import { buildServer } from '../src/server.js';
 import { getKeyStore, resetKeyStore, type KeyScope } from '../src/store/keys.js';
-import { getClaimMeter, resetClaimMeter, type UsageRecord } from '../src/store/claim-meter.js';
+import { getClaimMeter, resetClaimMeter, setClaimMeterAppendForTests, type UsageRecord } from '../src/store/claim-meter.js';
 import { jobRecordScanId } from '../src/lib/claim-meter.js';
 import { resetRateLimiter } from '../src/store/ratelimit.js';
 import { resetUsageMeter } from '../src/store/usage.js';
@@ -24,7 +24,7 @@ import { cacheCaller } from '../src/lib/cache-caller.js';
 import { resolveVerifyPolicy } from '../src/plugins/verify-cap.js';
 import { resetProviderSpendLedger } from '../src/store/provider-spend.js';
 import { resetCircuitBreaker } from '../src/store/circuit-breaker.js';
-import { describeJob, getFullScanJobStore, resetFullScanJobStore, setFullScanLedgerAppendForTests } from '../src/store/full-scan-jobs.js';
+import { describeJob, getFullScanJobStore, JOB_RETENTION_MS, resetFullScanJobStore, setFullScanLedgerAppendForTests, type FullScanLedgerRow } from '../src/store/full-scan-jobs.js';
 import { resetFullScanEstimateLimiter } from '../src/routes/full-scan.js';
 import { getJobScheduler, getJobStore, resetJobStore, resetJobScheduler } from '../src/store/jobs.js';
 import { getScanQueue, resetScanQueue } from '../src/store/scan-queue.js';
@@ -46,8 +46,9 @@ const control = {
   extractFails: false,
   /** Verdict per claim id; default supported. */
   verdicts: {} as Record<string, Verdict>,
-  /** While set, every verify waits on it. */
+  /** While set, every verify waits on it (only the claims in `gatedIds`, when that is set). */
   gate: null as Promise<void> | null,
+  gatedIds: null as Set<string> | null,
   /** While set, extraction rewrites "hours" as "days", so each sentence gets a coverage re-check. */
   rewriteHours: false,
 };
@@ -65,7 +66,7 @@ vi.mock('@nxtg/faultline/providers/registry.js', async (importOriginal) => {
     },
     verifyClaim: async (claim: Claim): Promise<VerificationResult> => {
       control.verifyCalls += 1;
-      if (control.gate) await control.gate;
+      if (control.gate && (control.gatedIds === null || control.gatedIds.has(claim.id))) await control.gate;
       return { claimId: claim.id, status: 'supported', explanation: 'ok', sources: ONE_SOURCE, ...control.verdicts[claim.id] } as VerificationResult;
     },
     generateCritiqueAndPrompt: async () => ({ critique: '', improvedPrompt: '' }),
@@ -95,7 +96,7 @@ beforeEach(async () => {
   process.env.FAULTLINE_PROVIDER_SPEND_LEDGER = join(dir, 'provider-spend.jsonl');
   process.env.FAULTLINE_FULL_JOBS_LEDGER = join(dir, 'full-scan-jobs.jsonl');
   process.env.FAULTLINE_GROUNDING_LEDGER = join(dir, 'grounding.jsonl');
-  Object.assign(control, { extractCalls: 0, verifyCalls: 0, extractFails: false, verdicts: {}, gate: null });
+  Object.assign(control, { extractCalls: 0, verifyCalls: 0, extractFails: false, verdicts: {}, gate: null, gatedIds: null });
   resetClaimMeter();
   resetKeyStore();
   resetRateLimiter();
@@ -1130,5 +1131,170 @@ describe('voids: a full-scan result its owner can never see', () => {
     expect(voidRows()).toEqual([]);
     expect(getClaimMeter().status()).toEqual(statusBefore);
     expect(getClaimMeter().usageFor(key.id).used).toBe(usedBefore);
+  });
+
+  describe('expiry: a result never returned within 24 h', () => {
+    // Only Date is faked: inject, the run queue and `until` keep real timers. The base is
+    // mid-month, so moving past the 24 h retention never crosses into another period.
+    const BASE = Date.parse('2026-11-10T12:00:00.000Z');
+    const PERIOD = '2026-11';
+    const PAST_RETENTION = BASE + JOB_RETENTION_MS + 3_600_000;
+
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(BASE);
+    });
+    afterEach(() => {
+      setClaimMeterAppendForTests(null);
+      vi.useRealTimers();
+    });
+
+    const usageIds = () => ledgerRows().filter((r) => r.kind === 'usage').map((r) => r.identifier);
+    const usedIn = (keyId: string) => getClaimMeter().usageFor(keyId, PERIOD).used;
+
+    it('a job its owner never polled is voided when pruning drops it, and a later poll reads job_expired', async () => {
+      const key = customer(100);
+      const jobId = await finishedJob(key, 3, 'idem-expire-0001');
+      expect(usedIn(key.id)).toBe(3);
+      vi.setSystemTime(PAST_RETENTION);
+      getFullScanJobStore().prune();
+      // Voided by the prune itself: no request is needed.
+      expect(voidRows().map((v) => v.voids)).toEqual(usageIds());
+      expect(usedIn(key.id)).toBe(0);
+      const expired = await get(`/scan/full/${jobId}`, key.key);
+      expect(expired.statusCode).toBe(410);
+      expect(expired.json()).toEqual({ error: 'job_expired' });
+      expect(voidRows().length).toBe(3);
+      expect(usedIn(key.id)).toBe(0);
+    });
+
+    /** Rows of the full-scan job ledger that record the expiry void, for one job. */
+    function voidMarks(jobId: string): FullScanLedgerRow[] {
+      const path = process.env.FAULTLINE_FULL_JOBS_LEDGER as string;
+      if (!existsSync(path)) return [];
+      return readFileSync(path, 'utf8').split('\n').filter((l) => l.trim() !== '')
+        .map((l) => JSON.parse(l) as FullScanLedgerRow)
+        .filter((r) => r.jobId === jobId && r.undeliveredVoidedAt !== undefined);
+    }
+
+    it('a delivered job is never voided at expiry, across a restart; an undelivered one beside it is', async () => {
+      const seen = customer(100);
+      const unseen = customer(100);
+      const seenJob = await finishedJob(seen, 2, 'idem-expire-0002');
+      const unseenJob = await finishedJob(unseen, 2, 'idem-expire-0003');
+      const served = await get(`/scan/full/${seenJob}`, seen.key);
+      expect(served.json().progress.filter((p: { status: string }) => p.status === 'served').length).toBe(2);
+      restart();
+      vi.setSystemTime(PAST_RETENTION);
+      getFullScanJobStore().prune();
+      expect(usedIn(seen.id)).toBe(2);
+      expect(voidMarks(seenJob)).toEqual([]);
+      expect(usedIn(unseen.id)).toBe(0);
+      expect(voidRows().length).toBe(2);
+      expect(new Set(voidRows().map((v) => v.keyId))).toEqual(new Set([unseen.id]));
+      expect((await get(`/scan/full/${seenJob}`, seen.key)).json()).toEqual({ error: 'job_expired' });
+      expect(usedIn(seen.id)).toBe(2);
+      expect(voidMarks(unseenJob).length).toBe(1);
+    });
+
+    it('a job seen only while it ran, and never polled once complete, is voided whole at expiry', async () => {
+      const key = customer(100);
+      const est = await post('/scan/full/estimate', key.key, { text: sentences(3), provider: ENGINE_PROVIDER });
+      let open!: () => void;
+      control.gate = new Promise<void>((resolve) => { open = resolve; });
+      control.gatedIds = new Set(['c3']);
+      const start = await post('/scan/full', key.key, { estimateId: est.json().estimateId }, { 'idempotency-key': 'idem-expire-0008' });
+      const jobId = start.json().jobId as string;
+      await until(() => control.verifyCalls >= 3, 'the job to verify');
+      const midRun = await get(`/scan/full/${jobId}`, key.key);
+      expect(midRun.json().status).toBe('running');
+      expect(midRun.json().progress.filter((p: { status: string }) => p.status === 'served').length).toBe(2);
+      open();
+      await until(() => usage(key.id).used === 3 && usage(key.id).reserved === 0, 'the job to commit');
+      vi.setSystemTime(PAST_RETENTION);
+      getFullScanJobStore().prune();
+      expect(voidRows().map((v) => v.voids)).toEqual(usageIds());
+      expect(usedIn(key.id)).toBe(0);
+    });
+
+    it('a poll answering job_expired between two prunes voids the job before it answers', async () => {
+      const key = customer(100);
+      await finishedJob(key, 3, 'idem-expire-0009');
+      const jobId = getFullScanJobStore().jobForIdempotencyKey(key.id, 'idem-expire-0009')!.jobId;
+      vi.setSystemTime(BASE + JOB_RETENTION_MS - 20_000);
+      getFullScanJobStore().prune();
+      expect(voidRows()).toEqual([]);
+      // Under a minute later: the poll does not prune again.
+      vi.setSystemTime(BASE + JOB_RETENTION_MS + 20_000);
+      const expired = await get(`/scan/full/${jobId}`, key.key);
+      expect(expired.json()).toEqual({ error: 'job_expired' });
+      expect(voidRows().map((v) => v.voids)).toEqual(usageIds());
+      expect(usedIn(key.id)).toBe(0);
+    });
+
+    it('a job reloaded after a restart and never polled is voided by the prune alone', async () => {
+      const key = customer(100);
+      const jobId = await finishedJob(key, 3, 'idem-expire-0004');
+      restart();
+      vi.setSystemTime(PAST_RETENTION);
+      getFullScanJobStore().prune();
+      expect(voidRows().map((v) => v.voids)).toEqual(usageIds());
+      expect(usedIn(key.id)).toBe(0);
+      expect(voidMarks(jobId).length).toBe(1);
+    });
+
+    it('a restart after the voids but before the mark reached the disk voids exactly once, then marks', async () => {
+      const key = customer(100);
+      const jobId = await finishedJob(key, 3, 'idem-expire-0005');
+      vi.setSystemTime(PAST_RETENTION);
+      setFullScanLedgerAppendForTests(() => { throw new Error('disk full'); });
+      getFullScanJobStore().prune();
+      expect(voidRows().length).toBe(3);
+      expect(voidMarks(jobId)).toEqual([]);
+      setFullScanLedgerAppendForTests(null);
+      restart();
+      getFullScanJobStore().prune();
+      expect(voidRows().length).toBe(3);
+      expect(voidRows().map((v) => v.voids)).toEqual(usageIds());
+      expect(usedIn(key.id)).toBe(0);
+      expect(voidMarks(jobId).length).toBe(1);
+      // A further prune, and another restart, write nothing more.
+      getFullScanJobStore().prune();
+      restart();
+      getFullScanJobStore().prune();
+      expect(voidRows().length).toBe(3);
+      expect(voidMarks(jobId).length).toBe(1);
+    });
+
+    it('a void that could not be written leaves the job unmarked, and the next prune (after a restart) voids it once', async () => {
+      const key = customer(100);
+      const jobId = await finishedJob(key, 3, 'idem-expire-0006');
+      vi.setSystemTime(PAST_RETENTION);
+      setClaimMeterAppendForTests(() => { throw new Error('disk full'); });
+      getFullScanJobStore().prune();
+      expect(voidRows()).toEqual([]);
+      expect(voidMarks(jobId)).toEqual([]);
+      setClaimMeterAppendForTests(null);
+      restart();
+      getFullScanJobStore().prune();
+      expect(voidRows().map((v) => v.voids)).toEqual(usageIds());
+      expect(usedIn(key.id)).toBe(0);
+      expect(voidMarks(jobId).length).toBe(1);
+    });
+
+    it('with the meter off a prune past retention appends nothing; once it is on, the next prune voids', async () => {
+      const key = customer(100);
+      const jobId = await finishedJob(key, 2, 'idem-expire-0007');
+      const before = readFileSync(ledgerPath(), 'utf8');
+      vi.setSystemTime(PAST_RETENTION);
+      delete process.env.FAULTLINE_CLAIM_METER;
+      getFullScanJobStore().prune();
+      expect(readFileSync(ledgerPath(), 'utf8')).toBe(before);
+      expect(voidMarks(jobId)).toEqual([]);
+      process.env.FAULTLINE_CLAIM_METER = '1';
+      getFullScanJobStore().prune();
+      expect(voidRows().length).toBe(2);
+      expect(usedIn(key.id)).toBe(0);
+    });
   });
 });

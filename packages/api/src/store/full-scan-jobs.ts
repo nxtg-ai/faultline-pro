@@ -11,6 +11,8 @@ import {
 } from '@nxtg/faultline/cli/scan.js';
 import type { ManagedScanCostEvent } from './costs.js';
 import { PROVIDER_BUDGET_EXHAUSTED, providerBudgetRefuses } from '../plugins/provider-spend-cap.js';
+import { getClaimMeter, isClaimMeterEnabled } from './claim-meter.js';
+import { jobRecordScanId } from '../lib/claim-meter.js';
 
 /**
  * full-scan-jobs.ts — estimates, jobs, the run queue and the terminal-job ledger
@@ -23,6 +25,13 @@ import { PROVIDER_BUDGET_EXHAUSTED, providerBudgetRefuses } from '../plugins/pro
  *
  * JOBS live in memory while the process lives (24 h for a finished one). At most
  * FAULTLINE_FULL_MAX_RUNNING run at once; the rest wait FIFO as `queued`.
+ *
+ * EXPIRY: when a job passes the 24 h retention and no GET ever returned its
+ * completed result to its owner (no `resultDeliveredAt` on its row), pruning voids
+ * every claim the meter committed for it before the result is dropped, whether or
+ * not the owner ever polls again. A job seen only while it ran is voided whole. The void runs first and an `undeliveredVoidedAt`
+ * copy of the row is appended only once nothing is left to void, so a restart
+ * in between voids again (the meter skips voids already written) and never skips.
  *
  * THE LEDGER (append-only JSONL on the faultline_ledgers volume, like
  * provider-spend.ts) receives one row per terminal job, so a deploy between a job
@@ -164,6 +173,8 @@ export interface FullScanJob {
   metered?: boolean;
   /** When a GET first returned this job's verdicts to its owner (see FullScanLedgerRow.resultServedAt). Metered jobs only. */
   resultServedAt?: string;
+  /** When a GET first returned this job's completed result to its owner (see FullScanLedgerRow.resultDeliveredAt). Metered jobs only. */
+  resultDeliveredAt?: string;
 }
 
 /** One terminal job on disk. Counts and ids only (see the header). */
@@ -189,6 +200,18 @@ export interface FullScanLedgerRow {
    * a job wins on reload). A served result is never voided by the claim meter.
    */
   resultServedAt?: string;
+  /**
+   * When a GET first returned this job's completed result (a done or stopped job,
+   * with its result) to its owner. Another copy of the terminal row. A job with it
+   * is never voided at expiry.
+   */
+  resultDeliveredAt?: string;
+  /**
+   * When pruning, past JOB_RETENTION_MS, found every claim the meter committed for
+   * this undelivered job voided. Another copy of the terminal row; never set
+   * together with resultDeliveredAt.
+   */
+  undeliveredVoidedAt?: string;
 }
 
 /** A started job as a replayed POST /scan/full answers it (in memory or reloaded from the ledger). */
@@ -394,6 +417,7 @@ export function ledgerRowFor(job: FullScanJob & { status: TerminalStatus; finish
     reasons: tally(view.unserved, (u) => u.reason) as Partial<Record<UnservedReason, number>>,
     unserved: view.unserved,
     ...(job.resultServedAt !== undefined ? { resultServedAt: job.resultServedAt } : {}),
+    ...(job.resultDeliveredAt !== undefined ? { resultDeliveredAt: job.resultDeliveredAt } : {}),
   };
 }
 
@@ -718,6 +742,20 @@ class FullScanJobStore {
   }
 
   /**
+   * Record that the owner was shown a metered job's completed result (a done or
+   * stopped job, with its result), once, as a copy of its terminal row. Only this
+   * mark keeps the job's claims billed past JOB_RETENTION_MS (voidUndelivered).
+   */
+  markResultDelivered(job: FullScanJob, now: Date = new Date()): void {
+    if (job.metered !== true || job.resultDeliveredAt !== undefined) return;
+    if ((job.status !== 'done' && job.status !== 'stopped') || job.result === undefined) return;
+    job.resultDeliveredAt = now.toISOString();
+    const row = this.ledgerRows.get(job.jobId);
+    if (!row) return;
+    this.persist({ ...row, resultDeliveredAt: job.resultDeliveredAt });
+  }
+
+  /**
    * Find a job for its owner. Another key's job answers exactly like an id we
    * never issued, so a job id never leaks across keys.
    */
@@ -731,8 +769,35 @@ class FullScanJobStore {
     const row = this.ledgerRows.get(jobId);
     if (row && row.keyId !== keyId) return JOB_NOT_FOUND;
     if (createdAt === null) return JOB_NOT_FOUND;
-    if (now - createdAt > JOB_RETENTION_MS) return JOB_EXPIRED;
+    if (now - createdAt > JOB_RETENTION_MS) {
+      // Between two prunes: settle it now, so an expired answer never leaves it billed.
+      if (row) this.voidUndelivered(row, now);
+      return JOB_EXPIRED;
+    }
     return row ? { kind: 'row', row } : JOB_LOST;
+  }
+
+  /**
+   * Void the committed claims of a job past retention whose completed result no
+   * GET ever returned to its owner (see the header, EXPIRY). Idempotent: a row
+   * already marked, or one delivered, is left alone; the meter skips voids already written.
+   * With the meter off nothing is appended, voids or marks. A void that could not
+   * be written leaves the row unmarked, so the next prune tries again. Never throws:
+   * it runs from the prune timer.
+   */
+  private voidUndelivered(row: FullScanLedgerRow, now: number): void {
+    if (row.resultDeliveredAt !== undefined || row.undeliveredVoidedAt !== undefined) return;
+    if (!isClaimMeterEnabled()) return;
+    try {
+      const meter = getClaimMeter();
+      const scanId = jobRecordScanId(row.jobId);
+      if (meter.committedIdentifiers(row.keyId, scanId).length === 0) return;
+      meter.voidScan(row.keyId, scanId, new Date(now));
+      if (meter.unvoidedIdentifiers(row.keyId, scanId).length > 0) return;
+      this.persist({ ...row, undeliveredVoidedAt: new Date(now).toISOString() });
+    } catch {
+      // Left unmarked: the next prune tries again.
+    }
   }
 
   // Ledger
@@ -859,11 +924,20 @@ class FullScanJobStore {
     if (now - this.lastPrune >= PRUNE_ON_ACCESS_MS) this.prune(now);
   }
 
-  /** Drop expired estimates, terminal jobs and replay entries past retention, and ledger rows past the report window. */
+  /**
+   * Drop expired estimates, terminal jobs and replay entries past retention, and
+   * ledger rows past the report window. First, every terminal job past retention
+   * whose result was never served has its committed claims voided (voidUndelivered),
+   * from its ledger row, so a job reloaded after a restart is settled too.
+   */
   prune(now: number = Date.now()): void {
     this.lastPrune = now;
     for (const estimate of [...this.estimates.values()]) {
       if (estimate.expiresAt <= now) this.dropEstimate(estimate);
+    }
+    for (const row of [...this.ledgerRows.values()]) {
+      const createdAt = jobIdCreatedAt(row.jobId, now);
+      if (createdAt !== null && now - createdAt > JOB_RETENTION_MS) this.voidUndelivered(row, now);
     }
     for (const job of [...this.jobs.values()]) {
       if (!isTerminal(job.status) || now - job.createdAt <= JOB_RETENTION_MS) continue;

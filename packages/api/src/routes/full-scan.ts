@@ -291,6 +291,8 @@ function settleJobClaims(reservation: ClaimReservation, job: FullScanJob, progre
  * owner committed for the job is cancelled, once (a void identifier already
  * recorded is skipped). A failed job commits nothing, so it has nothing to void.
  * With the meter off nothing is appended to the usage record, voids included.
+ * A job whose completed result was never returned is voided when it expires,
+ * by the job store's prune, with no request (FullScanJobStore.prune).
  */
 function voidUnseenResult(jobId: string, keyId: string, served: boolean): void {
   if (served || !isClaimMeterEnabled()) return;
@@ -337,6 +339,8 @@ function sendLookup(reply: FastifyReply, jobId: string, keyId: string, stop: boo
   const view = describeJob(found.job);
   // The owner now holds verdicts: the job's result counts as served, so it is never voided.
   if (view.progress.some((p) => p.status === 'served')) store.markResultServed(found.job);
+  // The completed result reached its owner: its claims stay billed past expiry.
+  if (view.result !== undefined) store.markResultDelivered(found.job);
   return reply.status(200).send(view);
 }
 
