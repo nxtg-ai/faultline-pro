@@ -886,7 +886,7 @@ components:
         period: { type: string, description: 'YYYY-MM (UTC) of ts.', example: "2026-11" }
         kind: { type: string, enum: [usage, void] }
         keyId: { type: string, description: The key id, never the key. }
-        stripeCustomerId: { type: string, nullable: true, description: "The key's customer when the scan's claims were reserved: at the request for a scan or stream, at POST /scan/full for a full-scan job, when the run starts for queued, job, schedule and bulk work. A later rebind does not change it." }
+        stripeCustomerId: { type: string, nullable: true, description: "The key's payer. A key's payer is set once (PATCH /keys/{id} refuses to change it), and each reservation also holds the payer it was made under, so a row always carries the customer bound when its claims were reserved. A void copies the payer of the row it cancels." }
         scanId: { type: string, format: uuid }
         claimId: { type: string, maxLength: 58 }
         verdict: { type: string, enum: [supported, contradicted, mixed], description: 'Only a billable verdict (isBillableVerdict) is recorded: supported, contradicted or mixed, with at least one source, an engine-set retriever and no API error. An unverified verdict is never billed.' }
@@ -1450,7 +1450,7 @@ paths:
                 stripeCustomerId:
                   type: string
                   pattern: '^cus_[A-Za-z0-9]{1,64}$'
-                  description: Copied onto each usage row of scans admitted after the change; a scan already running keeps the customer it was admitted under (scope keys:write).
+                  description: The key's payer, copied onto every usage row the key's scans commit (scope keys:write). Set once; PATCH /keys/{id} refuses to change or clear it (409 payer_change_requires_new_key). A new payer means a new key.
                 scopes:
                   type: array
                   uniqueItems: true
@@ -1503,9 +1503,8 @@ paths:
       operationId: updateKey
       summary: Update a key's name, permissions, expiry or billing binding
       description: >
-        `null` clears expiresAt, claimCap or stripeCustomerId, except that a
-        metered non-admin key cannot have its claimCap cleared (400
-        claim_cap_required). A non-admin key's claimCap must be an integer
+        `null` clears expiresAt or claimCap, except that a metered non-admin
+        key cannot have its claimCap cleared (400 claim_cap_required). A non-admin key's claimCap must be an integer
         from 100 to 10000 (400 claim_cap_out_of_range). A numeric string cap
         is coerced like every other field ("500" is 500), and the rule is on
         the coerced value. The check is on the key as it will be after the
@@ -1514,10 +1513,17 @@ paths:
         ends up metered must have one (400 claim_cap_required), and an
         admin key re-scoped to non-admin becomes metered with claimCap 1000
         unless the same patch sets metered or claimCap (a cap it already
-        holds is kept and checked). A refused patch changes nothing. A new
-        stripeCustomerId applies to rows committed from then on; past rows keep
-        theirs. Setting metered, claimCap, stripeCustomerId or scopes needs
-        scope keys:write; granting scopes needs an admin key.
+        holds is kept and checked). A refused patch changes nothing.
+        A key's payer (stripeCustomerId) is set once (docs/billing-event.md,
+        rule 5): a new payer means a new key. Changing a key's
+        stripeCustomerId to a different value, or clearing it, is refused
+        with 409 payer_change_requires_new_key. A key with none may be given
+        one only while nothing has been accepted on it (no usage row, no
+        claims reserved, no queued scan, job, schedule, bulk upload or open
+        full-scan job); otherwise the same 409. Sending the value the key
+        already has, or null on a key with none, changes nothing. Setting
+        metered, claimCap, stripeCustomerId or scopes needs scope
+        keys:write; granting scopes needs an admin key.
 
         **Requires admin-level API key.**
       tags:
@@ -1562,6 +1568,18 @@ paths:
           description: Not an admin key, or a scope the caller lacks (`scope_required`, `admin_required`).
         "404":
           description: No key found with the given ID.
+        "409":
+          description: >
+            The patch would change or clear the key's payer, or give a payer to
+            a key that already has accepted work. Nothing was changed. Issue a
+            new key for the new payer and retire this one.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error]
+                properties:
+                  error: { type: string, enum: [payer_change_requires_new_key] }
 
     delete:
       operationId: deleteKey

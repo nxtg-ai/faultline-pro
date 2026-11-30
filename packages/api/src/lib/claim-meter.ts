@@ -108,9 +108,10 @@ export function claimCapReachedBody(refusal: ClaimCapRefusal): ClaimCapReachedBo
  *
  * The payer is taken here, at admission: the reservation carries the key's
  * `stripeCustomerId` as it is now, and every row it commits is billed to that
- * customer. A binding changed, cleared or deleted while the work runs applies
- * only to work reserved after the change. Every verifying route, background
- * runner and full-scan job reserves through this function.
+ * customer. The API never changes a key's payer once set (lib/payer-binding.ts);
+ * this keeps admitted work on its payer even if the key is deleted, or the
+ * keystore written past the API, while it runs. Every verifying route,
+ * background runner and full-scan job reserves through this function.
  */
 export function reserveClaimsFor(keyId: string | undefined, claims: number, now: Date = new Date()): MeterOutcome {
   const check = meterCheck(keyId, now);

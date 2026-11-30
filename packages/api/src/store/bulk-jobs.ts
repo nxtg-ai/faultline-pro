@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { registerAcceptedWork } from '../lib/payer-binding.js';
 
 // ─── Types ─────────────────────────────────────────────────────────────────
 
@@ -69,6 +70,15 @@ class BulkJobStore {
   /** The key that created the job, or undefined when none was recorded. */
   ownerOf(id: string): string | undefined {
     return this.owners.get(id);
+  }
+
+  /** True when `keyId` created a bulk job that is still pending or running. */
+  hasOpenJobFor(keyId: string): boolean {
+    for (const [id, owner] of this.owners) {
+      const status = this.jobs.get(id)?.status;
+      if (owner === keyId && (status === 'pending' || status === 'running')) return true;
+    }
+    return false;
   }
 
   get(id: string): BulkJob | undefined {
@@ -158,3 +168,6 @@ export function getBulkJobStore(): BulkJobStore {
 export function resetBulkJobStore(): void {
   storeInstance = new BulkJobStore();
 }
+
+// A bulk upload still pending or running is accepted work (lib/payer-binding.ts).
+registerAcceptedWork('bulk-jobs', (keyId) => getBulkJobStore().hasOpenJobFor(keyId));

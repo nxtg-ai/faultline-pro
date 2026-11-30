@@ -485,6 +485,12 @@ export class ClaimMeter {
     return written;
   }
 
+  /** True when the record holds any row (usage or void, any period) for `keyId`. */
+  hasRowsFor(keyId: string): boolean {
+    this.ensureHydrated();
+    return this.records.some((row) => row.keyId === keyId);
+  }
+
   /** Usage identifiers `keyId` committed under `scanId`. */
   committedIdentifiers(keyId: string, scanId: string): string[] {
     this.ensureHydrated();

@@ -693,8 +693,9 @@ export class KeyStore {
     // null clears a billing field; a metered key with no claimCap is refused (claim_cap_unset).
     if (patch.claimCap === null) delete entry.claimCap;
     else if (patch.claimCap !== undefined) entry.claimCap = patch.claimCap;
-    // A new customer id applies to claims reserved from now on: past rows, and scans
-    // already admitted (their reservation holds the payer), keep theirs.
+    // PATCH /keys/:id refuses a payer change on a key that has one, or that has
+    // accepted work (lib/payer-binding.ts, billing-event rule 5). Every reservation
+    // still holds the payer it was made under, so past rows and admitted scans keep theirs.
     if (patch.stripeCustomerId === null) delete entry.stripeCustomerId;
     else if (patch.stripeCustomerId !== undefined) entry.stripeCustomerId = patch.stripeCustomerId;
     if (patch.metered !== undefined) entry.metered = patch.metered;

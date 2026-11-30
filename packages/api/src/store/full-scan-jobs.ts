@@ -11,6 +11,7 @@ import {
 } from '@nxtg/faultline/cli/scan.js';
 import type { ManagedScanCostEvent } from './costs.js';
 import { PROVIDER_BUDGET_EXHAUSTED, providerBudgetRefuses } from '../plugins/provider-spend-cap.js';
+import { registerAcceptedWork } from '../lib/payer-binding.js';
 
 /**
  * full-scan-jobs.ts — estimates, jobs, the run queue and the terminal-job ledger
@@ -604,6 +605,14 @@ class FullScanJobStore {
     return { jobId, estimateId: row.estimateId, units: row.units.charged, factClaims: row.factClaims };
   }
 
+  /** True when `keyId` has a full-scan job that is queued or running. */
+  hasOpenJobFor(keyId: string): boolean {
+    for (const job of this.jobs.values()) {
+      if (job.keyId === keyId && (job.status === 'queued' || job.status === 'running')) return true;
+    }
+    return false;
+  }
+
   activeJobFor(keyId: string, userRef: string): FullScanJob | undefined {
     const jobId = this.activeByUser.get(scopeKey(keyId, userRef));
     return jobId === undefined ? undefined : this.jobs.get(jobId);
@@ -924,3 +933,6 @@ export function resetFullScanJobStore(): void {
 }
 
 export type { FullScanJobStore };
+
+// A full-scan job queued or running is accepted work (lib/payer-binding.ts).
+registerAcceptedWork('full-scan-jobs', (keyId) => getFullScanJobStore().hasOpenJobFor(keyId));

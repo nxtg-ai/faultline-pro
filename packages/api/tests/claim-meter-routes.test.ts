@@ -29,6 +29,8 @@ import { resetFullScanEstimateLimiter } from '../src/routes/full-scan.js';
 import { getJobScheduler, getJobStore, resetJobStore, resetJobScheduler } from '../src/store/jobs.js';
 import { getScanQueue, resetScanQueue } from '../src/store/scan-queue.js';
 import { getScheduleRunner, getScheduleStore, resetScheduleRunner, resetScheduleStore } from '../src/store/schedules.js';
+import { getBulkJobStore, resetBulkJobStore } from '../src/store/bulk-jobs.js';
+import { acceptedWorkProbeNames } from '../src/lib/payer-binding.js';
 // These tests cover the cache, billing and ledger on a named non-Gemini provider,
 // which only an Enterprise plan may name. Provider entitlement is tested in
 // provider-entitlement.test.ts, so it is a pass-through here.
@@ -120,6 +122,7 @@ afterEach(async () => {
   resetScanQueue();
   resetScheduleStore();
   resetScheduleRunner();
+  resetBulkJobStore();
   for (const k of ENV_KEYS) {
     if (saved[k] === undefined) delete process.env[k];
     else process.env[k] = saved[k];
@@ -660,7 +663,7 @@ describe('GET /usage', () => {
 });
 
 describe('key billing fields', () => {
-  it('POST /keys sets claimCap and stripeCustomerId; PATCH changes and clears them', async () => {
+  it('POST /keys sets claimCap and stripeCustomerId; PATCH changes and clears the cap, never the payer', async () => {
     // Unmetered, so its cap may be cleared (a metered non-admin key must keep one).
     const created = await post('/keys', SERVER_KEY, { name: 'cust', permissions: ['scan'], metered: false, claimCap: 500, stripeCustomerId: 'cus_Test123' });
     expect(created.statusCode).toBe(201);
@@ -671,10 +674,16 @@ describe('key billing fields', () => {
     expect(patched.statusCode).toBe(200);
     expect(patched.json()).toMatchObject({ claimCap: 100, stripeCustomerId: 'cus_Test123' });
 
-    const cleared = await app.inject({ method: 'PATCH', url: `/keys/${id}`, headers: { 'x-api-key': SERVER_KEY, 'content-type': 'application/json' }, payload: { claimCap: null, stripeCustomerId: null } });
+    // Clearing the payer is a payer change: refused whole, so the cap in the same patch is not cleared either.
+    const refused = await app.inject({ method: 'PATCH', url: `/keys/${id}`, headers: { 'x-api-key': SERVER_KEY, 'content-type': 'application/json' }, payload: { claimCap: null, stripeCustomerId: null } });
+    expect(refused.statusCode).toBe(409);
+    expect(refused.json()).toEqual({ error: 'payer_change_requires_new_key' });
+    expect(getKeyStore().validateById(id)).toMatchObject({ claimCap: 100, stripeCustomerId: 'cus_Test123' });
+
+    const cleared = await app.inject({ method: 'PATCH', url: `/keys/${id}`, headers: { 'x-api-key': SERVER_KEY, 'content-type': 'application/json' }, payload: { claimCap: null } });
     expect(cleared.statusCode).toBe(200);
     expect(cleared.json().claimCap).toBeUndefined();
-    expect(cleared.json().stripeCustomerId).toBeUndefined();
+    expect(cleared.json().stripeCustomerId).toBe('cus_Test123');
   });
 
   it('rejects a negative cap and a malformed customer id', async () => {
@@ -1017,25 +1026,193 @@ describe('key binding fields and scopes', () => {
 });
 
 describe('stripeCustomerId is copied when the scan is admitted', () => {
-  it('rebinding a key after a commit does not change the earlier row', async () => {
+  it('a PATCH to another payer after a commit is refused; every later scan still bills the key\'s one payer', async () => {
     const key = customer(100, 'cus_Before1');
     expect((await post('/scan', key.key, { text: sentences(1), provider: ENGINE_PROVIDER })).statusCode).toBe(200);
     const patched = await app.inject({ method: 'PATCH', url: `/keys/${key.id}`, headers: { 'x-api-key': SERVER_KEY, 'content-type': 'application/json' }, payload: { stripeCustomerId: 'cus_After1' } });
-    expect(patched.statusCode).toBe(200);
+    expect(patched.statusCode).toBe(409);
+    expect(patched.json()).toEqual({ error: 'payer_change_requires_new_key' });
     expect((await post('/scan', key.key, { text: sentences(2), provider: ENGINE_PROVIDER })).statusCode).toBe(200);
     const records = (await get('/admin/usage-records', SERVER_KEY)).json().records as UsageRecord[];
     expect(records.length).toBe(3);
-    expect(records.map((r) => r.stripeCustomerId)).toEqual(['cus_Before1', 'cus_After1', 'cus_After1']);
+    expect(records.map((r) => r.stripeCustomerId)).toEqual(['cus_Before1', 'cus_Before1', 'cus_Before1']);
+  });
+});
+
+describe("a key's payer is set once (billing-event rule 5)", () => {
+  // docs/billing-event.md rule 5: a new payer means a new key. A key's payer is
+  // set once; an in-place change is refused, and work already accepted on a key
+  // is billed to that key's payer.
+  const patchKey = (id: string, payload: object) =>
+    app.inject({ method: 'PATCH', url: `/keys/${id}`, headers: { 'x-api-key': SERVER_KEY, 'content-type': 'application/json' }, payload });
+
+  it('a queued scan accepted for payer A, then a PATCH to payer B before it runs: the PATCH is refused and the row bills A', async () => {
+    const key = customer(100, 'cus_QueueA');
+    const enq = await post('/queue/scans', key.key, { text: sentences(1), provider: ENGINE_PROVIDER });
+    expect(enq.statusCode).toBe(202);
+    expect(control.verifyCalls).toBe(0);
+    const patched = await patchKey(key.id, { stripeCustomerId: 'cus_QueueB' });
+    expect(patched.statusCode).toBe(409);
+    expect(patched.json()).toEqual({ error: 'payer_change_requires_new_key' });
+    expect(getKeyStore().validateById(key.id)?.stripeCustomerId).toBe('cus_QueueA');
+    getScanQueue().tick();
+    await until(() => usage(key.id).used === 1 && usage(key.id).reserved === 0, 'the queued scan to bill');
+    const rows = ledgerRows();
+    expect(rows.length).toBe(1);
+    expect(rows[0]).toMatchObject({ keyId: key.id, stripeCustomerId: 'cus_QueueA' });
+  });
+
+  it('a scheduled job accepted for payer A, then a PATCH to payer B before it runs: refused, and the run bills A', async () => {
+    const key = customer(100, 'cus_JobA');
+    const created = await post('/jobs', key.key, { text: sentences(2), provider: ENGINE_PROVIDER, schedule: 'hourly' });
+    expect(created.statusCode).toBe(201);
+    const patched = await patchKey(key.id, { stripeCustomerId: 'cus_JobB' });
+    expect(patched.statusCode).toBe(409);
+    expect(patched.json()).toEqual({ error: 'payer_change_requires_new_key' });
+    await getJobScheduler().triggerJob(created.json().id);
+    const rows = ledgerRows();
+    expect(rows.length).toBe(2);
+    expect(rows.every((r) => r.stripeCustomerId === 'cus_JobA')).toBe(true);
+  });
+
+  it('clearing a payer is refused; repeating it, or null on a key with none, changes nothing and is allowed', async () => {
+    const paid = customer(100, 'cus_Kept1');
+    const cleared = await patchKey(paid.id, { stripeCustomerId: null });
+    expect(cleared.statusCode).toBe(409);
+    expect(cleared.json()).toEqual({ error: 'payer_change_requires_new_key' });
+    expect(getKeyStore().validateById(paid.id)?.stripeCustomerId).toBe('cus_Kept1');
+    const same = await patchKey(paid.id, { stripeCustomerId: 'cus_Kept1' });
+    expect(same.statusCode).toBe(200);
+    expect(same.json().stripeCustomerId).toBe('cus_Kept1');
+    const none = customer(100);
+    const nulled = await patchKey(none.id, { stripeCustomerId: null });
+    expect(nulled.statusCode).toBe(200);
+    expect(getKeyStore().validateById(none.id)?.stripeCustomerId).toBeUndefined();
+  });
+
+  it('a refused payer change applies none of the patch: name and cap stay as they were', async () => {
+    const key = customer(100, 'cus_Whole1');
+    const res = await patchKey(key.id, { name: 'renamed', claimCap: 500, stripeCustomerId: 'cus_Whole2' });
+    expect(res.statusCode).toBe(409);
+    expect(getKeyStore().validateById(key.id)).toMatchObject({ name: 'customer', claimCap: 100, stripeCustomerId: 'cus_Whole1' });
+  });
+
+  it('a key with no payer and no accepted work may be given one, once', async () => {
+    const key = customer(100);
+    const set = await patchKey(key.id, { stripeCustomerId: 'cus_First1' });
+    expect(set.statusCode).toBe(200);
+    expect(set.json().stripeCustomerId).toBe('cus_First1');
+    expect((await post('/scan', key.key, { text: sentences(1), provider: ENGINE_PROVIDER })).statusCode).toBe(200);
+    expect(ledgerRows().map((r) => r.stripeCustomerId)).toEqual(['cus_First1']);
+    expect((await patchKey(key.id, { stripeCustomerId: 'cus_Second1' })).statusCode).toBe(409);
+  });
+
+  it('a key with no payer and a usage row is refused a payer: its earlier rows have none', async () => {
+    const key = customer(100);
+    expect((await post('/scan', key.key, { text: sentences(1), provider: ENGINE_PROVIDER })).statusCode).toBe(200);
+    expect(ledgerRows().length).toBe(1);
+    const res = await patchKey(key.id, { stripeCustomerId: 'cus_Late1' });
+    expect(res.statusCode).toBe(409);
+    expect(res.json()).toEqual({ error: 'payer_change_requires_new_key' });
+    expect(getKeyStore().validateById(key.id)?.stripeCustomerId).toBeUndefined();
+  });
+
+  it('a key with no payer and a usage row in an earlier month is refused a payer', async () => {
+    const key = customer(100);
+    getClaimMeter().commitUsage(key.id, randomUUID(), [{ claimId: 'c1', verdict: 'supported', provider: ENGINE_PROVIDER }], null, new Date('2026-01-15T00:00:00Z'));
+    expect(getClaimMeter().usageFor(key.id).used).toBe(0);
+    expect((await patchKey(key.id, { stripeCustomerId: 'cus_Late2' })).statusCode).toBe(409);
+  });
+
+  it('a key with no payer and work accepted but not yet billed is refused a payer, on every kind of accepted work', async () => {
+    const cases: Array<{ name: string; accept: (key: { key: string; id: string }) => Promise<() => Promise<void>> }> = [
+      { name: 'a queued scan', accept: async (key) => {
+        expect((await post('/queue/scans', key.key, { text: sentences(1), provider: ENGINE_PROVIDER })).statusCode).toBe(202);
+        return async () => {};
+      } },
+      { name: 'a scheduled job', accept: async (key) => {
+        expect((await post('/jobs', key.key, { text: sentences(1), provider: ENGINE_PROVIDER, schedule: 'hourly' })).statusCode).toBe(201);
+        return async () => {};
+      } },
+      { name: 'a paused schedule', accept: async (key) => {
+        const created = await post('/schedules', key.key, { text: sentences(1), provider: ENGINE_PROVIDER, cron: '0 0 * * 0', name: 'n' });
+        expect(created.statusCode).toBe(201);
+        getScheduleStore().update(created.json().id, { status: 'paused' });
+        return async () => {};
+      } },
+      { name: 'a pending bulk upload', accept: async (key) => {
+        getBulkJobStore().create(1, key.id);
+        return async () => {};
+      } },
+      { name: 'a scan in flight', accept: async (key) => {
+        let open!: () => void;
+        control.gate = new Promise<void>((resolve) => { open = resolve; });
+        const pending = post('/scan', key.key, { text: sentences(1), provider: ENGINE_PROVIDER });
+        await until(() => control.verifyCalls >= 1, 'the provider call');
+        return async () => { open(); control.gate = null; expect((await pending).statusCode).toBe(200); };
+      } },
+      { name: 'a queued full-scan job', accept: async (key) => {
+        let open!: () => void;
+        control.gate = new Promise<void>((resolve) => { open = resolve; });
+        const est = await post('/scan/full/estimate', key.key, { text: sentences(1), provider: ENGINE_PROVIDER });
+        expect(est.statusCode).toBe(200);
+        const start = await post('/scan/full', key.key, { estimateId: est.json().estimateId }, { 'idempotency-key': `idem-payer-once-${key.id}` });
+        expect(start.statusCode).toBe(202);
+        return async () => {
+          open(); control.gate = null;
+          await until(() => usage(key.id).reserved === 0, 'the job to finish');
+        };
+      } },
+    ];
+    for (const { name, accept } of cases) {
+      const key = customer(100);
+      const finish = await accept(key);
+      const res = await patchKey(key.id, { stripeCustomerId: 'cus_Late3' });
+      expect(res.statusCode, name).toBe(409);
+      expect(res.json(), name).toEqual({ error: 'payer_change_requires_new_key' });
+      expect(getKeyStore().validateById(key.id)?.stripeCustomerId, name).toBeUndefined();
+      await finish();
+    }
+  });
+
+  it('an unmetered key (no reservation) with a queued full-scan job is refused a payer too', async () => {
+    const key = getKeyStore().create('plain', ['scan'], undefined, { claimCap: 100, metered: false });
+    let open!: () => void;
+    control.gate = new Promise<void>((resolve) => { open = resolve; });
+    const est = await post('/scan/full/estimate', key.key, { text: sentences(1), provider: ENGINE_PROVIDER });
+    expect(est.statusCode).toBe(200);
+    const start = await post('/scan/full', key.key, { estimateId: est.json().estimateId }, { 'idempotency-key': 'idem-unmetered-payer' });
+    expect(start.statusCode).toBe(202);
+    expect(usage(key.id).reserved).toBe(0);
+    const res = await patchKey(key.id, { stripeCustomerId: 'cus_Late4' });
+    expect(res.statusCode).toBe(409);
+    expect(getKeyStore().validateById(key.id)?.stripeCustomerId).toBeUndefined();
+    open(); control.gate = null;
+    await until(() => getFullScanJobStore().hasOpenJobFor(key.id) === false, 'the job to finish');
+    expect((await patchKey(key.id, { stripeCustomerId: 'cus_Late4' })).statusCode).toBe(200);
+  });
+
+  it('every store that holds work to run later registers its accepted-work probe with the real server', () => {
+    expect(acceptedWorkProbeNames()).toEqual(['bulk-jobs', 'full-scan-jobs', 'jobs', 'scan-queue', 'schedules']);
   });
 });
 
 describe('the payer is the one bound when the scan was admitted', () => {
   // A key bound to cus_PayerA is admitted and its provider call is held in flight.
-  // An admin then changes the binding through PATCH /keys/:id. Every row of the
-  // admitted scan must still carry cus_PayerA: the new binding never bills (or
-  // un-bills) work admitted before it.
+  // PATCH /keys/:id refuses the change (409 payer_change_requires_new_key). The
+  // binding is then changed in the keystore itself, past the API, and every row
+  // of the admitted scan must still carry cus_PayerA: the reservation holds the
+  // payer, so even a write that skips the API rule never re-bills admitted work.
   const patchCustomer = (id: string, stripeCustomerId: string | null) =>
     app.inject({ method: 'PATCH', url: `/keys/${id}`, headers: { 'x-api-key': SERVER_KEY, 'content-type': 'application/json' }, payload: { stripeCustomerId } });
+  /** The API refuses the change; the keystore is then rebound directly. */
+  async function rebind(id: string, to: string | null): Promise<void> {
+    const res = await patchCustomer(id, to);
+    expect(res.statusCode).toBe(409);
+    expect(res.json()).toEqual({ error: 'payer_change_requires_new_key' });
+    expect(getKeyStore().validateById(id)?.stripeCustomerId).toBe('cus_PayerA');
+    getKeyStore().update(id, { stripeCustomerId: to });
+  }
 
   /** Hold every verify; returns the opener. */
   function holdVerifies(): () => void {
@@ -1055,7 +1232,7 @@ describe('the payer is the one bound when the scan was admitted', () => {
       const open = holdVerifies();
       const pending = post('/scan', key.key, { text: sentences(2), provider: ENGINE_PROVIDER });
       await until(() => control.verifyCalls >= 1, 'the provider call');
-      expect((await patchCustomer(key.id, to)).statusCode).toBe(200);
+      await rebind(key.id, to);
       expect(getKeyStore().validateById(key.id)?.stripeCustomerId).toBe(to ?? undefined);
       open();
       expect((await pending).statusCode).toBe(200);
@@ -1070,7 +1247,7 @@ describe('the payer is the one bound when the scan was admitted', () => {
       const open = holdVerifies();
       const pending = post('/scan/stream', key.key, { text: sentences(3), provider: ENGINE_PROVIDER });
       await until(() => control.verifyCalls >= 1, 'the provider call');
-      expect((await patchCustomer(key.id, to)).statusCode).toBe(200);
+      await rebind(key.id, to);
       open();
       expect((await pending).statusCode).toBe(200);
       const rows = ledgerRows();
@@ -1086,7 +1263,7 @@ describe('the payer is the one bound when the scan was admitted', () => {
       const start = await post('/scan/full', key.key, { estimateId: est.json().estimateId }, { 'idempotency-key': `idem-payer-${to ?? 'none'}` });
       expect(start.statusCode).toBe(202);
       await until(() => control.verifyCalls >= 1, 'the job to start verifying');
-      expect((await patchCustomer(key.id, to)).statusCode).toBe(200);
+      await rebind(key.id, to);
       open();
       await until(() => usage(key.id).used === 3 && usage(key.id).reserved === 0, 'the job to commit');
       const rows = ledgerRows();
@@ -1113,7 +1290,7 @@ describe('the payer is the one bound when the scan was admitted', () => {
     const open = holdVerifies();
     const before = post('/scan', key.key, { text: sentences(1), provider: ENGINE_PROVIDER });
     await until(() => control.verifyCalls >= 1, 'the first scan in flight');
-    expect((await patchCustomer(key.id, 'cus_PayerB')).statusCode).toBe(200);
+    await rebind(key.id, 'cus_PayerB');
     // Admitted after the rebind, and held in flight beside the first.
     const after = post('/scan', key.key, { text: sentences(2), provider: ENGINE_PROVIDER });
     await until(() => control.verifyCalls >= 2, 'the second scan in flight');
