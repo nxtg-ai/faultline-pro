@@ -1,7 +1,7 @@
 import { API_DOI_CHECK, apiEvidenceOptions, apiIndependentEvidenceOptions } from '../lib/evidence.js';
 import { withEngineCommit } from '../lib/scan-access.js';
 import { groundingOption } from '../lib/grounding.js';
-import type { FastifyInstance, FastifyReply } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { requireApiKey } from '../plugins/auth.js';
 import { rateLimitScan } from '../plugins/ratelimit.js';
 import { scan } from '@nxtg/faultline/cli/scan.js';
@@ -93,6 +93,56 @@ function sseHeaders(reply: FastifyReply): Record<string, string> {
   return headers;
 }
 
+/**
+ * The SSE response of a stream.
+ *
+ * SUCCESS HEADERS WAIT FOR THE FIRST BILLABLE COMMIT OUTCOME (M1). On a metered key (the
+ * request holds a claim reservation) the 200, the event-stream headers and the hijack
+ * happen only once the first billable verdict's usage row is written, or the scan ends;
+ * events produced before that are held and sent right after the headers. If the usage row
+ * fails first, nothing was published and the caller can answer a plain 503
+ * {"error":"ledger_unavailable"} through the normal reply (CORS and security headers
+ * included). On any other key the headers are written and the reply hijacked at once,
+ * exactly as before (they reach the client with the first write).
+ */
+interface SseStream {
+  /** Send an event, or hold it while the headers wait. */
+  emit(data: Record<string, unknown>): void;
+  /** Write the 200 and the SSE headers, hijack, and flush held events. Idempotent. */
+  open(): void;
+  /** True once the 200 was written. */
+  isOpen(): boolean;
+  /** Drop held events (nothing was sent). */
+  drop(): void;
+}
+
+function sseStream(request: FastifyRequest, reply: FastifyReply): SseStream {
+  let opened = false;
+  const held: string[] = [];
+  const open = (): void => {
+    if (opened) return;
+    reply.raw.writeHead(200, sseHeaders(reply));
+    reply.hijack();
+    opened = true;
+    for (const frame of held) reply.raw.write(frame);
+    held.length = 0;
+  };
+  const stream: SseStream = {
+    emit: (data) => {
+      const frame = `data: ${JSON.stringify(data)}\n\n`;
+      if (opened) reply.raw.write(frame);
+      else held.push(frame);
+    },
+    open,
+    isOpen: () => opened,
+    drop: () => {
+      held.length = 0;
+    },
+  };
+  if (request.claimReservation === undefined) open();
+  return stream;
+}
+
 const GENERIC_STREAM_ERROR = 'Scan failed — the verification service hit an error. Please retry.';
 /** The stream's error when a verdict's usage row cannot be written; the verdict is not sent. */
 const LEDGER_UNAVAILABLE_STREAM_ERROR = 'The scan could not be recorded for billing, so its results were not sent. Please retry later.';
@@ -107,7 +157,7 @@ const OUT_OF_CREDITS_STREAM_ERROR =
  * of POST /scan; never the raw provider error.
  */
 function streamErrorEvent(err: unknown): Record<string, unknown> {
-  if (isClaimLedgerUnavailable(err)) return { type: 'error', error: 'ledger_unavailable', message: LEDGER_UNAVAILABLE_STREAM_ERROR };
+  if (isClaimLedgerUnavailable(err)) return { type: 'error', error: 'ledger_unavailable', code: 'ledger_unavailable', message: LEDGER_UNAVAILABLE_STREAM_ERROR };
   if (isConsensusUnavailableError(err)) return { type: 'error', error: 'consensus_unavailable', message: CONSENSUS_UNAVAILABLE_MESSAGE };
   if (isExtractionError(err)) {
     const message = err.reason === 'provider_out_of_credits' ? OUT_OF_CREDITS_STREAM_ERROR : EXTRACTION_STREAM_ERROR;
@@ -129,6 +179,8 @@ function streamErrorEvent(err: unknown): Record<string, unknown> {
  *   data: {"type":"complete","overallRisk":"low|medium|high|critical","claimCount":N,"verification":{tier,cap,eligibleClaims,verifiedClaims,uncheckedClaims,uncheckedClaimIds},"billing":{billedClaims,unbilledClaims,unbilled},"evidenceCoverage":{...}}
  *   (evidenceCoverage only when the independent search ran; same value as POST /scan)
  *   data: {"type":"error","message":"..."}  (on failure only; plus "error":"extraction_failed","reason" when extraction failed)
+ *   data: {"type":"error","error":"ledger_unavailable","code":"ledger_unavailable","message":"..."}  (a usage row failed after the stream began; it ends the stream)
+ *   On a metered key, a usage row that fails before anything was sent answers a plain 503 {"error":"ledger_unavailable"} instead (M1).
  */
 export async function streamRoutes(fastify: FastifyInstance): Promise<void> {
   fastify.get<{ Querystring: { text?: string; provider?: string } }>(
@@ -164,12 +216,10 @@ export async function streamRoutes(fastify: FastifyInstance): Promise<void> {
       // TRUE SSE — write each event to the socket as produced (see POST handler
       // note). hijack() + X-Accel-Buffering:no defeat Fastify + proxy buffering.
       // sseHeaders() carries the CORS + security headers hijack would otherwise
-      // drop (BLG-fp-20260713-A).
-      reply.raw.writeHead(200, sseHeaders(reply));
-      reply.hijack();
-      const emit = (data: Record<string, unknown>): void => {
-        reply.raw.write(`data: ${JSON.stringify(data)}\n\n`);
-      };
+      // drop (BLG-fp-20260713-A). On a metered key the headers wait for the first
+      // billable commit outcome (sseStream, M1).
+      const stream = sseStream(request, reply);
+      const emit = stream.emit;
 
       let startEmitted = false;
       const keyId = (request as unknown as { keyId?: string }).keyId ?? 'unknown';
@@ -194,12 +244,15 @@ export async function streamRoutes(fastify: FastifyInstance): Promise<void> {
             if (ledgerFailed) return;
             // Billed before it is sent: a verdict whose usage row cannot be written is never
             // sent, and the throw ends the scan with a ledger_unavailable error event (H9).
+            let billable = false;
             try {
-              commitStreamedClaim(request, meterScanId, claim.id, verdict, effectiveProvider);
+              billable = commitStreamedClaim(request, meterScanId, claim.id, verdict, effectiveProvider);
             } catch (err) {
               ledgerFailed = true;
               throw err;
             }
+            // The first billable verdict's row is written: the outcome is known (M1).
+            if (billable) stream.open();
             // Emit start on first claim — claimCount known from total param
             if (!startEmitted) {
               emit({ type: 'start', claimCount: total, provider: effectiveProvider });
@@ -217,6 +270,8 @@ export async function streamRoutes(fastify: FastifyInstance): Promise<void> {
         ));
 
         const claimCount = Array.isArray(result.claims) ? result.claims.length : 0;
+        // Every commit succeeded: the outcome is known.
+        stream.open();
 
         // Fallback: emit start if no claims were verified (0-claim edge case)
         if (!startEmitted) {
@@ -237,6 +292,13 @@ export async function streamRoutes(fastify: FastifyInstance): Promise<void> {
       } catch (err) {
         // BLG-fp-20260713-A: log raw for ops, emit a generic client-safe message.
         console.error(`/scan/stream GET failed for key ${keyId}:`, err);
+        if (!stream.isOpen() && isClaimLedgerUnavailable(err)) {
+          // Nothing was published: a plain 503, never a 200 that carries the failure (M1).
+          stream.drop();
+          releaseClaims(request);
+          return reply.status(503).send({ error: 'ledger_unavailable' });
+        }
+        stream.open();
         if (!startEmitted) {
           emit({ type: 'start', claimCount: 0, provider: effectiveProvider });
         }
@@ -244,7 +306,7 @@ export async function streamRoutes(fastify: FastifyInstance): Promise<void> {
       } finally {
         // A hijacked reply: release here rather than rely on the server's onResponse hook.
         releaseClaims(request);
-        reply.raw.end();
+        if (stream.isOpen()) reply.raw.end();
       }
     },
   );
@@ -260,6 +322,8 @@ export async function streamRoutes(fastify: FastifyInstance): Promise<void> {
    *   data: {"type":"claim_verified","index":N,"claim":{...},"verdict":{...}}  × N
    *   data: {"type":"complete","overallRisk":"low|medium|high|critical","claimCount":N,"verification":{...},"billing":{...},"evidenceCoverage":{...}}
    *   data: {"type":"error","message":"..."}  (on failure only; plus "error":"extraction_failed","reason" when extraction failed)
+   *   data: {"type":"error","error":"ledger_unavailable","code":"ledger_unavailable","message":"..."}  (a usage row failed after the stream began; it ends the stream)
+   *   On a metered key, a usage row that fails before anything was sent answers a plain 503 {"error":"ledger_unavailable"} instead (M1).
    */
   fastify.post<{ Body: StreamPostBody }>(
     '/scan/stream',
@@ -288,12 +352,10 @@ export async function streamRoutes(fastify: FastifyInstance): Promise<void> {
       // already fires per claim; hijack() hands us the response lifecycle and
       // X-Accel-Buffering:no defeats Fly/proxy buffering so each write flushes.
       // sseHeaders() carries the CORS + security headers hijack would otherwise
-      // drop (BLG-fp-20260713-A — Wolf cert refute).
-      reply.raw.writeHead(200, sseHeaders(reply));
-      reply.hijack();
-      const emit = (data: Record<string, unknown>): void => {
-        reply.raw.write(`data: ${JSON.stringify(data)}\n\n`);
-      };
+      // drop (BLG-fp-20260713-A — Wolf cert refute). On a metered key the headers
+      // wait for the first billable commit outcome (sseStream, M1).
+      const stream = sseStream(request, reply);
+      const emit = stream.emit;
 
       let startEmitted = false;
       const keyId = (request as unknown as { keyId?: string }).keyId ?? 'unknown';
@@ -317,12 +379,15 @@ export async function streamRoutes(fastify: FastifyInstance): Promise<void> {
           (claim, verdict, index, total) => {
             if (ledgerFailed) return;
             // Billed before it is sent (see GET /scan/stream).
+            let billable = false;
             try {
-              commitStreamedClaim(request, meterScanId, claim.id, verdict, effectiveProvider);
+              billable = commitStreamedClaim(request, meterScanId, claim.id, verdict, effectiveProvider);
             } catch (err) {
               ledgerFailed = true;
               throw err;
             }
+            // The first billable verdict's row is written: the outcome is known (M1).
+            if (billable) stream.open();
             if (!startEmitted) {
               emit({ type: 'start', claimCount: total, provider: effectiveProvider });
               startEmitted = true;
@@ -339,6 +404,8 @@ export async function streamRoutes(fastify: FastifyInstance): Promise<void> {
         ));
 
         const claimCount = Array.isArray(result.claims) ? result.claims.length : 0;
+        // Every commit succeeded: the outcome is known.
+        stream.open();
 
         if (!startEmitted) {
           emit({ type: 'start', claimCount, provider: effectiveProvider });
@@ -367,6 +434,13 @@ export async function streamRoutes(fastify: FastifyInstance): Promise<void> {
         // BLG-fp-20260713-A: never leak the raw provider/engine error to the
         // client — log it for ops, emit a generic client-safe message.
         console.error(`/scan/stream POST failed for key ${keyId}:`, err);
+        if (!stream.isOpen() && isClaimLedgerUnavailable(err)) {
+          // Nothing was published: a plain 503, never a 200 that carries the failure (M1).
+          stream.drop();
+          releaseClaims(request);
+          return reply.status(503).send({ error: 'ledger_unavailable' });
+        }
+        stream.open();
         if (!startEmitted) {
           emit({ type: 'start', claimCount: 0, provider: effectiveProvider });
         }
@@ -374,7 +448,7 @@ export async function streamRoutes(fastify: FastifyInstance): Promise<void> {
       } finally {
         // A hijacked reply: release here rather than rely on the server's onResponse hook.
         releaseClaims(request);
-        reply.raw.end();
+        if (stream.isOpen()) reply.raw.end();
       }
     },
   );

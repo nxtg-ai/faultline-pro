@@ -444,6 +444,8 @@ describe('H9 on every route that commits claims', () => {
       resetClaimMeter(); // admission open, so the failure is at the first verdict's commit
       diskFull();
       const res = await send();
+      // Nothing was sent before the failure, so a plain 503 (M1, stream-ledger-headers.test.ts).
+      expect([res.statusCode, res.json()]).toEqual([503, { error: 'ledger_unavailable' }]);
       expect(res.body).not.toContain('"type":"claim_verified"');
       expect(res.body).not.toContain('"type":"complete"');
       expect(res.body).toContain('"error":"ledger_unavailable"');
