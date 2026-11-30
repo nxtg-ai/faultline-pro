@@ -30,6 +30,8 @@ import {
   getFullScanJobStore,
   describeJob,
   describeLedgerRow,
+  recordedNothing,
+  rowRecordedNothing,
   type ClaimProgress,
   type FullScanJob,
   type FullScanJobStore,
@@ -333,10 +335,13 @@ function sendLookup(reply: FastifyReply, jobId: string, keyId: string, stop: boo
   if (found.kind === 'row') {
     const view = describeLedgerRow(found.row);
     voidUnseenResult(jobId, keyId, found.row.resultServedAt !== undefined);
+    if (rowRecordedNothing(found.row)) return reply.status(503).send({ error: 'ledger_unavailable', job: view });
     return reply.status(200).send(view);
   }
   if (stop) store.stop(found.job);
   const view = describeJob(found.job);
+  // No verdict could be recorded (the first usage row failed): nothing to serve.
+  if (recordedNothing(found.job)) return reply.status(503).send({ error: 'ledger_unavailable', job: view });
   // The owner now holds verdicts: the job's result counts as served, so it is never voided.
   if (view.progress.some((p) => p.status === 'served')) store.markResultServed(found.job);
   return reply.status(200).send(view);

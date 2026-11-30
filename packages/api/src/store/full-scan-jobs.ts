@@ -228,7 +228,11 @@ export interface FullScanJobView {
   progress: ClaimProgress[];
   unserved: UnservedClaim[];
   units: UnitAccounting;
-  /** False for a job reloaded from the ledger after a restart (and for a failed job): no result to serve. */
+  /**
+   * False for a job reloaded from the ledger after a restart, for a failed job, and
+   * for a job stopped because a usage row could not be written (it keeps no result;
+   * any verdicts it recorded before that are still in `progress`): no result to serve.
+   */
   resultAvailable: boolean;
   /**
    * Present with `result` when it has verifications: how many of its claims
@@ -362,11 +366,28 @@ export function describeJob(job: FullScanJob): FullScanJobView {
     progress,
     unserved,
     units: unitAccounting(job.charged, served),
-    resultAvailable: job.status !== 'failed',
+    // A job stopped by an unwritable usage row keeps no result (runFullScanJob).
+    resultAvailable: job.status !== 'failed' && job.ledgerUnavailable !== true,
     durable: job.durable === true,
     ...(withResult ? { result } : {}),
     ...(verifications && typeof verifications === 'object' ? { billing: billingSummary(verifications, claimOrderOf(result)) } : {}),
   };
+}
+
+/**
+ * True when a job recorded no verdict at all because a usage row could not be
+ * written (its first append failed): it has nothing to serve, so poll and stop
+ * answer 503 ledger_unavailable. A job that recorded verdicts before the failure
+ * still serves them.
+ */
+export function recordedNothing(job: FullScanJob): boolean {
+  return job.ledgerUnavailable === true && job.verdicts.every((v) => v === undefined);
+}
+
+/** The same for a job reloaded from the ledger: every fact claim unserved for ledger_unavailable. */
+export function rowRecordedNothing(row: FullScanLedgerRow): boolean {
+  return row.factClaims > 0 && row.servedClaims === 0 && row.unserved.length === row.factClaims
+    && row.unserved.every((u) => u.reason === 'ledger_unavailable');
 }
 
 /** The GET view of a job reloaded from the ledger: no result, no per-claim verdicts. */

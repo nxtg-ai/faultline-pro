@@ -23,6 +23,7 @@ import { resolveVerifyPolicy } from '../src/plugins/verify-cap.js';
 import { resetProviderSpendLedger } from '../src/store/provider-spend.js';
 import { resetCircuitBreaker } from '../src/store/circuit-breaker.js';
 import { getScanQueue, resetScanQueue } from '../src/store/scan-queue.js';
+import { getFullScanJobStore, resetFullScanJobStore } from '../src/store/full-scan-jobs.js';
 
 vi.mock('../src/plugins/provider-entitlement.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/plugins/provider-entitlement.js')>()),
@@ -543,6 +544,50 @@ describe('H9 on every route that commits claims', () => {
     }
     expect(ledgerRows().map((r) => r.claimId)).toEqual(['c1']);
     expect(usage(key.id)).toEqual({ used: 1, reserved: 0 });
+    // M1: claim 1's verdict is still served, but the job has no result.
+    expect(view.resultAvailable).toBe(false);
+    expect(stop.statusCode).toBe(200);
+    expect(stop.json().resultAvailable).toBe(false);
+  });
+
+  // M1: a full scan whose FIRST claim append fails recorded no verdict, so it has nothing
+  // to serve. Its poll and stop answered 200, status stopped, resultAvailable true.
+  it('a full scan whose first claim row cannot be written answers poll and stop with 503 ledger_unavailable, resultAvailable false', async () => {
+    const key = customer(1_000);
+    const est = await post('/scan/full/estimate', key.key, { text: sentences(3), provider: ENGINE_PROVIDER });
+    expect(est.statusCode).toBe(200);
+    // Admission writes no usage row, so the job starts; its first claim's row is the first write.
+    diskFull();
+    const start = await app.inject({
+      method: 'POST', url: '/scan/full', payload: { estimateId: est.json().estimateId },
+      headers: { 'x-api-key': key.key, 'content-type': 'application/json', 'idempotency-key': 'idem-m1-first-append-01' },
+    });
+    expect(start.statusCode).toBe(202);
+    const jobId = start.json().jobId as string;
+    await until(() => {
+      const found = getFullScanJobStore().lookup(jobId, key.id);
+      return found.kind === 'job' && found.job.status === 'stopped';
+    }, 'the job to stop');
+    const poll = await app.inject({ method: 'GET', url: `/scan/full/${jobId}`, headers: { 'x-api-key': key.key } });
+    const stop = await app.inject({ method: 'POST', url: `/scan/full/${jobId}/stop`, headers: { 'x-api-key': key.key } });
+    for (const res of [poll, stop]) {
+      expect(res.statusCode).toBe(503);
+      const body = res.json();
+      expect(body.error).toBe('ledger_unavailable');
+      expect(body.job).toMatchObject({ jobId, status: 'stopped', resultAvailable: false, checked: 0 });
+      expect(body.job.result).toBeUndefined();
+      expect((body.job.progress as Array<{ status: string; reason?: string; verdict?: unknown }>).map((p) => [p.status, p.reason, p.verdict]))
+        .toEqual([['unserved', 'ledger_unavailable', undefined], ['unserved', 'ledger_unavailable', undefined], ['unserved', 'ledger_unavailable', undefined]]);
+    }
+    expect(ledgerRows()).toEqual([]);
+    expect(usage(key.id)).toEqual({ used: 0, reserved: 0 });
+    // After a restart the job's terminal row answers the same way.
+    setClaimMeterAppendForTests(null);
+    resetFullScanJobStore();
+    resetClaimMeter();
+    const after = await app.inject({ method: 'GET', url: `/scan/full/${jobId}`, headers: { 'x-api-key': key.key } });
+    expect(after.statusCode).toBe(503);
+    expect(after.json()).toMatchObject({ error: 'ledger_unavailable', job: { jobId, status: 'stopped', resultAvailable: false, checked: 0 } });
   });
 
   it('a queued scan whose rows cannot be written fails and stores no result', async () => {
