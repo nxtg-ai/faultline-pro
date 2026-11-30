@@ -291,7 +291,7 @@ export async function streamRoutes(fastify: FastifyInstance): Promise<void> {
         meterScan(keyId, result.verifications);
       } catch (err) {
         // BLG-fp-20260713-A: log raw for ops, emit a generic client-safe message.
-        console.error(`/scan/stream GET failed for key ${keyId}:`, err);
+        console.error('/scan/stream GET failed for key %s:', keyId, err);
         if (!stream.isOpen() && isClaimLedgerUnavailable(err)) {
           // Nothing was published: a plain 503, never a 200 that carries the failure (M1).
           stream.drop();
@@ -433,7 +433,7 @@ export async function streamRoutes(fastify: FastifyInstance): Promise<void> {
       } catch (err) {
         // BLG-fp-20260713-A: never leak the raw provider/engine error to the
         // client — log it for ops, emit a generic client-safe message.
-        console.error(`/scan/stream POST failed for key ${keyId}:`, err);
+        console.error('/scan/stream POST failed for key %s:', keyId, err);
         if (!stream.isOpen() && isClaimLedgerUnavailable(err)) {
           // Nothing was published: a plain 503, never a 200 that carries the failure (M1).
           stream.drop();
