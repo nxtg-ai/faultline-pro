@@ -211,16 +211,17 @@ export async function verifyClaims(
     throw new Error(NO_KEY_MESSAGE);
   }
 
+  // max_claims is the scan's verify limit (docs/billing-event.md): the engine verifies
+  // only the claims this reply can show, so what is billed is what is recorded is what
+  // is shown. Hosted, POST /scan gets it as `maxClaims`; locally it is the verify cap.
+  const maxClaims = typeof input.max_claims === 'number' && input.max_claims >= 1 ? Math.floor(input.max_claims) : undefined;
   const result: ScanResult = await runScan(text, provider, transport, {
     scanFn: deps.scanFn,
     fetchImpl: deps.fetchImpl,
-  });
+  }, maxClaims !== undefined ? { maxClaims } : {});
 
   const allClaims = [...(result.claims ?? [])].sort(byImportanceDesc);
-  const limit =
-    typeof input.max_claims === 'number' && input.max_claims > 0
-      ? Math.floor(input.max_claims)
-      : allClaims.length;
+  const limit = maxClaims ?? allClaims.length;
 
   // max_claims limits the claims that got a verdict. A claim with no verdict
   // (UNCHECKED) and a coverage re-check are always returned, so a capped reply

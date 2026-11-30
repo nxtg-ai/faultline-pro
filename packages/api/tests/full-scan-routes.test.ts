@@ -877,8 +877,11 @@ describe('GET /scan/full/:jobId answers', () => {
     expect(garbage.json).toEqual({ error: 'job_not_found' });
   });
 
-  it('410 job_expired for an id issued over 24 h ago; 404 job_lost for a recent id we no longer hold', async () => {
-    const expired = await poll(newJobId(Date.now() - 25 * 3_600_000));
+  // The window was 24 h; it is the 7-day replay window now (docs/billing-event.md rule 3).
+  it('410 job_expired for an id issued over 7 days ago; 404 job_lost for a recent id we no longer hold', async () => {
+    const kept = await poll(newJobId(Date.now() - 6 * 24 * 3_600_000));
+    expect(kept.json).toEqual({ error: 'job_lost' });
+    const expired = await poll(newJobId(Date.now() - 7 * 24 * 3_600_000 - 3_600_000));
     expect(expired.statusCode).toBe(410);
     expect(expired.json).toEqual({ error: 'job_expired' });
 
@@ -1184,8 +1187,9 @@ describe('persistence', () => {
     expect((await poll(first.json.jobId)).json).toEqual({ error: 'job_lost' });
   });
 
-  it('a reloaded row issued over 24 h ago is not replayable', async () => {
-    const jobId = newJobId(Date.now() - 25 * 3_600_000);
+  // The window was 24 h; it is the 7-day replay window now (docs/billing-event.md rule 3).
+  it('a reloaded row issued over 7 days ago is not replayable', async () => {
+    const jobId = newJobId(Date.now() - 7 * 24 * 3_600_000 - 3_600_000);
     const old = { ...row(jobId, 0.5, { charged: 1, served: 1, refund: 0 }), idempotencyKey: 'idem-old-row', estimateId: 'fse_22222222222222222222222222222222' };
     writeFileSync(ledgerFile, JSON.stringify(old) + '\n');
     resetFullScanJobStore();
@@ -1194,8 +1198,8 @@ describe('persistence', () => {
     expect(replay.json).toEqual({ error: 'estimate_expired' });
   });
 
-  it('a reloaded row issued over 24 h ago reads as job_expired', async () => {
-    const jobId = newJobId(Date.now() - 25 * 3_600_000);
+  it('a reloaded row issued over 7 days ago reads as job_expired', async () => {
+    const jobId = newJobId(Date.now() - 7 * 24 * 3_600_000 - 3_600_000);
     writeFileSync(ledgerFile, JSON.stringify(row(jobId, 1, { charged: 1, served: 1, refund: 0 })) + '\n');
     resetFullScanJobStore();
     expect((await poll(jobId)).json).toEqual({ error: 'job_expired' });
@@ -1238,7 +1242,7 @@ describe('GET /usage fullScanRefunds (admin)', () => {
       unitsRefunded: 1,
       refundRate: 0.1,
       alert: false,
-      reasons: { rate_limited: 11, provider_out_of_credits: 2, provider_unavailable: 0, timeout: 0, provider_error: 0, provider_unparseable: 0, output_truncated: 0, no_sourced_verdict: 0, not_attempted: 0, provider_budget_exhausted: 0, key_revoked: 0 },
+      reasons: { rate_limited: 11, provider_out_of_credits: 2, provider_unavailable: 0, timeout: 0, provider_error: 0, provider_unparseable: 0, output_truncated: 0, no_sourced_verdict: 0, not_attempted: 0, provider_budget_exhausted: 0, key_revoked: 0, ledger_unavailable: 0, claim_cap_reached: 0 },
       ledgerWriteFailures: 0,
       admissionClosed: false,
     });

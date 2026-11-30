@@ -7,7 +7,8 @@ import { rateLimitScan } from '../plugins/ratelimit.js';
 import { enforceMonthlyCap } from '../plugins/usage-cap.js';
 import { meterScan } from '../lib/scan-quota.js';
 import { scanInRequestMode } from '../lib/grounding.js';
-import { commitClaims, engineVerifyCap, reserveClaims } from '../plugins/claim-meter.js';
+import { bodyTextInput, commitClaims, engineVerifyCap, reserveClaims } from '../plugins/claim-meter.js';
+import { isClaimCommitRefused } from '../store/claim-meter.js';
 import { scanWithSpend } from '../lib/scan-spend.js';
 
 type Provider = 'gemini' | 'openai' | 'claude' | 'perplexity' | 'mock';
@@ -162,7 +163,7 @@ export async function complianceRoutes(fastify: FastifyInstance): Promise<void> 
     '/scan/compliance/:template',
     {
       config: { access: 'key' },
-      preHandler: [requireApiKey, rateLimitScan, enforceMonthlyCap, enforceProviderSpendCap, reserveClaims(engineVerifyCap())],
+      preHandler: [requireApiKey, rateLimitScan, enforceMonthlyCap, enforceProviderSpendCap, reserveClaims(engineVerifyCap(), bodyTextInput)],
       schema: {
         tags: ['Compliance'],
         summary: 'Scan text and apply industry compliance template',
@@ -192,6 +193,8 @@ export async function complianceRoutes(fastify: FastifyInstance): Promise<void> 
         meterScan(request.keyId ?? 'unknown', scanResult.verifications);
         return reply.status(200).send({ ...scanResult, complianceAnalysis });
       } catch (err) {
+        // No usage row, no result: the server answers 503 ledger_unavailable (store/claim-meter.ts).
+        if (isClaimCommitRefused(err)) throw err;
         const message = err instanceof Error ? err.message : String(err);
         return reply.status(500).send({ error: message });
       }

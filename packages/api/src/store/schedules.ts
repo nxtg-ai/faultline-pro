@@ -19,6 +19,9 @@ import { fetchOutbound, fetchOutboundFollow } from '../lib/outbound-url.js';
 import { keyIsLive, sanitizeErrorText } from './webhooks.js';
 import { isGroundedScanResult } from './cache.js';
 import { ENGINE_VERIFY_CAP, meteredScan } from '../lib/claim-meter.js';
+
+/** What a schedule's runs are billed under, for repeats (docs/billing-event.md rule 3): every run of the same text, created or triggered. */
+export const SCHEDULES_FAMILY = 'schedules';
 import { PROVIDER_BUDGET_EXHAUSTED, providerBudgetRefuses } from '../plugins/provider-spend-cap.js';
 import type { ManagedScanCostEvent } from './costs.js';
 import { registerAcceptedWork } from '../lib/payer-binding.js';
@@ -379,7 +382,8 @@ class ScheduleRunner {
 
       // Each run is metered against the schedule's key; over its cap the run fails unscanned.
       const result = await meteredScan(schedule.keyId, ENGINE_VERIFY_CAP, randomUUID(), schedule.provider,
-        () => scanWithSpend({ text: inputText, provider: schedule.provider, keyId: schedule.keyId }, () => scanInRequestMode(inputText, schedule.provider)));
+        () => scanWithSpend({ text: inputText, provider: schedule.provider, keyId: schedule.keyId }, () => scanInRequestMode(inputText, schedule.provider)),
+        { family: SCHEDULES_FAMILY, text: inputText });
       const durationMs = Date.now() - start;
       const runResult: Omit<ScheduleRunResult, 'runId'> = {
         ranAt,

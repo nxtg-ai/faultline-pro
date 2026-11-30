@@ -91,6 +91,19 @@ export interface ScanOptions {
    * FAULTLINE_GROUNDING itself: the caller decides per request and passes it.
    */
   grounding?: GroundingMode;
+  /**
+   * Continue a scan that was partly recorded: the claims its extraction returned
+   * and the verdicts already recorded for them. No extraction runs. The claims
+   * to verify are picked exactly as before (same ranking, same cap), and only
+   * those without a recorded verdict are verified; a recorded verdict for a
+   * claim outside that pick is dropped. `onClaimVerified` fires for the newly
+   * verified claims only, with each one's position among all the claims picked.
+   * Ignored in `full` mode. The API uses it to serve a repeated request within
+   * its replay window without verifying a recorded claim again.
+   */
+  resume?: { claims: Claim[]; verifications: Record<string, VerificationResult> };
+  /** Called once with the extracted claims, before any claim is verified. Not called on a resume. */
+  onClaimsExtracted?: (claims: Claim[]) => void;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -418,10 +431,17 @@ export async function scan(
   options?: ScanOptions,
 ): Promise<ScanResult> {
   const { extractionProvider, verifier } = resolveScanProviders(providerName, pipelineConfig, { grounding: options?.grounding });
+  const resume = options?.mode === 'full' ? undefined : options?.resume;
 
-  onProgress?.('Extracting claims...');
-  const rawClaims = await extractionProvider.extractClaims(text);
-  const claims = guaranteeClaimPerSentence(text, rawClaims);
+  let claims: Claim[];
+  if (resume) {
+    claims = resume.claims;
+  } else {
+    onProgress?.('Extracting claims...');
+    const rawClaims = await extractionProvider.extractClaims(text);
+    claims = guaranteeClaimPerSentence(text, rawClaims);
+    options?.onClaimsExtracted?.(claims);
+  }
 
   if (options?.mode === 'full') {
     return runFullVerification(claims, verifier, {
@@ -435,7 +455,20 @@ export async function scan(
   const verifyCap = resolveVerifyCap(options?.verifyCap);
   const rankedEligible = rankEligibleClaims(claims);
   const toVerify = rankedEligible.slice(0, verifyCap);
-  const { verifications } = await runVerification(toVerify, verifier, { onProgress, onClaimVerified, evidence: options?.evidence, independentEvidence: options?.independentEvidence, doi: options?.doi });
+  const recorded = resume?.verifications ?? {};
+  const pending = resume ? toVerify.filter((c) => recorded[c.id] === undefined) : toVerify;
+  // A resumed claim is reported at its position among every claim picked, as a first run would report it.
+  const position = new Map(toVerify.map((c, i) => [c.id, i] as const));
+  const reportVerified: ScanClaimCallback | undefined = resume && onClaimVerified
+    ? (claim, verdict) => onClaimVerified(claim, verdict, position.get(claim.id) ?? 0, toVerify.length)
+    : onClaimVerified;
+  const run = await runVerification(pending, verifier, { onProgress, onClaimVerified: reportVerified, evidence: options?.evidence, independentEvidence: options?.independentEvidence, doi: options?.doi });
+  const verifications: Record<string, VerificationResult> = resume
+    ? Object.fromEntries(toVerify.flatMap((c) => {
+      const v = run.verifications[c.id] ?? recorded[c.id];
+      return v === undefined ? [] : [[c.id, v] as const];
+    }))
+    : run.verifications;
 
   onProgress?.('Generating report...');
   const overallRisk = calculateRisk(verifications);

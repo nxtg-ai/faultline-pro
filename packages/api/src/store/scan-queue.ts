@@ -19,6 +19,9 @@ import { abstainScanWithoutSource } from '@nxtg/faultline/lib/verdict-guard.js';
 import { scan } from '@nxtg/faultline/cli/scan.js';
 import { scanInRequestMode } from '../lib/grounding.js';
 import { ENGINE_VERIFY_CAP, meteredScan } from '../lib/claim-meter.js';
+
+/** The route a queued scan is billed under, for repeats (docs/billing-event.md rule 3). */
+export const QUEUE_FAMILY = 'POST /queue/scans';
 import { scanWithSpend } from '../lib/scan-spend.js';
 import { PROVIDER_BUDGET_EXHAUSTED, providerBudgetRefuses } from '../plugins/provider-spend-cap.js';
 import type { ManagedScanCostEvent } from './costs.js';
@@ -190,7 +193,8 @@ class ScanQueue {
       }
       // Metered when it runs, against the key that queued it.
       const result = await meteredScan(item.keyId, ENGINE_VERIFY_CAP, randomUUID(), item.provider,
-        () => scanWithSpend({ text: item.text, provider: item.provider, keyId: item.keyId }, () => scanInRequestMode(item.text, item.provider as Parameters<typeof scan>[1])));
+        () => scanWithSpend({ text: item.text, provider: item.provider, keyId: item.keyId }, () => scanInRequestMode(item.text, item.provider as Parameters<typeof scan>[1])),
+        { family: QUEUE_FAMILY, text: item.text });
       item.status = 'completed';
       // Stamped like every delivered scan, so the queued result names the engine commit too.
       item.result = withEngineCommit(result);

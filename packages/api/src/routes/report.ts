@@ -8,7 +8,8 @@ import { enforceProviderSpendCap } from '../plugins/provider-spend-cap.js';
 import { scanInRequestMode } from '../lib/grounding.js';
 import { scanWithSpend } from '../lib/scan-spend.js';
 import type { ScanResult } from '@nxtg/faultline/cli/scan.js';
-import { commitClaims, engineVerifyCap, reserveClaims } from '../plugins/claim-meter.js';
+import { bodyTextInput, commitClaims, engineVerifyCap, reserveClaims } from '../plugins/claim-meter.js';
+import { isClaimCommitRefused } from '../store/claim-meter.js';
 import { evidenceLine, type PdfSourceEvidence } from '../store/pdf-report.js';
 
 const BODY_SCHEMA = {
@@ -232,7 +233,7 @@ export async function reportRoutes(fastify: FastifyInstance): Promise<void> {
     '/scan/report',
     {
       config: { access: 'key' },
-      preHandler: [requireApiKey, enforceMonthlyCap, enforceProviderSpendCap, reserveClaims(engineVerifyCap())],
+      preHandler: [requireApiKey, enforceMonthlyCap, enforceProviderSpendCap, reserveClaims(engineVerifyCap(), bodyTextInput)],
       schema: { tags: ['Reports'], summary: 'Generate PDF compliance report from scan result', body: BODY_SCHEMA },
     },
     async (request, reply) => {
@@ -252,6 +253,8 @@ export async function reportRoutes(fastify: FastifyInstance): Promise<void> {
           .header('Content-Disposition', `attachment; filename="faultline-report-${scanDate}.pdf"`)
           .send(pdf);
       } catch (err) {
+        // No usage row, no result: the server answers 503 ledger_unavailable (store/claim-meter.ts).
+        if (isClaimCommitRefused(err)) throw err;
         const message = err instanceof Error ? err.message : String(err);
         return reply.status(500).send({ error: message });
       }

@@ -6,7 +6,13 @@ import { rateLimitScan } from '../plugins/ratelimit.js';
 import { enforceMonthlyCap } from '../plugins/usage-cap.js';
 import { meterScan } from '../lib/scan-quota.js';
 import { scanInRequestMode } from '../lib/grounding.js';
-import { commitClaims, engineVerifyCap, reserveClaims } from '../plugins/claim-meter.js';
+import { commitClaimsAll, engineVerifyCap, reserveClaims, type RequestInputs } from '../plugins/claim-meter.js';
+
+/** Both texts of a diff, for the record lookup (a repeat of both is billed nothing new). */
+const diffInputs: RequestInputs = (request) => {
+  const { before, after, provider } = request.body as { before: string; after: string; provider?: string };
+  return [before, after].map((text) => ({ text, provider: provider ?? 'gemini' }));
+};
 import { scanWithSpend } from '../lib/scan-spend.js';
 
 type Provider = 'gemini' | 'openai' | 'claude' | 'perplexity' | 'mock';
@@ -69,7 +75,7 @@ export async function diffRoutes(fastify: FastifyInstance): Promise<void> {
     '/scan/diff',
     {
       config: { access: 'key' },
-      preHandler: [requireApiKey, rateLimitScan, enforceMonthlyCap, enforceProviderSpendCap, reserveClaims(engineVerifyCap(2))],
+      preHandler: [requireApiKey, rateLimitScan, enforceMonthlyCap, enforceProviderSpendCap, reserveClaims(engineVerifyCap(2), diffInputs)],
       schema: { tags: ['Scan'], summary: 'Diff two texts — new/removed/changed claims with inline view', body: BODY_SCHEMA },
     },
     async (request, reply) => {
@@ -82,9 +88,12 @@ export async function diffRoutes(fastify: FastifyInstance): Promise<void> {
         scanWithSpend({ text: before, provider: effectiveProvider, keyId }, () => scanInRequestMode(before, effectiveProvider)),
         scanWithSpend({ text: after, provider: effectiveProvider, keyId }, () => scanInRequestMode(after, effectiveProvider)),
       ]) as unknown as [ScanResult, ScanResult];
-      // Both scans' verdicts reach the caller (claims and changed verdicts).
-      commitClaims(request, randomUUID(), scanBefore, effectiveProvider);
-      commitClaims(request, randomUUID(), scanAfter, effectiveProvider);
+      // Both scans' verdicts reach the caller (claims and changed verdicts), so both
+      // are billed in one write: both rows sets or neither (503 ledger_unavailable).
+      commitClaimsAll(request, [
+        { scanId: randomUUID(), result: scanBefore, provider: effectiveProvider },
+        { scanId: randomUUID(), result: scanAfter, provider: effectiveProvider },
+      ]);
 
       const beforeByText = new Map(scanBefore.claims.map(c => [normalize(c.text), c]));
       const afterByText  = new Map(scanAfter.claims.map(c => [normalize(c.text), c]));

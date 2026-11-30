@@ -21,6 +21,7 @@
 
 import { scan, type ScanResult } from './scan.js';
 import { scanLocal } from './local-scan.js';
+import { DEFAULT_VERIFY_CAP } from './verify-cap.js';
 
 /** Hosted API used when FAULTLINE_API_URL is not set explicitly. */
 export const DEFAULT_API_URL = 'https://faultline-api.fly.dev';
@@ -87,12 +88,29 @@ function explainStatus(status: number, body: string): string {
   }
 }
 
+/** Options of one scan, on either transport. */
+export interface RunScanOptions {
+  /**
+   * Verify at most this many claims. Hosted: sent as POST /scan `maxClaims`, which
+   * the API clamps to the plan's cap, so it verifies, records and bills no more.
+   * Local: the engine's verify cap, never above its default.
+   */
+  maxClaims?: number;
+}
+
+/** A usable claim limit: a whole number of at least 1, else none. */
+function claimLimit(options: RunScanOptions): number | undefined {
+  const n = options.maxClaims;
+  return typeof n === 'number' && Number.isFinite(n) && n >= 1 ? Math.floor(n) : undefined;
+}
+
 /** Run a scan through the hosted API. */
 export async function hostedScan(
   text: string,
   provider: string | undefined,
   transport: Transport,
   fetchImpl: typeof fetch = fetch,
+  options: RunScanOptions = {},
 ): Promise<ScanResult> {
   if (!transport.apiKey) {
     throw new HostedScanError(
@@ -107,7 +125,7 @@ export async function hostedScan(
     res = await fetchImpl(url, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-api-key': transport.apiKey },
-      body: JSON.stringify(provider ? { text, provider } : { text }),
+      body: JSON.stringify({ text, ...(provider ? { provider } : {}), ...(claimLimit(options) !== undefined ? { maxClaims: claimLimit(options) } : {}) }),
     });
   } catch (err) {
     throw new HostedScanError(
@@ -144,12 +162,16 @@ export async function runScan(
   provider: string | undefined,
   transport: Transport,
   deps: { scanFn?: typeof scan; fetchImpl?: typeof fetch } = {},
+  options: RunScanOptions = {},
 ): Promise<ScanResult> {
   if (transport.mode === 'hosted') {
-    return hostedScan(text, provider, transport, deps.fetchImpl ?? fetch);
+    return hostedScan(text, provider, transport, deps.fetchImpl ?? fetch, options);
   }
   // Local: the user's own FAULTLINE_GROUNDING applies (scanLocal); unset, it is exactly scan().
-  return (deps.scanFn ?? scanLocal)(text, provider);
+  const limit = claimLimit(options);
+  const run = deps.scanFn ?? scanLocal;
+  if (limit === undefined) return run(text, provider);
+  return run(text, provider, undefined, undefined, undefined, undefined, undefined, { verifyCap: Math.min(DEFAULT_VERIFY_CAP, limit) });
 }
 
 /**

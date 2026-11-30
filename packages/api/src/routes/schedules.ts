@@ -14,7 +14,14 @@
 import { entitledProvider } from '../plugins/provider-entitlement.js';
 import type { FastifyInstance } from 'fastify';
 import { requireApiKey } from '../plugins/auth.js';
-import { engineVerifyCap, requireClaimHeadroom } from '../plugins/claim-meter.js';
+import { bodyTextInput, engineVerifyCap, requireClaimHeadroom, type RequestInputs } from '../plugins/claim-meter.js';
+import { SCHEDULES_FAMILY } from '../store/schedules.js';
+
+/** A schedule's own text (a URL schedule's text is unknown until it runs), for the record lookup. */
+const scheduleInputs: RequestInputs = (request) => {
+  const schedule = getScheduleStore().get((request.params as { id?: string }).id ?? '');
+  return schedule && typeof schedule.text === 'string' && schedule.text !== '' ? [{ text: schedule.text, provider: schedule.provider }] : null;
+};
 import { enforceMonthlyCap } from '../plugins/usage-cap.js';
 import { enforceProviderSpendCap, resolveSpendCapTier } from '../plugins/provider-spend-cap.js';
 import { outboundUrlRefusal } from '../lib/outbound-url.js';
@@ -71,7 +78,7 @@ export async function scheduleRoutes(fastify: FastifyInstance): Promise<void> {
     '/schedules',
     {
       config: { access: 'owner' },
-      preHandler: [requireApiKey, enforceProviderSpendCap, requireClaimHeadroom(engineVerifyCap())],
+      preHandler: [requireApiKey, enforceProviderSpendCap, requireClaimHeadroom(engineVerifyCap(), bodyTextInput, SCHEDULES_FAMILY)],
       schema: {
         tags: ['Schedules'],
         summary: 'Create a recurring scan schedule',
@@ -220,7 +227,7 @@ export async function scheduleRoutes(fastify: FastifyInstance): Promise<void> {
     '/schedules/:id/trigger',
     {
       config: { access: 'owner' },
-      preHandler: [requireApiKey, enforceMonthlyCap, enforceProviderSpendCap, requireClaimHeadroom(engineVerifyCap())],
+      preHandler: [requireApiKey, enforceMonthlyCap, enforceProviderSpendCap, requireClaimHeadroom(engineVerifyCap(), scheduleInputs, SCHEDULES_FAMILY)],
       schema: {
         tags: ['Schedules'],
         summary: 'Manually trigger a schedule run immediately',

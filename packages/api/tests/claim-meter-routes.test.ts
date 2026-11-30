@@ -26,6 +26,7 @@ import { resetProviderSpendLedger } from '../src/store/provider-spend.js';
 import { resetCircuitBreaker } from '../src/store/circuit-breaker.js';
 import { describeJob, getFullScanJobStore, resetFullScanJobStore, setFullScanLedgerAppendForTests } from '../src/store/full-scan-jobs.js';
 import { resetFullScanEstimateLimiter } from '../src/routes/full-scan.js';
+import { resetReplayStore } from '../src/store/replay.js';
 import { getJobScheduler, getJobStore, resetJobStore, resetJobScheduler } from '../src/store/jobs.js';
 import { getScanQueue, resetScanQueue } from '../src/store/scan-queue.js';
 import { getScheduleRunner, getScheduleStore, resetScheduleRunner, resetScheduleStore } from '../src/store/schedules.js';
@@ -132,6 +133,12 @@ afterEach(async () => {
 });
 
 const sentences = (n: number): string => Array.from({ length: n }, (_, i) => `Sentence ${i + 1} states a checkable fact.`).join(' ');
+/**
+ * `sentences(n)` made a distinct request by `tag`. The same key sending the same text is
+ * the same request, served from its record unbilled (docs/billing-event.md rule 3), so
+ * tests that need separate billed scans send different texts.
+ */
+const distinct = (n: number, tag: string | number): string => sentences(n).replace('Sentence 1 ', `Sentence 1 (request ${tag}) `);
 
 /** A metered customer key. */
 function customer(claimCap?: number, stripeCustomerId?: string) {
@@ -162,7 +169,8 @@ function ledgerRows(): UsageRecord[] {
   if (!existsSync(ledgerPath())) return [];
   return readFileSync(ledgerPath(), 'utf8').split('\n').filter(Boolean)
     .map((l) => JSON.parse(l) as Record<string, unknown>)
-    .filter((l) => l.kind !== 'header') as unknown as UsageRecord[];
+    // Rows only: each append also writes its frame's commit marker (H9 b).
+    .filter((l) => l.kind === 'usage' || l.kind === 'void') as unknown as UsageRecord[];
 }
 
 /** The 402 body for a cap with nothing used, this month. */
@@ -295,33 +303,38 @@ describe('commit counts claims with a verdict; everything else is released', () 
     expect(usage(key.id)).toEqual({ used: 1, reserved: 0 });
   });
 
-  it('a cached verdict bills on every delivery when it keeps the engine retriever, and never without one', async () => {
+  // Rewritten for the billing event (docs/billing-event.md rule 3). This test asserted that a
+  // cached verdict bills on every delivery; now a repeat of the same request is served from
+  // its record and billed nothing, and a cached verdict bills once, for the request it answers.
+  it('a cached verdict bills once, for the request it answers; a repeat of that request is served unbilled', async () => {
     process.env.OPENAI_API_KEY = placeholderProviderKey();
     const key = customer(100);
     const text = sentences(2);
-    // Under 'openai' the fixture gets no engine retriever: served and cached (the
-    // cache refuses grounded Gemini results), but not billable, miss or hit.
+    // Under 'openai' the fixture gets no engine retriever: served, not billable.
     const miss = await post('/scan', key.key, { text, provider: 'openai' });
     expect(miss.headers['x-cache']).toBe('MISS');
-    const hit = await post('/scan', key.key, { text, provider: 'openai' });
-    expect(hit.headers['x-cache']).toBe('HIT');
+    const repeat = await post('/scan', key.key, { text, provider: 'openai' });
+    expect(repeat.headers['x-replay']).toBe('HIT');
     expect(control.verifyCalls).toBe(2);
     expect(usage(key.id)).toEqual({ used: 0, reserved: 0 });
 
-    // A stored verdict that keeps an engine retriever (a consensus scan's) bills on each hit.
+    // A stored verdict that keeps an engine retriever (a consensus scan's), for a text this
+    // key never sent: the first request is answered from the cache and billed once.
+    const other = distinct(2, 'cached');
     const { scanId: _issued, cache: _cache, ...stored } = miss.json() as { verifications: Record<string, Record<string, unknown>> } & Record<string, unknown>;
     expect(Object.keys(stored.verifications).length).toBe(2);
     const verifications = Object.fromEntries(Object.entries(stored.verifications).map(([id, v]) =>
       [id, { ...v, provenance: { provider: 'consensus', model: 'm', verifiedAt: '2026-10-01T00:00:00.000Z', retriever: 'openai-web-search' } }]));
     const caller = cacheCaller({ keyId: key.id, headers: {} } as never) as string;
     const cap = resolveVerifyPolicy(key.id, undefined).cap;
-    expect(getScanCache().set(caller, text, 'openai', { ...stored, verifications } as never, cap)).toBe(true);
-    const first = await post('/scan', key.key, { text, provider: 'openai' });
-    const second = await post('/scan', key.key, { text, provider: 'openai' });
-    expect([first.headers['x-cache'], second.headers['x-cache']]).toEqual(['HIT', 'HIT']);
+    expect(getScanCache().set(caller, other, 'openai', { ...stored, verifications } as never, cap)).toBe(true);
+    const first = await post('/scan', key.key, { text: other, provider: 'openai' });
+    const second = await post('/scan', key.key, { text: other, provider: 'openai' });
+    expect([first.headers['x-cache'], second.headers['x-replay']]).toEqual(['HIT', 'HIT']);
     expect(control.verifyCalls).toBe(2);
-    expect(usage(key.id)).toEqual({ used: 4, reserved: 0 });
-    expect(first.json().scanId).not.toBe(second.json().scanId);
+    expect(usage(key.id)).toEqual({ used: 2, reserved: 0 });
+    expect(second.json().scanId).toBe(first.json().scanId);
+    expect(second.json().billing.billedClaims).toBe(0);
   });
 });
 
@@ -373,7 +386,7 @@ describe('concurrency', () => {
     let open!: () => void;
     control.gate = new Promise<void>((resolve) => { open = resolve; });
     // 6 + 3 requests stay under the free tier's 10 per minute burst limit.
-    const pending = Array.from({ length: 6 }, () => post('/scan', key.key, { text: sentences(8), provider: ENGINE_PROVIDER }));
+    const pending = Array.from({ length: 6 }, (_, i) => post('/scan', key.key, { text: distinct(8, i), provider: ENGINE_PROVIDER }));
     await until(() => control.verifyCalls >= 16, 'the admitted requests to start verifying');
     expect(usage(key.id).reserved).toBe(16);
     open();
@@ -383,7 +396,7 @@ describe('concurrency', () => {
     expect(usage(key.id)).toEqual({ used: 16, reserved: 0 });
     expect(ledgerRows().length).toBe(16);
     // More parallel requests, now with 4 remaining: none fits, none commits.
-    const more = await Promise.all(Array.from({ length: 3 }, () => post('/scan', key.key, { text: sentences(1), provider: ENGINE_PROVIDER })));
+    const more = await Promise.all(Array.from({ length: 3 }, (_, i) => post('/scan', key.key, { text: distinct(1, `more-${i}`), provider: ENGINE_PROVIDER })));
     expect(more.every((r) => r.statusCode === 402)).toBe(true);
     expect(usage(key.id).used).toBeLessThanOrEqual(cap);
     const seqs = ledgerRows().map((r) => r.seq);
@@ -604,10 +617,19 @@ describe('background runners reserve when they run', () => {
     const schedule = getScheduleStore().get(created.json().id)!;
     await getScheduleRunner().runSchedule(schedule);
     expect(usage(key.id)).toEqual({ used: 2, reserved: 0 });
+    // A run of a different text does not fit: 2 used + 8 > 9. (A rerun of the same text is a
+    // repeat, docs/billing-event.md rule 3: it is admitted on the room left and billed nothing new.)
+    const other = await post('/schedules', key.key, { text: distinct(2, 'other'), provider: ENGINE_PROVIDER, cron: '0 0 * * 0', name: 'other' });
+    expect(other.statusCode).toBe(402);
+    const otherSchedule = getScheduleStore().create({ name: 'other', text: distinct(2, 'other'), provider: ENGINE_PROVIDER, cron: '0 0 * * 0' } as never, key.id);
     const calls = control.extractCalls;
-    await getScheduleRunner().runSchedule(schedule); // 2 used + 8 > 9
+    await getScheduleRunner().runSchedule(otherSchedule);
     expect(control.extractCalls).toBe(calls);
-    expect(getScheduleStore().get(schedule.id)?.lastResult?.error).toBe('claim_cap_reached');
+    expect(getScheduleStore().get(otherSchedule.id)?.lastResult?.error).toBe('claim_cap_reached');
+    // The same schedule again is a repeat: it runs, and bills nothing new.
+    await getScheduleRunner().runSchedule(schedule);
+    expect(getScheduleStore().get(schedule.id)?.lastResult?.error).toBeUndefined();
+    expect(usage(key.id)).toEqual({ used: 2, reserved: 0 });
   });
 });
 
@@ -846,7 +868,7 @@ describe('switched off, or an unmetered key: behaviour as before the meter', () 
 describe('GET /admin/usage-records', () => {
   async function seed(n: number) {
     const key = customer(1_000, 'cus_Seed1');
-    for (let i = 0; i < n; i++) expect((await post('/scan', key.key, { text: sentences(1), provider: ENGINE_PROVIDER })).statusCode).toBe(200);
+    for (let i = 0; i < n; i++) expect((await post('/scan', key.key, { text: distinct(1, i), provider: ENGINE_PROVIDER })).statusCode).toBe(200);
     return key;
   }
 
@@ -926,7 +948,7 @@ describe('GET /admin/usage-records', () => {
         await new Promise((resolve) => setImmediate(resolve));
       }
     })();
-    await Promise.all(Array.from({ length: 6 }, () => post('/scan/stream', key.key, { text: sentences(4), provider: ENGINE_PROVIDER })));
+    await Promise.all(Array.from({ length: 6 }, (_, i) => post('/scan/stream', key.key, { text: distinct(4, i), provider: ENGINE_PROVIDER })));
     done = true;
     await reader;
     seen.push((await get('/admin/usage-records?limit=1000', SERVER_KEY)).json().records.map((r: UsageRecord) => r.seq));
@@ -1304,7 +1326,12 @@ describe('the payer is the one bound when the scan was admitted', () => {
   });
 });
 
-describe('voids: a full-scan result its owner can never see', () => {
+// The billing event (docs/billing-event.md): a claim is billed when its verdict is recorded,
+// and billing never depends on delivery. A full scan writes each claim's row before the
+// claim is shown, so every row is a recorded verdict: none is voided for not being fetched,
+// not at a restart, not at job_lost, not at expiry. The result is kept 7 days.
+// These replace the voids-on-unseen-result tests (a void keyed on delivery broke rule 2).
+describe('a full scan\'s recorded verdicts are never voided', () => {
   async function finishedJob(key: { key: string; id: string }, n: number, idem: string): Promise<string> {
     const est = await post('/scan/full/estimate', key.key, { text: sentences(n), provider: ENGINE_PROVIDER });
     expect(est.statusCode).toBe(200);
@@ -1312,6 +1339,8 @@ describe('voids: a full-scan result its owner can never see', () => {
     expect(start.statusCode).toBe(202);
     const jobId = start.json().jobId as string;
     await until(() => usage(key.id).used === n && usage(key.id).reserved === 0, 'the job to commit');
+    await until(() => getFullScanJobStore().lookup(jobId, key.id).kind === 'job'
+      && ['done', 'stopped'].includes((getFullScanJobStore().lookup(jobId, key.id) as { job: { status: string } }).job.status), 'the job to finish');
     return jobId;
   }
 
@@ -1319,56 +1348,35 @@ describe('voids: a full-scan result its owner can never see', () => {
   function restart(): void {
     resetFullScanJobStore();
     resetClaimMeter();
+    resetReplayStore();
   }
 
   const voidRows = () => ledgerRows().filter((r) => r.kind === 'void');
+  const jobLedger = (): Array<Record<string, unknown>> => readFileSync(process.env.FAULTLINE_FULL_JOBS_LEDGER as string, 'utf8')
+    .split('\n').filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>);
 
-  it('an unserved job read after a restart (resultAvailable false) writes voids once and used drops', async () => {
+  // The result is kept on the ledger volume, so a restart no longer drops it (it read
+  // resultAvailable: false before; its claims stayed billed then too).
+  it('a job never polled, read after a restart, still has its verdicts and result, and writes no void', async () => {
     const key = customer(100);
     const jobId = await finishedJob(key, 3, 'idem-void-0001');
     expect(ledgerRows().length).toBe(3);
     restart();
-    expect(usage(key.id).used).toBe(3);
     const after = await get(`/scan/full/${jobId}`, key.key);
     expect(after.statusCode).toBe(200);
-    expect(after.json().resultAvailable).toBe(false);
-    const voids = voidRows();
-    expect(voids.length).toBe(3);
-    expect(voids.map((v) => v.voids)).toEqual(ledgerRows().filter((r) => r.kind === 'usage').map((r) => r.identifier));
-    expect(voids[0].identifier).toBe(`void:${voids[0].voids}`);
-    expect(usage(key.id).used).toBe(0);
-    // Once: a second read, and a read after another restart, write nothing more.
+    expect(after.json().resultAvailable).toBe(true);
+    expect(after.json().progress.filter((p: { status: string }) => p.status === 'served').length).toBe(3);
+    expect(Object.keys(after.json().result.verifications).length).toBe(3);
+    // Another key never sees it.
+    expect((await get(`/scan/full/${jobId}`, customer(100).key)).statusCode).toBe(404);
     await get(`/scan/full/${jobId}`, key.key);
-    restart();
-    await get(`/scan/full/${jobId}`, key.key);
-    expect(voidRows().length).toBe(3);
-    expect(usage(key.id).used).toBe(0);
-  });
-
-  it('a job whose result was served is never voided, across a restart', async () => {
-    const key = customer(100);
-    const jobId = await finishedJob(key, 2, 'idem-void-0002');
-    const served = await get(`/scan/full/${jobId}`, key.key);
-    expect(served.statusCode).toBe(200);
-    expect(served.json().progress.filter((p: { status: string }) => p.status === 'served').length).toBe(2);
-    restart();
-    const after = await get(`/scan/full/${jobId}`, key.key);
-    expect(after.json().resultAvailable).toBe(false);
     expect(voidRows()).toEqual([]);
-    expect(usage(key.id).used).toBe(2);
+    expect(usage(key.id).used).toBe(3);
   });
 
-  it('another key reading the job id voids nothing', async () => {
-    const key = customer(100);
-    const jobId = await finishedJob(key, 2, 'idem-void-0003');
-    restart();
-    const stranger = customer(100);
-    expect((await get(`/scan/full/${jobId}`, stranger.key)).statusCode).toBe(404);
-    expect(voidRows()).toEqual([]);
-    expect(usage(key.id).used).toBe(2);
-  });
-
-  it('job_lost for an unserved job (its terminal row never reached the disk) voids its committed rows', async () => {
+  // Was job_lost: with its result kept on the volume, a job whose terminal row failed is
+  // still answered from its record after a restart.
+  it('a job whose terminal row never reached the disk is answered from its kept record after a restart, and nothing is voided', async () => {
     const key = customer(100);
     const est = await post('/scan/full/estimate', key.key, { text: sentences(2), provider: ENGINE_PROVIDER });
     let open!: () => void;
@@ -1381,29 +1389,63 @@ describe('voids: a full-scan result its owner can never see', () => {
     await until(() => usage(key.id).used === 2, 'the job to commit');
     setFullScanLedgerAppendForTests(null);
     restart();
-    const lost = await get(`/scan/full/${jobId}`, key.key);
-    expect(lost.statusCode).toBe(404);
-    expect(lost.json()).toEqual({ error: 'job_lost' });
-    expect(voidRows().length).toBe(2);
-    expect(usage(key.id).used).toBe(0);
+    const kept = await get(`/scan/full/${jobId}`, key.key);
+    expect([kept.statusCode, kept.json().status, kept.json().checked]).toEqual([200, 'done', 2]);
+    expect(voidRows()).toEqual([]);
+    expect(usage(key.id).used).toBe(2);
   });
 
-  it('with the meter off, polling an unserved job after a restart appends nothing and changes no counts', async () => {
+  it('a finished job\'s verdicts and result stay available for 7 days, then read job_expired, and nothing is voided', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-06-10T08:00:00Z'));
+      const key = customer(100);
+      const jobId = await finishedJob(key, 2, 'idem-keep-0001');
+      vi.setSystemTime(new Date('2026-06-17T07:59:00Z'));
+      const late = await get(`/scan/full/${jobId}`, key.key);
+      expect(late.statusCode).toBe(200);
+      expect(late.json().result.verifications).toEqual(expect.objectContaining({ c1: expect.anything(), c2: expect.anything() }));
+      expect(late.json().progress.filter((p: { status: string }) => p.status === 'served').length).toBe(2);
+      vi.setSystemTime(new Date('2026-06-17T08:01:00Z'));
+      getFullScanJobStore().prune();
+      expect((await get(`/scan/full/${jobId}`, key.key)).json()).toEqual({ error: 'job_expired' });
+      expect(voidRows()).toEqual([]);
+      expect(getClaimMeter().usageFor(key.id, '2026-06').used).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a poll writes no delivery mark: the job\'s ledger row is written once, at its end', async () => {
+    const key = customer(100);
+    const jobId = await finishedJob(key, 2, 'idem-mark-0001');
+    await get(`/scan/full/${jobId}`, key.key);
+    await get(`/scan/full/${jobId}`, key.key);
+    const rows = jobLedger().filter((r) => r.jobId === jobId);
+    expect(rows.length).toBe(1);
+    expect(rows[0]).not.toHaveProperty('resultServedAt');
+  });
+
+  it('another key reading the job id voids nothing', async () => {
+    const key = customer(100);
+    const jobId = await finishedJob(key, 2, 'idem-void-0003');
+    restart();
+    const stranger = customer(100);
+    expect((await get(`/scan/full/${jobId}`, stranger.key)).statusCode).toBe(404);
+    expect(voidRows()).toEqual([]);
+    expect(usage(key.id).used).toBe(2);
+  });
+
+  it('with the meter off, polling a job after a restart appends nothing and changes no counts', async () => {
     const key = customer(100);
     const jobId = await finishedJob(key, 3, 'idem-void-0005');
     const before = readFileSync(ledgerPath(), 'utf8');
-    expect(ledgerRows().length).toBe(3);
     restart();
     delete process.env.FAULTLINE_CLAIM_METER;
     const statusBefore = getClaimMeter().status();
-    const usedBefore = getClaimMeter().usageFor(key.id).used;
-    expect(usedBefore).toBe(3);
     const after = await get(`/scan/full/${jobId}`, key.key);
     expect(after.statusCode).toBe(200);
-    expect(after.json().resultAvailable).toBe(false);
     expect(readFileSync(ledgerPath(), 'utf8')).toBe(before);
-    expect(voidRows()).toEqual([]);
     expect(getClaimMeter().status()).toEqual(statusBefore);
-    expect(getClaimMeter().usageFor(key.id).used).toBe(usedBefore);
   });
 });
