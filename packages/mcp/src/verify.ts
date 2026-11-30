@@ -175,6 +175,49 @@ export interface VerifyDeps {
    * the API keeps its own scan history for every POST /scan.
    */
   audit?: boolean;
+  /**
+   * Bill the claims the reply returns. Called once per successful call, after
+   * the selection and before the reply is returned, with the scan and the ids
+   * of the returned claims (selectShownClaims). Its return value is the reply's
+   * `billing`. The hosted endpoint passes it so that a claim max_claims leaves
+   * out is never billed. Absent (the stdio server), the scan's own `billing`
+   * is returned unchanged.
+   */
+  billReply?: (scan: ScanResult, returnedClaimIds: readonly string[]) => unknown;
+}
+
+/** The claims a reply returns: their ids in the scan, and as shown. Same order. */
+export interface ShownSelection {
+  claimIds: string[];
+  claims: ShownClaim[];
+}
+
+/**
+ * Which claims of a scan a reply returns, most important first. max_claims
+ * limits the claims that got a verdict. A claim with no verdict (UNCHECKED)
+ * and a coverage re-check are always returned, so a capped reply never hides
+ * which sentence went unchecked (GoPMO 1.18.11.7.144). The one selection both
+ * the reply and the hosted billing use.
+ */
+export function selectShownClaims(result: ScanResult, maxClaims?: number): ShownSelection {
+  const allClaims = [...(result.claims ?? [])].sort(byImportanceDesc);
+  const limit =
+    typeof maxClaims === 'number' && maxClaims > 0 ? Math.floor(maxClaims) : allClaims.length;
+  const mustShow = (e: ShownClaim): boolean => e.verdict === 'UNCHECKED' || e.coverage_recheck === true;
+  const selection: ShownSelection = { claimIds: [], claims: [] };
+  let verdictsShown = 0;
+  for (const c of allClaims) {
+    const v = result.verifications?.[c.id];
+    const entry: ShownClaim = toClaimVerdict(c.text, v);
+    if (c.coverageRecheck === true || v?.coverageRecheck === true) entry.coverage_recheck = true;
+    if (!mustShow(entry)) {
+      verdictsShown += 1;
+      if (verdictsShown > limit) continue;
+    }
+    selection.claimIds.push(c.id);
+    selection.claims.push(entry);
+  }
+  return selection;
 }
 
 /** Why no audit record exists when the caller switched audit writing off. */
@@ -219,27 +262,8 @@ export async function verifyClaims(
   });
 
   const allClaims = [...(result.claims ?? [])].sort(byImportanceDesc);
-  const limit =
-    typeof input.max_claims === 'number' && input.max_claims > 0
-      ? Math.floor(input.max_claims)
-      : allClaims.length;
-
-  // max_claims limits the claims that got a verdict. A claim with no verdict
-  // (UNCHECKED) and a coverage re-check are always returned, so a capped reply
-  // never hides which sentence went unchecked (GoPMO 1.18.11.7.144).
-  const rendered = allClaims.map((c) => {
-    const v = result.verifications?.[c.id];
-    const entry: ShownClaim = toClaimVerdict(c.text, v);
-    if (c.coverageRecheck === true || v?.coverageRecheck === true) entry.coverage_recheck = true;
-    return entry;
-  });
-  const mustShow = (e: ShownClaim): boolean => e.verdict === 'UNCHECKED' || e.coverage_recheck === true;
-  let verdictsShown = 0;
-  const claims = rendered.filter((e) => {
-    if (mustShow(e)) return true;
-    verdictsShown += 1;
-    return verdictsShown <= limit;
-  });
+  const shown = selectShownClaims(result, input.max_claims);
+  const claims = shown.claims;
 
   // Count unchecked across EVERY extracted claim, not just the returned page —
   // truncating the view must not shrink the degradation signal.
@@ -252,8 +276,6 @@ export async function verifyClaims(
     deps.audit === false
       ? { skipped: AUDIT_OFF_REASON }
       : writeAuditRecord(text, result.provider ?? provider, result);
-  const billing = (result as { billing?: unknown }).billing;
-
   // A risk band computed over zero real verdicts is not a risk reading, so no
   // score is given for it. (The engine's band for such a scan is never "low":
   // an unverified claim raises it to at least medium, half or more to high.)
@@ -281,12 +303,18 @@ export async function verifyClaims(
     truncated: claims.length < allClaims.length,
     degraded: result.degraded === true || uncheckedAll > 0,
     unchecked_count: uncheckedAll,
-    ...(billing !== undefined ? { billing } : {}),
     ...(audit.ref ? { audit_ref: audit.ref, audit_path: audit.path } : {}),
     ...(audit.skipped ? { audit_skipped: audit.skipped } : {}),
   };
+  const summary = buildSummary(partial, provider === 'mock');
 
-  return { ...partial, summary: buildSummary(partial, provider === 'mock') };
+  // Last, once nothing else can fail: the hosted endpoint bills only the claims
+  // this reply returns and reports that billing; without the hook the scan's
+  // own billing passes through.
+  const billing = deps.billReply
+    ? deps.billReply(result, shown.claimIds)
+    : (result as { billing?: unknown }).billing;
+  return { ...partial, ...(billing !== undefined ? { billing } : {}), summary };
 }
 
 /** Re-exported so the guard subcommand and tests share one definition. */

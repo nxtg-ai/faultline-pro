@@ -11,9 +11,17 @@
  * transport the stdio server uses with FAULTLINE_API_KEY set, but its fetch is
  * `fastify.inject` against this server's own POST /scan, carrying only the
  * caller's key. So auth, the burst limit, the monthly quota, the provider spend
- * cap, the claim meter and caps, the zero-source rule, overallRisk and the
- * billing field all come from the POST /scan code path. No other header is
- * forwarded: `x-user-tier` cannot reach the inner request.
+ * cap, the claim reservation and cap, the zero-source rule and overallRisk all
+ * come from the POST /scan code path. No other header is forwarded:
+ * `x-user-tier` cannot reach the inner request.
+ *
+ * One difference, billing: the inner scan's claim commit is held until the
+ * tool has chosen what it returns. The inner request names its holder by a
+ * one-time random token that lives only for this /mcp request, so no other
+ * caller of POST /scan can ask for it. Then only the billable verdicts the tool
+ * result returns are committed, the rest of the reservation is released, and
+ * the result's `billing` reports that commit, so a claim `max_claims` leaves
+ * out is never billed.
  *
  * Stateless: a new MCP server and transport per request, no session ids, JSON
  * responses (no SSE). GET and DELETE answer 405 with an Allow header.
@@ -24,6 +32,8 @@
  * rebinding defence the MCP transport spec asks for.
  */
 import { isServerKeyId } from '../plugins/consensus-entitlement.js';
+import { HELD_COMMIT_HEADER, HeldScanCommits } from '../plugins/claim-meter.js';
+import { billingOfReturned } from '../lib/billing.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest, onSendHookHandler } from 'fastify';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import { buildServer as buildMcpServer } from '@nxtg/faultline-mcp/src/server.js';
@@ -101,10 +111,12 @@ function forwardedTier(request: FastifyRequest): string | undefined {
 
 /**
  * A fetch that runs this server's own POST /scan in-process. Only POST /scan
- * is reachable, and the only headers sent are the content type and the
- * caller's key, so the inner request is exactly a customer's POST /scan.
+ * is reachable, and the only headers sent are the content type, the caller's
+ * key, the server key's forwarded plan and, with a holder, the holder's
+ * one-time token, so the inner request is a customer's POST /scan whose claim
+ * commit waits for the tool's reply.
  */
-export function inProcessScanFetch(fastify: FastifyInstance, apiKey: string, userTier?: string): typeof fetch {
+export function inProcessScanFetch(fastify: FastifyInstance, apiKey: string, userTier?: string, held?: HeldScanCommits): typeof fetch {
   return (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(typeof input === 'string' || input instanceof URL ? input : input.url);
     if (url.origin !== IN_PROCESS_API_URL || url.pathname !== '/scan' || (init?.method ?? 'GET') !== 'POST') {
@@ -113,9 +125,16 @@ export function inProcessScanFetch(fastify: FastifyInstance, apiKey: string, use
     const res = await fastify.inject({
       method: 'POST',
       url: '/scan',
-      // The server key's forwarded plan goes with it, so the inner scan is held to
-      // that plan (provider choice, consensus) and not read as Enterprise.
-      headers: { 'content-type': 'application/json', 'x-api-key': apiKey, ...(userTier !== undefined ? { 'x-user-tier': userTier } : {}) },
+      headers: {
+        'content-type': 'application/json',
+        'x-api-key': apiKey,
+        // The server key's forwarded plan goes with it, so the inner scan is held to
+        // that plan (provider choice, consensus) and not read as Enterprise.
+        ...(userTier !== undefined ? { 'x-user-tier': userTier } : {}),
+        // With a holder, the inner scan hands its claim commit to it rather than
+        // committing, so only the claims the tool returns are billed.
+        ...(held ? { [HELD_COMMIT_HEADER]: held.token } : {}),
+      },
       payload: typeof init?.body === 'string' ? init.body : '',
     });
     return new Response(res.body, {
@@ -174,16 +193,26 @@ export async function mcpRoutes(fastify: FastifyInstance): Promise<void> {
     async (request, reply) => {
       const apiKey = request.headers['x-api-key'] as string;
       const transportConfig: Transport = { mode: 'hosted', apiUrl: IN_PROCESS_API_URL, apiKey };
-      const server = buildMcpServer({
-        transport: transportConfig,
-        fetchImpl: inProcessScanFetch(fastify, apiKey, forwardedTier(request)),
-        audit: false,
-      });
-      const transport = new WebStandardStreamableHTTPServerTransport({
-        sessionIdGenerator: undefined,
-        enableJsonResponse: true,
-      });
+      // Each inner scan's claim commit waits here until the tool has chosen
+      // what it returns; then only the returned billable verdicts are committed.
+      const held = new HeldScanCommits();
+      let server: ReturnType<typeof buildMcpServer> | undefined;
+      let transport: WebStandardStreamableHTTPServerTransport | undefined;
       try {
+        server = buildMcpServer({
+          transport: transportConfig,
+          fetchImpl: inProcessScanFetch(fastify, apiKey, forwardedTier(request), held),
+          audit: false,
+          billReply: (scan, returnedClaimIds) => {
+            const scanId = (scan as { scanId?: unknown }).scanId;
+            if (typeof scanId === 'string') held.commitReturned(scanId, returnedClaimIds);
+            return billingOfReturned(scan, returnedClaimIds);
+          },
+        });
+        transport = new WebStandardStreamableHTTPServerTransport({
+          sessionIdGenerator: undefined,
+          enableJsonResponse: true,
+        });
         await server.connect(transport);
         const res = await transport.handleRequest(toWebRequest(request), { parsedBody: request.body });
         reply.status(res.status);
@@ -193,8 +222,10 @@ export async function mcpRoutes(fastify: FastifyInstance): Promise<void> {
         const body = await res.text();
         return reply.send(body);
       } finally {
-        await transport.close().catch(() => undefined);
-        await server.close().catch(() => undefined);
+        // A scan whose tool call failed, or was never answered, bills nothing.
+        held.releaseAll();
+        await transport?.close().catch(() => undefined);
+        await server?.close().catch(() => undefined);
       }
     },
   );

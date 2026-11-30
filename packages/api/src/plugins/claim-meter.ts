@@ -1,5 +1,6 @@
+import { randomUUID } from 'node:crypto';
 import type { FastifyReply, FastifyRequest, preHandlerAsyncHookHandler } from 'fastify';
-import type { ClaimReservation } from '../store/claim-meter.js';
+import type { ClaimReservation, CommittedClaim } from '../store/claim-meter.js';
 import { billableClaims, committedClaim, ENGINE_VERIFY_CAP, recordScanId, reserveClaimsFor, type MeterRefusal } from '../lib/claim-meter.js';
 import type { VerificationResult } from '@nxtg/faultline/types.js';
 import { resolveVerifyPolicy } from './verify-cap.js';
@@ -75,11 +76,90 @@ export function requireClaimHeadroom(max: MaxClaims): preHandlerAsyncHookHandler
   };
 }
 
-/** Commit the billable claims of a delivered scan result under the scan id the API issued. */
+/** A scan's commit held for the caller that ran it in-process: its reservation and billable claims. */
+interface HeldCommit {
+  reservation: ClaimReservation;
+  recordScanId: string;
+  claims: CommittedClaim[];
+}
+
+/** The header that names a holder on an in-process POST /scan. Only a live holder's token is honoured. */
+export const HELD_COMMIT_HEADER = 'x-faultline-held-commit';
+
+/** Live holders by token. A token is a random UUID, removed when its holder is released. */
+const holders = new Map<string, HeldScanCommits>();
+
+/**
+ * Scan commits held for an in-process caller that bills them itself (the
+ * hosted MCP endpoint), keyed by the scan id each scan was issued. The caller
+ * sends `token` in HELD_COMMIT_HEADER on its in-process POST /scan, commits
+ * the claims it returns (`commitReturned`) and must call `releaseAll` on every
+ * path, so nothing it held stays reserved and the token stops being honoured.
+ * A token is 122 random bits and lives only for that one caller's request, so
+ * a POST /scan from outside, which cannot know it, always commits on its own.
+ */
+export class HeldScanCommits {
+  readonly token: string = randomUUID();
+  private readonly held = new Map<string, HeldCommit>();
+
+  constructor() {
+    holders.set(this.token, this);
+  }
+
+  hold(issuedScanId: string, commit: HeldCommit): void {
+    this.held.get(issuedScanId)?.reservation.release();
+    this.held.set(issuedScanId, commit);
+  }
+
+  /**
+   * Commit the held claims of scan `issuedScanId` whose claim id is in
+   * `claimIds`, and release the rest of its reservation. Returns the rows
+   * added; 0 when no commit is held under that id.
+   */
+  commitReturned(issuedScanId: string, claimIds: Iterable<string>): number {
+    const commit = this.held.get(issuedScanId);
+    if (!commit) return 0;
+    this.held.delete(issuedScanId);
+    const returned = new Set(claimIds);
+    try {
+      return commit.reservation.commit(commit.recordScanId, commit.claims.filter((c) => returned.has(c.claimId)));
+    } finally {
+      commit.reservation.release();
+    }
+  }
+
+  /** Release every reservation still held, committing nothing, and retire the token. Safe to call more than once. */
+  releaseAll(): void {
+    holders.delete(this.token);
+    for (const commit of this.held.values()) commit.reservation.release();
+    this.held.clear();
+  }
+}
+
+/** The live holder a POST /scan names in HELD_COMMIT_HEADER, if any. */
+function holderOf(request: FastifyRequest): HeldScanCommits | undefined {
+  if (request.method !== 'POST' || request.routeOptions?.url !== '/scan') return undefined;
+  const token = request.headers[HELD_COMMIT_HEADER];
+  return typeof token === 'string' ? holders.get(token) : undefined;
+}
+
+/**
+ * Commit the billable claims of a delivered scan result under the scan id the
+ * API issued. A POST /scan naming a live holder hands the claims and the
+ * reservation to it instead, uncommitted, and no longer holds the reservation
+ * itself (so its onResponse release leaves it alone).
+ */
 export function commitClaims(request: FastifyRequest, issuedScanId: string, result: unknown, provider: string): number {
   const reservation = request.claimReservation;
   if (!reservation) return 0;
-  return reservation.commit(recordScanId(issuedScanId), billableClaims(result, provider));
+  const claims = billableClaims(result, provider);
+  const held = holderOf(request);
+  if (held) {
+    request.claimReservation = undefined;
+    held.hold(issuedScanId, { reservation, recordScanId: recordScanId(issuedScanId), claims });
+    return 0;
+  }
+  return reservation.commit(recordScanId(issuedScanId), claims);
 }
 
 /** Commit one streamed claim verdict as it is delivered. */

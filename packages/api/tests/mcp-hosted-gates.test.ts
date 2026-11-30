@@ -17,13 +17,23 @@ import { ENGINE_PROVIDER, ONE_SOURCE, placeholderProviderKey } from './helpers/e
 import { buildServer } from '../src/server.js';
 import { getKeyStore, resetKeyStore } from '../src/store/keys.js';
 import { getClaimMeter, resetClaimMeter } from '../src/store/claim-meter.js';
+import { HELD_COMMIT_HEADER, HeldScanCommits } from '../src/plugins/claim-meter.js';
 import { resetRateLimiter } from '../src/store/ratelimit.js';
 import { resetUsageMeter, getUsageMeter } from '../src/store/usage.js';
 import { resetCache } from '../src/store/cache.js';
 import { resetProviderSpendLedger } from '../src/store/provider-spend.js';
 import { resetCircuitBreaker } from '../src/store/circuit-breaker.js';
 
-const control = { extractCalls: 0, verifyCalls: 0 };
+const control: {
+  extractCalls: number;
+  verifyCalls: number;
+  /** Importance of the i-th extracted claim (0-based); default 5 for every claim. */
+  importance?: (i: number) => number;
+  /** Rewrite the i-th extracted claim's text (a claim that changes a detail leaves its sentence to a coverage re-check). */
+  claimText?: (sentence: string, i: number) => string;
+  /** Override one claim's verdict; return undefined to keep the default supported, sourced one. */
+  verdict?: (claim: Claim) => Partial<VerificationResult> | undefined;
+} = { extractCalls: 0, verifyCalls: 0 };
 
 vi.mock('@nxtg/faultline/providers/registry.js', async (importOriginal) => {
   const { engineStandInRegistry } = await import('./helpers/engine-stand-in.js');
@@ -33,11 +43,12 @@ vi.mock('@nxtg/faultline/providers/registry.js', async (importOriginal) => {
     extractClaims: async (text: string): Promise<Claim[]> => {
       control.extractCalls += 1;
       return text.split(/[.!?]+/).map((s) => s.trim()).filter(Boolean)
-        .map((s, i) => ({ id: `c${i + 1}`, text: s, type: 'fact' as const, importance: 5 }));
+        .map((s, i) => ({ id: `c${i + 1}`, text: control.claimText?.(s, i) ?? s, type: 'fact' as const, importance: control.importance?.(i) ?? 5 }));
     },
     verifyClaim: async (claim: Claim): Promise<VerificationResult> => {
       control.verifyCalls += 1;
-      return { claimId: claim.id, status: 'supported', explanation: 'ok', sources: ONE_SOURCE } as VerificationResult;
+      const base = { claimId: claim.id, status: 'supported', explanation: 'ok', sources: ONE_SOURCE };
+      return { ...base, ...(control.verdict?.(claim) ?? {}) } as VerificationResult;
     },
     generateCritiqueAndPrompt: async () => ({ critique: '', improvedPrompt: '' }),
   }));
@@ -71,7 +82,7 @@ beforeEach(async () => {
   process.env.FAULTLINE_PROVIDER_SPEND_LEDGER = join(dir, 'provider-spend.jsonl');
   process.env.FAULTLINE_GROUNDING_LEDGER = join(dir, 'grounding.jsonl');
   process.env.FAULTLINE_HISTORY_DIR = join(dir, 'history');
-  Object.assign(control, { extractCalls: 0, verifyCalls: 0 });
+  Object.assign(control, { extractCalls: 0, verifyCalls: 0, importance: undefined, claimText: undefined, verdict: undefined });
   seen.length = 0;
   resetClaimMeter();
   resetKeyStore();
@@ -211,5 +222,163 @@ describe('POST /mcp: the POST /scan gates hold', () => {
     // Unknown arguments are dropped by the tool's input schema; the inner body has text and provider only.
     expect(result.isError).toBeFalsy();
     expect(control.verifyCalls).toBe(2);
+  });
+});
+
+// Validates: hosted MCP endpoint contract (POST /mcp): a metered key is billed only for the verdicts the tool result shows
+describe('POST /mcp: max_claims and the claim meter agree', () => {
+  const THREE = 'The Eiffel Tower is in Paris. Water boils at 100 degrees Celsius at sea level. The Moon orbits the Earth.';
+  /** The fixture's claim id for each sentence of THREE. */
+  const ID_OF: Record<string, string> = {
+    'The Eiffel Tower is in Paris': 'c1',
+    'Water boils at 100 degrees Celsius at sea level': 'c2',
+    'The Moon orbits the Earth': 'c3',
+  };
+  type Shown = { claim: string; verdict: string; coverage_recheck?: true };
+
+  /** Every row of the usage record, in seq order. */
+  const rows = () => getClaimMeter().page(0, 1_000).records;
+
+  function call(key: string, maxClaims?: number) {
+    return callTool(key, { text: THREE, provider: ENGINE_PROVIDER, ...(maxClaims !== undefined ? { max_claims: maxClaims } : {}) });
+  }
+
+  it('max_claims 1 on three billable verdicts bills one claim, the one the tool result shows', async () => {
+    // c2 is the most important, so the shown claim is not the first extracted.
+    control.importance = (i) => [3, 9, 2][i];
+    const roomy = meteredKey('capped-reply', 1_000);
+    const result = toolResult(await call(roomy.key, 1));
+    expect(result.isError).toBeFalsy();
+    const out = result.structuredContent!;
+    expect(out.claims_total).toBe(3);
+    expect(out.truncated).toBe(true);
+    expect(control.verifyCalls).toBe(3);
+    const shown = out.claims as Shown[];
+    expect(shown.map((c) => [c.claim, c.verdict])).toEqual([['Water boils at 100 degrees Celsius at sea level', 'VERIFIED']]);
+    const usage = rows();
+    expect(usage.map((r) => [r.kind, r.keyId, r.claimId])).toEqual([['usage', roomy.id, 'c2']]);
+    expect(getClaimMeter().totals().used).toBe(1);
+    expect(getClaimMeter().totals().reserved).toBe(0);
+    // The reply's billing reports what was committed, and why the rest was not.
+    expect(out.billing).toEqual({
+      billedClaims: 1,
+      unbilledClaims: 2,
+      unbilled: [{ claimId: 'c1', reason: 'not_returned' }, { claimId: 'c3', reason: 'not_returned' }],
+    });
+  });
+
+  it('max_claims unset bills every billable verdict, as POST /scan does', async () => {
+    const roomy = meteredKey('uncapped-reply', 1_000);
+    const out = toolResult(await call(roomy.key)).structuredContent!;
+    expect((out.claims as Shown[]).length).toBe(3);
+    expect(rows().map((r) => r.claimId).sort()).toEqual(['c1', 'c2', 'c3']);
+    expect(rows().every((r) => r.kind === 'usage')).toBe(true);
+    expect(out.billing).toEqual({ billedClaims: 3, unbilledClaims: 0, unbilled: [] });
+    expect(getClaimMeter().totals().reserved).toBe(0);
+  });
+
+  it('max_claims at or above the verdict count bills every billable verdict', async () => {
+    const roomy = meteredKey('wide-reply', 1_000);
+    for (const max of [3, 50]) {
+      const out = toolResult(await call(roomy.key, max)).structuredContent!;
+      expect((out.claims as Shown[]).length).toBe(3);
+      expect(out.truncated).toBe(false);
+    }
+    expect(getClaimMeter().totals().used).toBe(6);
+    expect(rows().filter((r) => r.kind === 'void')).toEqual([]);
+    expect(getClaimMeter().totals().reserved).toBe(0);
+  });
+
+  it('an UNCHECKED claim shown past the limit bills nothing; only the shown billable verdict is billed', async () => {
+    control.importance = (i) => [9, 5, 2][i];
+    control.verdict = (claim) => (claim.id === 'c3' ? { status: 'unverified', sources: [], apiError: true, explanation: 'provider error' } : undefined);
+    const roomy = meteredKey('unchecked-reply', 1_000);
+    const out = toolResult(await call(roomy.key, 1)).structuredContent!;
+    const shown = out.claims as Shown[];
+    expect(shown.map((c) => [ID_OF[c.claim], c.verdict])).toEqual([['c1', 'VERIFIED'], ['c3', 'UNCHECKED']]);
+    expect(rows().map((r) => r.claimId)).toEqual(['c1']);
+    expect(out.billing).toEqual({
+      billedClaims: 1,
+      unbilledClaims: 2,
+      unbilled: [{ claimId: 'c2', reason: 'not_returned' }, { claimId: 'c3', reason: 'provider_error' }],
+    });
+    expect(getClaimMeter().totals().reserved).toBe(0);
+  });
+
+  it('a coverage re-check shown past the limit bills nothing; only the shown billable verdict is billed', async () => {
+    control.importance = (i) => [2, 9, 5][i];
+    // The second claim begins like its sentence and changes a detail past the
+    // first 40 characters, so the sentence is also checked as written.
+    control.claimText = (s, i) => (i === 1 ? 'Water boils at 100 degrees Celsius at sea height' : s);
+    const roomy = meteredKey('recheck-reply', 1_000);
+    const out = toolResult(await call(roomy.key, 1)).structuredContent!;
+    const shown = out.claims as Shown[];
+    const recheck = shown.filter((c) => c.coverage_recheck === true);
+    expect(recheck.map((c) => [c.claim, c.verdict])).toEqual([['Water boils at 100 degrees Celsius at sea level.', 'VERIFIED']]);
+    const verdicts = shown.filter((c) => c.coverage_recheck !== true);
+    expect(verdicts.map((c) => c.claim)).toEqual(['Water boils at 100 degrees Celsius at sea height']);
+    expect(rows().map((r) => r.claimId)).toEqual(['c2']);
+    const billing = out.billing as { billedClaims: number; unbilled: Array<{ claimId: string; reason: string }> };
+    expect(billing.billedClaims).toBe(1);
+    expect(billing.unbilled.map((u) => u.reason).sort()).toEqual(['coverage_recheck', 'not_returned', 'not_returned']);
+    expect(getClaimMeter().totals().reserved).toBe(0);
+  });
+
+  it('a non-billable verdict in the one slot bills nothing at all', async () => {
+    control.importance = (i) => [9, 5, 2][i];
+    control.verdict = (claim) => (claim.id === 'c1' ? { status: 'unverified', explanation: 'no evidence either way' } : undefined);
+    const roomy = meteredKey('unbillable-slot', 1_000);
+    const out = toolResult(await call(roomy.key, 1)).structuredContent!;
+    expect((out.claims as Shown[]).map((c) => [ID_OF[c.claim], c.verdict])).toEqual([['c1', 'UNSUPPORTED']]);
+    expect(rows()).toEqual([]);
+    expect((out.billing as { billedClaims: number }).billedClaims).toBe(0);
+    expect(getClaimMeter().totals().reserved).toBe(0);
+  });
+
+  it('a tool call refused by POST /scan bills nothing and holds nothing', async () => {
+    const roomy = meteredKey('failed-call', 1_000);
+    // A refused inner scan: the tool error carries the 400, and no claim is held.
+    const res = await callTool(roomy.key, { text: 'x'.repeat(50_001), provider: ENGINE_PROVIDER, max_claims: 1 });
+    expect(toolResult(res).isError).toBe(true);
+    expect(rows()).toEqual([]);
+    expect(getClaimMeter().totals().reserved).toBe(0);
+  });
+
+  it('a JSON-RPC batch bills each call for the claims its own reply shows', async () => {
+    control.importance = (i) => [3, 9, 2][i];
+    const roomy = meteredKey('batch', 1_000);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: { 'content-type': 'application/json', accept: ACCEPT, 'x-api-key': roomy.key },
+      payload: JSON.stringify([
+        { jsonrpc: '2.0', id: 'one', method: 'tools/call', params: { name: 'verify_claims', arguments: { text: THREE, provider: ENGINE_PROVIDER, max_claims: 1 } } },
+        { jsonrpc: '2.0', id: 'all', method: 'tools/call', params: { name: 'verify_claims', arguments: { text: THREE, provider: ENGINE_PROVIDER } } },
+      ]),
+    });
+    expect(res.statusCode).toBe(200);
+    const replies = JSON.parse(res.body) as Array<{ id: string; result: { structuredContent: { claims: Shown[] } } }>;
+    expect(replies.map((r) => [r.id, r.result.structuredContent.claims.length]).sort()).toEqual([['all', 3], ['one', 1]]);
+    expect(rows().length).toBe(4);
+    expect(new Set(rows().map((r) => r.scanId)).size).toBe(2);
+    expect(getClaimMeter().totals().reserved).toBe(0);
+  });
+
+  it('POST /scan bills every billable verdict, whatever hold token a caller sends', async () => {
+    const roomy = meteredKey('rest-direct', 1_000);
+    // A token of a holder that is no longer live, and one that never was.
+    const stale = new HeldScanCommits();
+    stale.releaseAll();
+    for (const token of [stale.token, '00000000-0000-4000-8000-000000000000']) {
+      const direct = await app.inject({
+        method: 'POST', url: '/scan',
+        headers: { 'content-type': 'application/json', 'x-api-key': roomy.key, [HELD_COMMIT_HEADER]: token },
+        payload: { text: THREE, provider: ENGINE_PROVIDER },
+      });
+      expect(direct.statusCode).toBe(200);
+      expect(JSON.parse(direct.body).billing).toEqual({ billedClaims: 3, unbilledClaims: 0, unbilled: [] });
+    }
+    expect(getClaimMeter().totals().used).toBe(6);
+    expect(getClaimMeter().totals().reserved).toBe(0);
   });
 });

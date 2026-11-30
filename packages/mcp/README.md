@@ -61,7 +61,7 @@ With no provider key and no `FAULTLINE_API_KEY`, and no provider named, `verify_
 | field | type | notes |
 |---|---|---|
 | `text` | string | required — the text whose claims should be checked |
-| `max_claims` | int | optional — return at most N claims with a verdict, most-important first. A claim that could not be checked (`UNCHECKED`) and a coverage re-check (`coverage_recheck: true`, checked and never billed) are always returned on top, so a capped reply never hides what went unchecked |
+| `max_claims` | int | optional — return at most N claims with a verdict, most-important first. A claim that could not be checked (`UNCHECKED`) and a coverage re-check (`coverage_recheck: true`, checked and never billed) are always returned on top, so a capped reply never hides what went unchecked. On the hosted endpoint a verdict left out is not billed (see `billing` below) |
 | `provider` | enum | optional — `gemini` \| `openai` \| `claude` \| `perplexity` \| `mock` |
 
 **Verdicts**
@@ -83,6 +83,7 @@ With no provider key and no `FAULTLINE_API_KEY`, and no provider named, `verify_
 - `grounded` — whether sources were actually retrieved.
 - `unsourced_count` — real verdicts carrying no source URL.
 - `audit_ref` / `audit_path` — pointer to the persisted evidence record. Omitted rather than faked when nothing was written.
+- `billing` — on a hosted scan, how many claims were billed and why each other one was not. On the hosted endpoint (`POST /mcp`) only the billable verdicts the reply returns are billed: a claim `max_claims` leaves out is not billed and is listed with reason `not_returned`. This bin with `FAULTLINE_API_KEY` set calls the API's `POST /scan`, which bills every billable verdict of the scan; `max_claims` then trims the reply only, and `billing` is the scan's own. A local scan bills nothing and has no `billing`.
 
 **Example**
 

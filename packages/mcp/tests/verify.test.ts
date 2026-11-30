@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { mkdtempSync, rmSync, existsSync, readFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { verifyClaims, autoDetectProvider, isGrounded, AUDIT_OFF_REASON, NO_KEY_MESSAGE, hasNoKey } from '../src/verify.js';
+import { verifyClaims, selectShownClaims, autoDetectProvider, isGrounded, AUDIT_OFF_REASON, NO_KEY_MESSAGE, hasNoKey } from '../src/verify.js';
 import { calculateRisk } from '@nxtg/faultline/lib/overall-risk.js';
 import { notCheckableVerdict } from '@nxtg/faultline/lib/verdict-guard.js';
 import type { ScanResult } from '@nxtg/faultline/cli/scan.js';
@@ -605,5 +605,66 @@ describe('verifyClaims — max_claims never hides an unchecked or re-checked cla
     expect(out.claims).toHaveLength(4);
     expect(new Set(out.claims.map((c) => c.claim)).size).toBe(4);
     expect(out.truncated).toBe(false);
+  });
+
+  it('selectShownClaims names, by claim id, exactly the claims the reply returns', async () => {
+    const scan = four({
+      c1: ok('c1'),
+      c2: ok('c2'),
+      c3: { claimId: 'c3', status: 'unverified', explanation: 'provider error', sources: [], apiError: true },
+      s4: { ...ok('s4'), coverageRecheck: true },
+    });
+    const selection = selectShownClaims(scan, 1);
+    expect(selection.claimIds).toEqual(['c1', 'c3', 's4']);
+    const out = await verifyClaims({ text: 'x', max_claims: 1 }, { scanFn: async () => scan });
+    expect(selection.claims).toEqual(out.claims);
+    expect(selectShownClaims(scan).claimIds).toEqual(['c1', 'c2', 'c3', 's4']);
+  });
+});
+
+describe('verifyClaims — billReply bills what the reply returns', () => {
+  const hosted = { mode: 'hosted' as const, apiUrl: 'https://x.test', apiKey: 'k' };
+  const src = (id: string) => [{ uri: `https://src.example/${id}`, title: id }];
+  const three = scanResult({
+    claims: [
+      { id: 'c1', text: 'Low', type: 'fact', importance: 2 },
+      { id: 'c2', text: 'Top', type: 'fact', importance: 9 },
+      { id: 'c3', text: 'Mid', type: 'fact', importance: 5 },
+    ],
+    verifications: {
+      c1: { claimId: 'c1', status: 'supported', explanation: 'ok', sources: src('c1') },
+      c2: { claimId: 'c2', status: 'supported', explanation: 'ok', sources: src('c2') },
+      c3: { claimId: 'c3', status: 'supported', explanation: 'ok', sources: src('c3') },
+    },
+    billing: { billedClaims: 3, unbilledClaims: 0, unbilled: [] },
+  } as Partial<ScanResult>);
+  const hostedFetch = (result: object) =>
+    (async () => ({ ok: true, status: 200, json: async () => result, text: async () => '' })) as unknown as typeof fetch;
+
+  it('is called once with the returned claim ids, and its value is the reply billing', async () => {
+    const calls: Array<readonly string[]> = [];
+    const out = await verifyClaims(
+      { text: 'x', max_claims: 1 },
+      { fetchImpl: hostedFetch(three), transport: hosted, audit: false, billReply: (_scan, ids) => { calls.push(ids); return { billedClaims: ids.length }; } },
+    );
+    expect(calls).toEqual([['c2']]);
+    expect(out.claims.map((c) => c.claim)).toEqual(['Top']);
+    expect(out.billing).toEqual({ billedClaims: 1 });
+  });
+
+  it('without billReply (the stdio server) the scan billing passes through unchanged', async () => {
+    const out = await verifyClaims({ text: 'x', max_claims: 1 }, { fetchImpl: hostedFetch(three), transport: hosted, audit: false });
+    expect(out.claims).toHaveLength(1);
+    expect(out.billing).toEqual({ billedClaims: 3, unbilledClaims: 0, unbilled: [] });
+  });
+
+  it('is not called when the scan fails', async () => {
+    let called = 0;
+    const failing = (async () => ({ ok: false, status: 402, json: async () => ({}), text: async () => '{"error":"claim_cap_reached"}' })) as unknown as typeof fetch;
+    await expect(verifyClaims(
+      { text: 'x', max_claims: 1 },
+      { fetchImpl: failing, transport: hosted, audit: false, billReply: () => { called += 1; return undefined; } },
+    )).rejects.toThrow(/402/);
+    expect(called).toBe(0);
   });
 });
