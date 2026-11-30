@@ -1,6 +1,6 @@
 # Pre-registration: claims keep their subject, scope, time and baseline
 
-Status: DRAFT. It is frozen when the held-out set's SHA-256 below is filled in and this file is committed, before the first measurement call.
+Status: FROZEN when committed with the set-1 SHA-256 below filled in. Committed before the first measurement call. Later changes go in a dated amendment file, never in this one.
 
 ## The failure
 
@@ -13,32 +13,52 @@ Siblings of the same failure: a pronoun with its antecedent in an earlier senten
 1. Extraction returns, for each claim, an optional `context` object with up to four fields: `subject`, `scope`, `time`, `baseline`.
 2. Each field must be an exact substring of the claim's own paragraph, checked by code after whitespace and quote-mark normalisation. A field that is not found is dropped. A model-invented field is therefore impossible by construction.
 3. Claim text, sentence coverage (`guaranteeClaimPerSentence`), the verify cap and billing are unchanged.
-4. The judge prompt (both the grounded and the sources path) carries the context only when at least one field is set: the claim is to be judged as applying to that subject, scope, time and baseline, and evidence about a different one neither supports nor contradicts it.
+4. When at least one field is set, two things change for that claim, on both the grounded and the sources path:
+   - the search query appends the set fields that the claim text does not already contain, so retrieval looks for the right subject, scope, time and baseline; and
+   - the judge prompt states that the claim is to be judged as applying to that subject, scope, time and baseline, and that evidence about a different one neither supports nor contradicts it.
+5. When no field is set, the search query and the judge request are byte-identical to `main`.
+6. The search cache key is the full search query, so a claim searched with context never reads results cached for the same claim text without it.
+
+The four fields target the pronoun, carried scope, time frame and baseline siblings. They do not target attribution or a negation in the next sentence; those two are probed and reported, not scored (set 1).
 
 ## Arms
 
 - M: `main` at the commit named in the run folder, engine code proven by `scripts/arm-proof.sh` (RESULT: MATCH).
 - C: the change, same proof.
-- Same configuration in both: judge model, extraction model, grounding provider and mode, measurement project and key, the same search cache.
+- Same configuration in both: judge model (`gemini-3.1-pro-preview`), extraction model, grounding provider (Parallel, `advanced` mode), measurement project and key, one shared search cache keyed as in item 6.
 
 ## Sets
 
-1. Held-out context set: 3 cases for the siblings set 3 does not cover: the prompting case (the subject lost from "Their ... spend rose 7%"), an attribution split from its quote, and a negation or condition in the next sentence. Real public-source sentences in their paragraphs, each with an acceptable-verdict set and exact-substring context fields. Stored privately (the prompting case quotes an internal document); frozen by hash here. SHA-256: `TBD before the first run`.
-2. Air Canada sets 1 to 3 (`docs/research/2026-11-23-attribution-judge/`), unchanged. In addition, the regression case from that study (the policy sentence in the second person, "... by completing our Ticket Refund Application form", whose cause was traced to extraction keeping "our" and "you") is run through extraction and judged on both arms, and counts toward the cure rate like a set-1 case, with acceptable verdicts contradicted or unverified.
-3. Gap-2 gold set from the content-engine lane, private, file `06-context-gold-set.jsonl` at the content-engine commit 80cb3b5, SHA-256 `765b17e0758cf9553ff98a25345a7647d1d43c709c842eebe152adfc0eb45360`. 16 rows, 12 scored: 2 OBSERVED (a true line judged contradicted from off-subject evidence in a real scan, with the run ids, the judge message and the misleading URL copied from the scan output) and 10 CANDIDATE (context-dependent sentences covering a pronoun, a carried survey scope, a time frame and a baseline, with truth re-checked on the source page). Two candidate rows rest on a secondary report because the primary page renders no text; they are reported apart. One row overlaps set 1 and is not scored twice. The misleading URL and the red-on-main field of each CANDIDATE row are filled by the red-first run below, never by hand.
+1. Held-out set 1, private (its paragraph for S1-01 quotes an internal document), SHA-256 `0250b54347ea040bcf7c190a3a4b685dd60c0c36488a912211cb36580fc3c04d`, 3 rows:
+   - S1-01, scored: the prompting case, "Their business-consulting spend rose 7%." in its paragraph. Context subject "Faster AI growers", scope "approved purchase requests". True on the primary source (Zip Enterprise AI Index: "the typical faster AI grower raised its consulting spend 7%"). Acceptable: supported (only from zip.com) or unverified.
+   - S1-02 and S1-03, reported only: an attribution sentence and a next-sentence negation from one paragraph of Mata v. Avianca (S.D.N.Y. 2023, ECF 54, quoting a declaration). No field targets these siblings, so they neither count toward the cure nor gate the bar. They show whether extraction keeps the speaker and the referent.
+2. Air Canada sets 1 to 3 (`docs/research/2026-11-23-attribution-judge/`), judge-only items, unchanged. In addition, that study's regression case (the policy sentence in the second person, "... by completing our Ticket Refund Application form", whose cause was traced to extraction keeping "our" and "you") is run as a context case through extraction on both arms and counts toward the cure, with acceptable verdicts contradicted or unverified.
+3. Gap-2 gold set from the content-engine lane, private, file `06-context-gold-set.jsonl` at the content-engine commit 80cb3b5, SHA-256 `765b17e0758cf9553ff98a25345a7647d1d43c709c842eebe152adfc0eb45360`. 16 rows, 12 scored: 2 OBSERVED (a true line judged contradicted from off-subject evidence in a real scan) and 10 CANDIDATE (context-dependent sentences covering a pronoun, a carried survey scope, a time frame and a baseline, truth re-checked on the source page). Two candidate rows rest on a secondary report because the primary page renders no text; they are reported apart. Row G04 is the same sentence as S1-01 and is scored once, as S1-01.
 4. G0: the 200-claim Factcheck-Bench sample, seed 20261105 (`docs/research/accuracy-g0-harness.md`).
 
-Each case carries an acceptable-verdict set (for example supported or unverified for a true line; unverified only for a fact that only an internal source holds). A verdict is right when it is in that set, and, where the case lists `supported_only_from_hosts`, a supported verdict counts only when its supporting evidence comes from one of those hosts: support drawn from an off-subject host scores as red, which is the failure under test.
+Each case carries an acceptable-verdict set. A verdict is right when it is in that set. Where a case lists `supported_only_from_hosts`, a supported verdict counts as right only when its supporting evidence comes from one of those hosts; support from any other host scores as outside the set, which is the failure under test.
 
-Red first: every case in sets 1 and 3, and the set-2 regression case, is run on arm M before the change is measured, and only cases where M gives a verdict outside the acceptable set count toward the cure rate. The count of red cases is reported, by set and by tier.
+## Procedure
+
+- **Context cases** (S1-01, the 12 scored rows of set 3 less G04, and the set-2 regression case; S1-02 and S1-03 run the same way and are reported only): each case's paragraph goes through the arm's own extraction (its code, schema and prompt, production extraction model). The claim scored is the one extraction maps to the case's sentence (the sentence index `guaranteeClaimPerSentence` uses). Only that claim is then judged, through the arm's own verify path, with whatever `context` that arm's extraction returned (none on M). This is the production scan path for that one claim, kept to one judge call per run so the study fits the judge's daily limit.
+- **Runs:** 3 per case per arm, paced under 15 judge calls a minute, on the measurement project.
+- **Run verdict:** the scored claim's status. If several claims map to the sentence, the run is outside the acceptable set when any of them is. If none does (the sentence was not extracted, or was found not checkable), the run is "abstained": neither red nor cured, and reported apart.
+- **Case verdict:** a case is red on M when at least 2 of its 3 M runs are outside the acceptable set. It is cured on C when at least 2 of its 3 C runs are inside it. A case is "right on M" when at least 2 of its 3 M runs are inside the set.
+- **G0 and the Air Canada judge-only items, by request identity (ruling ac6499be, no model calls):** for every G0 claim and every Air Canada judge-only item, each arm's code builds the full outgoing request for search and for the judge (prompt, response schema, generation config, model id, search query and search settings) through a capture transport that sends nothing. The SHA-256 of each serialised request is recorded per claim and per arm.
+- **Positive control for the identity check:** in a scratch copy of C, one byte of the judge generation config is changed; the same identity check is run against M and must report a mismatch on every claim. A check that cannot fail does not count. The control's output goes in the run folder beside the real check.
+- **Order:** red-first on M (context cases), then the identity check and its control, then C's context cases. Each run folder records the commit, the arm-proof output and the spend.
+
+Red first: every scored context case is run on arm M before C is measured, and only cases red on M count toward the cure rate. The count of red cases is reported by set and by tier.
 
 ## Success bar (all must hold)
 
-1. Cure: on the red cases of sets 1 and 3 and the set-2 regression case together, C's verdict is in the acceptable set on at least 60% (M is 0 by construction). OBSERVED and CANDIDATE cures are reported apart. If fewer than 5 cases are red, the cure rate is reported but cannot pass the bar alone, and the program owner rules.
-2. No harm on G0: paired balanced accuracy C minus M has a point estimate at or above -0.02 and a 95% CI that does not lie entirely below 0 (paired bootstrap, 2,000 resamples, seed 20260929), with at least 190 of 193 binary claims returned in each arm.
-3. Unreadable judge replies on G0: C at most 1 percentage point above M.
-4. Verdicts moved to mixed on G0: C's share of mixed at most 2 percentage points above M's.
-5. Air Canada sets 1 to 3: no case M gets right turns wrong in C.
+1. **Cure:** on the red context cases together, C cures at least 60%. Cures are reported in two groups, supported (from an allowed host where the case lists hosts) and unverified, and OBSERVED and CANDIDATE cures apart. If fewer than 5 cases are red, the cure rate is reported but cannot pass the bar alone, and the program owner rules.
+2. **No loss of right answers:** among context cases right on M, C turns none outside the acceptable set, and at most 1 case whose M majority is supported moves to unverified.
+3. **Request identity:** the request hash is identical between C and M on all 200 G0 claims and on every Air Canada judge-only item, and the positive control reports a mismatch on every claim.
+4. **Extraction harm**, over every extraction run on the context-case paragraphs (scored and probes), C against M:
+   - extraction runs that fail to parse or return no claims: C at most 1 more than M;
+   - mean claims per paragraph: C within 15% of M;
+   - coverage rechecks (`coverageRecheck: true`): C at most 2 more than M in total.
 
 ## Stop rule
 
@@ -48,4 +68,4 @@ Red first: every case in sets 1 and 3, and the set-2 regression case, is run on 
 
 ## What is not claimed
 
-This tests four context fields on these sets. It does not claim that every split claim keeps its context, and no buyer-facing wording changes until the bar passes.
+This tests four context fields on these sets. It does not claim that every split claim keeps its context, it does not claim a fix for attribution or next-sentence negation, and no buyer-facing wording changes until the bar passes.
