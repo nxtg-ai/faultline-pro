@@ -91,7 +91,7 @@ import { getNpmMetricsStore, resetNpmMetricsStore } from './store/npm-metrics.js
 import { getAuditLogger, hashInput } from './store/audit.js';
 import { getUsageMeter } from './store/usage.js';
 import { deliveredBillableVerdicts } from './lib/scan-quota.js';
-import { stopFullScanJobPruning } from './store/full-scan-jobs.js';
+import { getFullScanJobStore, stopFullScanJobPruning } from './store/full-scan-jobs.js';
 import { FAULTLINE_API_VERSION } from './version.js';
 import { applyRouteAccess } from './lib/route-access.js';
 import { releaseClaims } from './plugins/claim-meter.js';
@@ -280,6 +280,9 @@ export function buildServer() {
   }
 
   fastify.addHook('onReady', async () => {
+    // Built at start, not on first use: a full scan a restart interrupted is finished as
+    // `stopped`, with its terminal row, before anything else is served (N4).
+    getFullScanJobStore();
     getJobScheduler().start();
     getScanQueue().start();
     getScheduleRunner().start();

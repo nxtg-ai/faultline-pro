@@ -438,6 +438,23 @@ describe('a full scan interrupted by a restart keeps the verdicts it billed (N4)
     expect(ledgerLines().filter((l) => l.kind === 'void')).toEqual([]);
   });
 
+  it('a restarted server finishes the interrupted job when it starts, before any poll', async () => {
+    const key = customer();
+    control.hold = 'Bravo holds true';
+    const jobId = await startFullScan(key.key, 'idem-restart-full-0004');
+    await until(() => usageRows(key.id).length === 2, 'Alpha and Charlie to be billed');
+    const jobsLedger = process.env.FAULTLINE_FULL_JOBS_LEDGER as string;
+    const terminalRow = () => (existsSync(jobsLedger) ? readFileSync(jobsLedger, 'utf8') : '')
+      .split('\n').filter((l) => l.startsWith('{')).map((l) => JSON.parse(l) as Record<string, unknown>).find((r) => r.jobId === jobId);
+    expect(terminalRow()).toBeUndefined();
+    // A new process: the server starts, and nothing is asked of it yet.
+    await app.close();
+    resetStores();
+    app = buildServer();
+    await app.ready();
+    expect(terminalRow()).toMatchObject({ jobId, status: 'stopped', servedClaims: 2 });
+  });
+
   it('a verdict whose progress was kept but whose usage row failed is not shown or billed after a restart', async () => {
     const key = customer();
     control.hold = 'Bravo holds true';
