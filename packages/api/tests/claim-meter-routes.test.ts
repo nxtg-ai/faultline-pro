@@ -1016,7 +1016,7 @@ describe('key binding fields and scopes', () => {
   });
 });
 
-describe('stripeCustomerId is copied at commit time', () => {
+describe('stripeCustomerId is copied when the scan is admitted', () => {
   it('rebinding a key after a commit does not change the earlier row', async () => {
     const key = customer(100, 'cus_Before1');
     expect((await post('/scan', key.key, { text: sentences(1), provider: ENGINE_PROVIDER })).statusCode).toBe(200);
@@ -1026,6 +1026,109 @@ describe('stripeCustomerId is copied at commit time', () => {
     const records = (await get('/admin/usage-records', SERVER_KEY)).json().records as UsageRecord[];
     expect(records.length).toBe(3);
     expect(records.map((r) => r.stripeCustomerId)).toEqual(['cus_Before1', 'cus_After1', 'cus_After1']);
+  });
+});
+
+describe('the payer is the one bound when the scan was admitted', () => {
+  // A key bound to cus_PayerA is admitted and its provider call is held in flight.
+  // An admin then changes the binding through PATCH /keys/:id. Every row of the
+  // admitted scan must still carry cus_PayerA: the new binding never bills (or
+  // un-bills) work admitted before it.
+  const patchCustomer = (id: string, stripeCustomerId: string | null) =>
+    app.inject({ method: 'PATCH', url: `/keys/${id}`, headers: { 'x-api-key': SERVER_KEY, 'content-type': 'application/json' }, payload: { stripeCustomerId } });
+
+  /** Hold every verify; returns the opener. */
+  function holdVerifies(): () => void {
+    let open!: () => void;
+    control.gate = new Promise<void>((resolve) => { open = resolve; });
+    return open;
+  }
+
+  const rebinds: Array<{ name: string; to: string | null }> = [
+    { name: 'rebound to another customer', to: 'cus_PayerB' },
+    { name: 'cleared', to: null },
+  ];
+
+  for (const { name, to } of rebinds) {
+    it(`POST /scan: the binding ${name} while the provider call is in flight; the rows still carry the admitted payer`, async () => {
+      const key = customer(100, 'cus_PayerA');
+      const open = holdVerifies();
+      const pending = post('/scan', key.key, { text: sentences(2), provider: ENGINE_PROVIDER });
+      await until(() => control.verifyCalls >= 1, 'the provider call');
+      expect((await patchCustomer(key.id, to)).statusCode).toBe(200);
+      expect(getKeyStore().validateById(key.id)?.stripeCustomerId).toBe(to ?? undefined);
+      open();
+      expect((await pending).statusCode).toBe(200);
+      const rows = ledgerRows();
+      expect(rows.length).toBe(2);
+      expect(rows.map((r) => r.stripeCustomerId)).toEqual(['cus_PayerA', 'cus_PayerA']);
+      expect((await get('/admin/usage-records', SERVER_KEY)).json().records.map((r: UsageRecord) => r.stripeCustomerId)).toEqual(['cus_PayerA', 'cus_PayerA']);
+    });
+
+    it(`POST /scan/stream: the binding ${name} mid-stream; every streamed row carries the admitted payer`, async () => {
+      const key = customer(100, 'cus_PayerA');
+      const open = holdVerifies();
+      const pending = post('/scan/stream', key.key, { text: sentences(3), provider: ENGINE_PROVIDER });
+      await until(() => control.verifyCalls >= 1, 'the provider call');
+      expect((await patchCustomer(key.id, to)).statusCode).toBe(200);
+      open();
+      expect((await pending).statusCode).toBe(200);
+      const rows = ledgerRows();
+      expect(rows.length).toBe(3);
+      expect(rows.every((r) => r.stripeCustomerId === 'cus_PayerA')).toBe(true);
+    });
+
+    it(`POST /scan/full: the binding ${name} while the job runs; the job's rows carry the payer bound at start`, async () => {
+      const key = customer(100, 'cus_PayerA');
+      const est = await post('/scan/full/estimate', key.key, { text: sentences(3), provider: ENGINE_PROVIDER });
+      expect(est.statusCode).toBe(200);
+      const open = holdVerifies();
+      const start = await post('/scan/full', key.key, { estimateId: est.json().estimateId }, { 'idempotency-key': `idem-payer-${to ?? 'none'}` });
+      expect(start.statusCode).toBe(202);
+      await until(() => control.verifyCalls >= 1, 'the job to start verifying');
+      expect((await patchCustomer(key.id, to)).statusCode).toBe(200);
+      open();
+      await until(() => usage(key.id).used === 3 && usage(key.id).reserved === 0, 'the job to commit');
+      const rows = ledgerRows();
+      expect(rows.length).toBe(3);
+      expect(rows.every((r) => r.stripeCustomerId === 'cus_PayerA')).toBe(true);
+    });
+  }
+
+  it('a key deleted while its scan is in flight: the delivered rows still carry the admitted payer', async () => {
+    const key = customer(100, 'cus_PayerA');
+    const open = holdVerifies();
+    const pending = post('/scan', key.key, { text: sentences(1), provider: ENGINE_PROVIDER });
+    await until(() => control.verifyCalls >= 1, 'the provider call');
+    expect(getKeyStore().delete(key.id)).toBe(true);
+    open();
+    expect((await pending).statusCode).toBe(200);
+    const rows = ledgerRows();
+    expect(rows.length).toBe(1);
+    expect(rows[0]).toMatchObject({ keyId: key.id, stripeCustomerId: 'cus_PayerA' });
+  });
+
+  it('a binding change applies only to scans admitted after it', async () => {
+    const key = customer(100, 'cus_PayerA');
+    const open = holdVerifies();
+    const before = post('/scan', key.key, { text: sentences(1), provider: ENGINE_PROVIDER });
+    await until(() => control.verifyCalls >= 1, 'the first scan in flight');
+    expect((await patchCustomer(key.id, 'cus_PayerB')).statusCode).toBe(200);
+    // Admitted after the rebind, and held in flight beside the first.
+    const after = post('/scan', key.key, { text: sentences(2), provider: ENGINE_PROVIDER });
+    await until(() => control.verifyCalls >= 2, 'the second scan in flight');
+    open();
+    const [a, b] = await Promise.all([before, after]);
+    expect([a.statusCode, b.statusCode]).toEqual([200, 200]);
+    const rows = ledgerRows();
+    expect(rows.length).toBe(3);
+    const byScan = new Map<string, Set<string | null>>();
+    for (const r of rows) byScan.set(r.scanId, (byScan.get(r.scanId) ?? new Set()).add(r.stripeCustomerId));
+    const payers = [...byScan.values()].map((s) => [...s]);
+    // One scan of one claim billed to A, one scan of two claims billed to B.
+    expect(rows.filter((r) => r.stripeCustomerId === 'cus_PayerA').length).toBe(1);
+    expect(rows.filter((r) => r.stripeCustomerId === 'cus_PayerB').length).toBe(2);
+    expect(payers.every((p) => p.length === 1)).toBe(true);
   });
 });
 

@@ -90,9 +90,6 @@ export function isMeteredKey(keyId: string | undefined): keyId is string {
   return key?.metered === true && !key.permissions.includes('admin');
 }
 
-/** The key's Stripe customer as it is now (read at commit time). */
-const customerOf = (keyId: string) => (): string | null => getKeyStore().validateById(keyId)?.stripeCustomerId ?? null;
-
 export function claimCapReachedBody(refusal: ClaimCapRefusal): ClaimCapReachedBody {
   return {
     error: 'claim_cap_reached',
@@ -108,12 +105,18 @@ export function claimCapReachedBody(refusal: ClaimCapRefusal): ClaimCapReachedBo
  * Hold `claims` for `keyId`. An unmetered key gets `{ ok: true }` with no
  * reservation; a metered key over its cap, without a cap, or revoked gets the
  * refusal and nothing is held.
+ *
+ * The payer is taken here, at admission: the reservation carries the key's
+ * `stripeCustomerId` as it is now, and every row it commits is billed to that
+ * customer. A binding changed, cleared or deleted while the work runs applies
+ * only to work reserved after the change. Every verifying route, background
+ * runner and full-scan job reserves through this function.
  */
 export function reserveClaimsFor(keyId: string | undefined, claims: number, now: Date = new Date()): MeterOutcome {
   const check = meterCheck(keyId, now);
   if (check.kind === 'unmetered') return { ok: true };
   if (check.kind === 'refused') return check.refusal;
-  const outcome = getClaimMeter().reserve(check.key.id, claims, check.key.claimCap, customerOf(check.key.id), now);
+  const outcome = getClaimMeter().reserve(check.key.id, claims, check.key.claimCap, check.key.stripeCustomerId ?? null, now);
   if (outcome.ok === false) return { ok: false, statusCode: 402, body: claimCapReachedBody(outcome) };
   return outcome;
 }
