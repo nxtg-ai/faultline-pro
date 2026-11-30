@@ -37,7 +37,7 @@ let dir: string;
 let ledger: string;
 
 const supported = (claimId: string): CommittedClaim => ({ claimId, verdict: 'supported', provider: 'mock' });
-const noCustomer = () => null;
+const noCustomer = null;
 const JUNE = new Date('2026-06-15T12:00:00Z');
 
 function fileLines(): Array<Record<string, unknown>> {
@@ -386,20 +386,40 @@ describe('who is metered (reserveClaimsFor)', () => {
   });
 });
 
-describe('stripeCustomerId is copied at commit time', () => {
-  it('rebinding the key after a commit leaves the earlier row unchanged', () => {
+describe('stripeCustomerId is taken when the claims are reserved', () => {
+  it('rebinding the key after a commit leaves the earlier row unchanged; a later reservation bills the new customer', () => {
     const key = getKeyStore().create('m', ['scan'], undefined, { metered: true, claimCap: 10, stripeCustomerId: 'cus_OLD' });
     const r = reserveClaimsFor(key.id, 2);
     if (!r.ok || !r.reservation) throw new Error('not reserved');
     r.reservation.commit(randomUUID(), [supported('c1')]);
     getKeyStore().update(key.id, { stripeCustomerId: 'cus_NEW' });
-    // The same reservation commits again after the rebind: the new row gets the new customer.
-    r.reservation.commit(randomUUID(), [supported('c1')]);
+    const later = reserveClaimsFor(key.id, 1);
+    if (!later.ok || !later.reservation) throw new Error('not reserved');
+    later.reservation.commit(randomUUID(), [supported('c1')]);
     const rows = fileRows();
     expect(rows.length).toBe(2);
     expect(rows.map((row) => row.stripeCustomerId)).toEqual(['cus_OLD', 'cus_NEW']);
     expect(getClaimMeter().page(0, 10).records[0].stripeCustomerId).toBe('cus_OLD');
   });
+
+  for (const { name, change } of [
+    { name: 'rebound', change: (id: string) => { getKeyStore().update(id, { stripeCustomerId: 'cus_NEW' }); } },
+    { name: 'cleared', change: (id: string) => { getKeyStore().update(id, { stripeCustomerId: null }); } },
+    { name: 'deleted', change: (id: string) => { getKeyStore().delete(id); } },
+  ]) {
+    it(`a key ${name} between reservation and commit: every row of that reservation carries the customer it was reserved under`, () => {
+      const key = getKeyStore().create('m', ['scan'], undefined, { metered: true, claimCap: 10, stripeCustomerId: 'cus_OLD' });
+      const r = reserveClaimsFor(key.id, 3);
+      if (!r.ok || !r.reservation) throw new Error('not reserved');
+      expect(r.reservation.stripeCustomerId).toBe('cus_OLD');
+      r.reservation.commit(randomUUID(), [supported('c1')]);
+      change(key.id);
+      r.reservation.commit(randomUUID(), [supported('c1'), supported('c2')]);
+      const rows = fileRows();
+      expect(rows.length).toBe(3);
+      expect(rows.map((row) => row.stripeCustomerId)).toEqual(['cus_OLD', 'cus_OLD', 'cus_OLD']);
+    });
+  }
 
   it('a metered key with no stripeCustomerId runs and its rows carry null', () => {
     const key = getKeyStore().create('m', ['scan'], undefined, { metered: true, claimCap: 10 });

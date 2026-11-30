@@ -87,7 +87,7 @@ export interface ApiKey {
   expiresAt?: string;
   /** Claims this key may have verified per calendar month (UTC). A metered key without one is refused. */
   claimCap?: number;
-  /** Stripe customer copied onto each usage row when it is committed. */
+  /** The key's payer: set once (PATCH /keys/:id refuses a change), held by each reservation and copied onto its usage rows. */
   stripeCustomerId?: string;
   /** True: the claim meter counts this key's claims (only while FAULTLINE_CLAIM_METER is on). */
   metered?: boolean;
@@ -701,7 +701,9 @@ export class KeyStore {
     // null clears a billing field; a metered key with no claimCap is refused (claim_cap_unset).
     if (patch.claimCap === null) delete entry.claimCap;
     else if (patch.claimCap !== undefined) entry.claimCap = patch.claimCap;
-    // A new customer id applies to rows committed from now on; past rows keep theirs.
+    // PATCH /keys/:id refuses a payer change on a key that has one, or that has
+    // accepted work (lib/payer-binding.ts, billing-event rule 5). Every reservation
+    // still holds the payer it was made under, so past rows and admitted scans keep theirs.
     if (patch.stripeCustomerId === null) delete entry.stripeCustomerId;
     else if (patch.stripeCustomerId !== undefined) entry.stripeCustomerId = patch.stripeCustomerId;
     if (patch.metered !== undefined) entry.metered = patch.metered;
