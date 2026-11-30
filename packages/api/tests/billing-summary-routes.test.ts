@@ -175,7 +175,8 @@ function claimMeterRows(): Array<Record<string, unknown>> {
   if (!existsSync(path)) return [];
   return readFileSync(path, 'utf8').split('\n').filter(Boolean)
     .map((l) => JSON.parse(l) as Record<string, unknown>)
-    .filter((l) => l.kind !== 'header');
+    // Rows only: each append also writes its frame's commit marker (H9 b).
+    .filter((l) => l.kind === 'usage' || l.kind === 'void');
 }
 
 async function until(check: () => boolean, label: string): Promise<void> {

@@ -14,7 +14,7 @@ import { enforceProviderSpendCap, resolveSpendCapTier } from '../plugins/provide
 import { admitMonthlyScans, enforceMonthlyCap } from '../plugins/usage-cap.js';
 import { isServerKeyId, resolveEntitledTier } from '../plugins/consensus-entitlement.js';
 import { recordProviderSpend } from '../store/provider-spend.js';
-import type { Claim } from '@nxtg/faultline/types.js';
+import type { Claim, VerificationResult } from '@nxtg/faultline/types.js';
 import { committedClaim, jobRecordScanId, meterCheck, reserveClaimsFor } from '../lib/claim-meter.js';
 import { getClaimMeter, isClaimMeterEnabled, type ClaimReservation } from '../store/claim-meter.js';
 import { getUsageMeter } from '../store/usage.js';
@@ -249,6 +249,12 @@ async function runFullScanJob(store: FullScanJobStore, job: FullScanJob): Promis
     return;
   }
   // A full scan's result is stored here, not through issueScanId, so it is stamped here.
+  // A job stopped by an unwritable usage record keeps no result: the result would carry
+  // the verdicts that were never recorded. Its recorded verdicts stay in its progress.
+  if (job.ledgerUnavailable === true) {
+    store.finish(job, 'stopped');
+    return;
+  }
   store.finish(job, job.controller.signal.aborted ? 'stopped' : 'done', withEngineCommit(outcome.value));
 }
 
@@ -261,10 +267,6 @@ function ownerRevoked(keyId: string): boolean {
 }
 
 /**
- * Commit a finished job's served claims (a verdict, `unverified` included) and
- * release the rest of its reservation. A failed job served nothing.
- */
-/**
  * The estimate's fact claims that can be billed: every fact claim except a coverage
  * re-check (Claim.coverageRecheck), whose verdict isBillableVerdict always refuses.
  * Falls back to the estimate's fact count when its claims were already released.
@@ -274,14 +276,14 @@ export function billableFactClaims(estimate: { factClaims: number; claims?: Clai
   return estimate.claims.filter((c) => c.type === 'fact' && c.coverageRecheck !== true).length;
 }
 
-function settleJobClaims(reservation: ClaimReservation, job: FullScanJob, progress: ClaimProgress[]): void {
-  const served = progress.flatMap((p) => {
-    if (p.status !== 'served') return [];
-    const claim = committedClaim(p.claimId, p.verdict, job.provider);
-    return claim ? [claim] : [];
-  });
-  reservation.commit(jobRecordScanId(job.jobId), served);
-  reservation.release();
+/**
+ * Write one landed verdict's usage row, before the job stores it (recordVerdict's
+ * hook), so no poll, stop or result shows a billable verdict that has no row.
+ * Throws ClaimLedgerUnavailableError when the row cannot be written.
+ */
+function commitJobVerdict(reservation: ClaimReservation, job: FullScanJob, index: number, verdict: VerificationResult): void {
+  const claim = committedClaim(job.factIds[index] ?? verdict.claimId, verdict, job.provider);
+  if (claim) reservation.commit(jobRecordScanId(job.jobId), [claim]);
 }
 
 /**
@@ -451,7 +453,9 @@ export async function fullScanRoutes(fastify: FastifyInstance): Promise<void> {
       const reservation = metered.reservation;
       if (reservation) {
         job.metered = true;
-        job.onTerminal = (finished, progress) => settleJobClaims(reservation, finished, progress);
+        job.onVerdict = (running, index, verdict) => commitJobVerdict(reservation, running, index, verdict);
+        // Every verdict was committed as it landed; what is still held is released.
+        job.onTerminal = () => reservation.release();
       }
       // Counted here, once per job, when it is admitted, whatever its outcome: the
       // server.ts onResponse hook counts only /scan and /scan/upload. Settling only

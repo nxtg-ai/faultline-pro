@@ -162,7 +162,8 @@ function ledgerRows(): UsageRecord[] {
   if (!existsSync(ledgerPath())) return [];
   return readFileSync(ledgerPath(), 'utf8').split('\n').filter(Boolean)
     .map((l) => JSON.parse(l) as Record<string, unknown>)
-    .filter((l) => l.kind !== 'header') as unknown as UsageRecord[];
+    // Rows only: each append also writes its frame's commit marker (H9 b).
+    .filter((l) => l.kind === 'usage' || l.kind === 'void') as unknown as UsageRecord[];
 }
 
 /** The 402 body for a cap with nothing used, this month. */

@@ -9,6 +9,7 @@ import { scanInRequestMode } from '../lib/grounding.js';
 import { scanWithSpend } from '../lib/scan-spend.js';
 import type { ScanResult } from '@nxtg/faultline/cli/scan.js';
 import { commitClaims, engineVerifyCap, reserveClaims } from '../plugins/claim-meter.js';
+import { isClaimLedgerUnavailable } from '../store/claim-meter.js';
 
 // ── EU AI Act Article Reference Data ────────────────────────────────────────
 
@@ -302,6 +303,8 @@ export async function euReportRoutes(fastify: FastifyInstance): Promise<void> {
           .header('Content-Disposition', `attachment; filename="eu-ai-act-report-${scanDate}.pdf"`)
           .send(pdf);
       } catch (err) {
+        // No usage row, no result: the server answers 503 ledger_unavailable (store/claim-meter.ts).
+        if (isClaimLedgerUnavailable(err)) throw err;
         const message = err instanceof Error ? err.message : String(err);
         return reply.status(500).send({ error: message });
       }

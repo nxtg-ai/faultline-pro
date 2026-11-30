@@ -12,6 +12,7 @@ import {
 import type { ManagedScanCostEvent } from './costs.js';
 import { PROVIDER_BUDGET_EXHAUSTED, providerBudgetRefuses } from '../plugins/provider-spend-cap.js';
 import { registerAcceptedWork } from '../lib/payer-binding.js';
+import { isClaimLedgerUnavailable } from './claim-meter.js';
 
 /**
  * full-scan-jobs.ts — estimates, jobs, the run queue and the terminal-job ledger
@@ -82,12 +83,14 @@ export type TerminalStatus = 'done' | 'stopped' | 'failed';
  * 'not_attempted', 'provider_budget_exhausted' (the job waited in the queue
  * and the provider spend gate refused it before it started), and 'key_revoked'
  * (the job waited in the queue and its metered key was disabled, expired or
- * deleted before it started).
+ * deleted before it started), and 'ledger_unavailable' (the claim's usage row
+ * could not be written, so its verdict was never recorded or shown, and the job
+ * started no further claim).
  */
-export type UnservedReason = ApiErrorReason | 'no_sourced_verdict' | 'not_attempted' | typeof PROVIDER_BUDGET_EXHAUSTED | 'key_revoked';
+export type UnservedReason = ApiErrorReason | 'no_sourced_verdict' | 'not_attempted' | typeof PROVIDER_BUDGET_EXHAUSTED | 'key_revoked' | 'ledger_unavailable';
 export const UNSERVED_REASONS: readonly UnservedReason[] = [
   'rate_limited', 'provider_out_of_credits', 'provider_unavailable', 'timeout', 'provider_error', 'provider_unparseable', 'output_truncated',
-  'no_sourced_verdict', 'not_attempted', PROVIDER_BUDGET_EXHAUSTED, 'key_revoked',
+  'no_sourced_verdict', 'not_attempted', PROVIDER_BUDGET_EXHAUSTED, 'key_revoked', 'ledger_unavailable',
 ];
 
 export interface UnservedClaim {
@@ -161,6 +164,16 @@ export interface FullScanJob {
    * runs through `finish`, including a job the queue finishes without running.
    */
   onTerminal?: (job: FullScanJob, progress: ClaimProgress[]) => void;
+  /**
+   * Called with each verdict as it lands, after the verdict guard and before the
+   * verdict is stored, so before any GET, stop or result can show it: the claim
+   * meter writes its usage row here. When the row cannot be written it throws
+   * ClaimLedgerUnavailableError: the verdict is not stored, and the job starts
+   * no further claim (`ledgerUnavailable`).
+   */
+  onVerdict?: (job: FullScanJob, index: number, verdict: VerificationResult) => void;
+  /** Set when a verdict's usage row could not be written: that verdict and every later one are never recorded. */
+  ledgerUnavailable?: boolean;
   /** True when the claim meter holds a reservation for this job (a metered key with the meter on). */
   metered?: boolean;
   /** When a GET first returned this job's verdicts to its owner (see FullScanLedgerRow.resultServedAt). Metered jobs only. */
@@ -317,7 +330,8 @@ function claimProgress(job: FullScanJob): ClaimProgress[] {
     const verdict = recorded === undefined ? undefined : abstainWithoutSource(recorded);
     if (job.status === 'failed') return failedClaim(claimId, verdict, job.refusedReason);
     if (verdict === undefined) {
-      return isTerminal(job.status) ? { claimId, status: 'unserved', reason: 'not_attempted' } : { claimId, status: 'pending' };
+      if (!isTerminal(job.status)) return { claimId, status: 'pending' };
+      return { claimId, status: 'unserved', reason: job.ledgerUnavailable === true ? 'ledger_unavailable' : 'not_attempted' };
     }
     if (verdict.apiError === true) return { claimId, status: 'unserved', reason: reasonOf(verdict), verdict };
     if (!isBillableVerdict(verdict)) return { claimId, status: 'unserved', reason: 'no_sourced_verdict', verdict };
@@ -668,12 +682,22 @@ class FullScanJobStore {
 
   /** Record a verdict as it lands (index = position among the job's fact claims). */
   recordVerdict(job: FullScanJob, index: number, verdict: VerificationResult): void {
-    if (isTerminal(job.status)) return;
+    if (isTerminal(job.status) || job.ledgerUnavailable === true) return;
     // Shape first, on the verdict as given: a malformed verdict (any source entry without a
     // string uri included) is stored as an unserved provider error (refunded), never as given.
     // Only a well-formed verdict then has unopenable sources dropped, and a definite verdict
     // left with none is stored as unverified.
-    job.verdicts[index] = abstainWithoutSource(guardVerdict(verdict, job.factIds[index] ?? verdict?.claimId ?? ''));
+    const guarded = abstainWithoutSource(guardVerdict(verdict, job.factIds[index] ?? verdict?.claimId ?? ''));
+    // Recorded before it is stored: a verdict whose usage row cannot be written is never shown.
+    try {
+      job.onVerdict?.(job, index, guarded);
+    } catch (err) {
+      if (!isClaimLedgerUnavailable(err)) throw err;
+      job.ledgerUnavailable = true;
+      job.controller.abort();
+      return;
+    }
+    job.verdicts[index] = guarded;
   }
 
   /**

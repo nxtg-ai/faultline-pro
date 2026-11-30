@@ -9,12 +9,14 @@ import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import {
   BILLED_VERDICTS,
+  ClaimLedgerUnavailableError,
   ClaimMeter,
   claimIdentifier,
   getClaimMeter,
   periodResetsAt,
   resetClaimMeter,
   setClaimMeterAppendForTests,
+  setClaimMeterTruncateForTests,
   voidIdentifier,
   MAX_CLAIM_ID_LENGTH,
   type CommittedClaim,
@@ -44,7 +46,11 @@ function fileLines(): Array<Record<string, unknown>> {
   if (!existsSync(ledger)) return [];
   return readFileSync(ledger, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>);
 }
-const fileRows = (): UsageRecord[] => fileLines().filter((l) => l.kind !== 'header') as unknown as UsageRecord[];
+// A row line also carries `frame`, the id of the append it was written in (H9 b); the
+// contract fields are the rest, and the frame's own marker lines are not rows.
+const fileRows = (): UsageRecord[] => fileLines()
+  .filter((l) => l.kind === 'usage' || l.kind === 'void')
+  .map(({ frame: _frame, ...row }) => row) as unknown as UsageRecord[];
 
 beforeEach(() => {
   saved = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
@@ -59,6 +65,7 @@ beforeEach(() => {
 
 afterEach(() => {
   setClaimMeterAppendForTests(null);
+  setClaimMeterTruncateForTests(null);
   for (const k of ENV_KEYS) {
     if (saved[k] === undefined) delete process.env[k];
     else process.env[k] = saved[k];
@@ -229,17 +236,81 @@ describe('seq', () => {
     expect(page.records.map((r) => r.seq)).toEqual(seqs);
   });
 
-  it('a row whose write fails gets no seq; the next row continues from the last written seq', () => {
+  // Rewritten for H9: a failed write used to count the claim against the cap in this
+  // process only (a debit with no row, lost on restart) and let the route serve it.
+  // Now the commit throws, nothing is counted, and the same identifier can bill later.
+  it('a row whose write fails gets no seq and no count, and throws; the next row continues from the last written seq', () => {
     const meter = new ClaimMeter();
     meter.commitUsage('k', randomUUID(), [supported('c1')], null, JUNE);
     setClaimMeterAppendForTests(() => { throw new Error('disk full'); });
-    expect(meter.commitUsage('k', randomUUID(), [supported('c1')], null, JUNE)).toBe(1);
+    const failedScan = randomUUID();
+    expect(() => meter.commitUsage('k', failedScan, [supported('c1')], null, JUNE)).toThrow(ClaimLedgerUnavailableError);
     expect(meter.getWriteFailures()).toBe(1);
-    expect(meter.usageFor('k', '2026-06').used).toBe(2); // still counts against the cap here
+    expect(meter.usageFor('k', '2026-06').used).toBe(1); // no debit without a row
+    setClaimMeterAppendForTests(null);
+    // The identifier that failed is not remembered as committed: it writes once the disk recovers.
+    expect(meter.commitUsage('k', failedScan, [supported('c1')], null, JUNE)).toBe(1);
+    expect(meter.commitUsage('k', failedScan, [supported('c1')], null, JUNE)).toBe(0);
+    expect(fileRows().map((r) => r.seq)).toEqual([1, 2]);
+    expect(fileRows()[1].identifier).toBe(claimIdentifier(failedScan, 'c1'));
+    expect(meter.page(0, 10).records.map((r) => r.seq)).toEqual([1, 2]);
+    expect(meter.usageFor('k', '2026-06').used).toBe(2);
+    expect(new ClaimMeter().usageFor('k', '2026-06').used).toBe(2);
+  });
+
+  it('after a failed write, reserve refuses ledger_unavailable until a probe row lands; the probe is skipped on read', () => {
+    const meter = new ClaimMeter();
+    meter.commitUsage('k', randomUUID(), [supported('c1')], null, JUNE);
+    setClaimMeterAppendForTests(() => { throw new Error('disk full'); });
+    expect(() => meter.commitUsage('k', randomUUID(), [supported('c1')], null, JUNE)).toThrow(ClaimLedgerUnavailableError);
+    expect(meter.reserve('k', 1, 100, noCustomer, JUNE)).toEqual({ ok: false, error: 'ledger_unavailable' });
+    expect(meter.reservedFor('k')).toBe(0);
+    expect(meter.getWriteFailures()).toBe(2); // the failed probe counts too
+    setClaimMeterAppendForTests(null);
+    const outcome = meter.reserve('k', 1, 100, noCustomer, JUNE);
+    expect(outcome.ok).toBe(true);
+    if (outcome.ok) outcome.reservation.release();
+    // Once open, reserve writes nothing more.
+    const size = readFileSync(ledger, 'utf8').length;
+    const again = meter.reserve('k', 1, 100, noCustomer, JUNE);
+    if (again.ok) again.reservation.release();
+    expect(readFileSync(ledger, 'utf8').length).toBe(size);
+    const probes = fileLines().filter((l) => l.kind === 'probe');
+    expect(probes.length).toBe(1);
+    expect(JSON.stringify(probes[0]).length).toBeGreaterThanOrEqual(400);
+    const rebuilt = new ClaimMeter();
+    expect(rebuilt.page(0, 10).records.map((r) => r.seq)).toEqual([1]);
+    expect(rebuilt.usageFor('k', '2026-06').used).toBe(1);
+    // The next row continues the seq after the probe.
+    rebuilt.commitUsage('k', randomUUID(), [supported('c1')], null, JUNE);
+    expect(new ClaimMeter().page(0, 10).records.map((r) => r.seq)).toEqual([1, 2]);
+  });
+
+  it('a commit of several scans is one write: all rows or none', () => {
+    const meter = new ClaimMeter();
+    const a = randomUUID();
+    const b = randomUUID();
+    let appends = 0;
+    setClaimMeterAppendForTests((path, data) => { appends += 1; writeFileSync(path, data, { flag: 'a' }); });
+    expect(meter.commitScans('k', [{ scanId: a, claims: [supported('c1'), supported('c2')] }, { scanId: b, claims: [supported('c1')] }], null, JUNE)).toBe(3);
+    expect(appends).toBe(1); // header and three rows in one append
+    expect(fileRows().map((r) => r.seq)).toEqual([1, 2, 3]);
+    setClaimMeterAppendForTests(() => { throw new Error('disk full'); });
+    expect(() => meter.commitScans('k', [{ scanId: randomUUID(), claims: [supported('c1')] }, { scanId: randomUUID(), claims: [supported('c1')] }], null, JUNE))
+      .toThrow(ClaimLedgerUnavailableError);
+    expect(meter.usageFor('k', '2026-06').used).toBe(3);
+    expect(fileRows().length).toBe(3);
+  });
+
+  it('the first commit on a full disk keeps no ledgerId and no header; a later commit writes one header', () => {
+    const meter = new ClaimMeter();
+    setClaimMeterAppendForTests(() => { throw new Error('disk full'); });
+    expect(() => meter.commitUsage('k', randomUUID(), [supported('c1')], null, JUNE)).toThrow(ClaimLedgerUnavailableError);
+    expect(meter.status('2026-06').ledgerId).toBeNull();
     setClaimMeterAppendForTests(null);
     meter.commitUsage('k', randomUUID(), [supported('c1')], null, JUNE);
-    expect(fileRows().map((r) => r.seq)).toEqual([1, 2]);
-    expect(meter.page(0, 10).records.map((r) => r.seq)).toEqual([1, 2]);
+    expect(fileLines().filter((l) => l.kind === 'header').length).toBe(1);
+    expect(meter.status('2026-06').ledgerId).toBe(fileLines()[0].ledgerId);
   });
 });
 
@@ -265,9 +336,11 @@ describe('duplicates and hydration', () => {
     expect(b.status('2026-06')).toEqual({ ledgerId: before.ledgerId, lastSeq: 2, rowsThisPeriod: 2 });
     b.commitUsage('k', randomUUID(), [supported('c1')], null, JUNE);
     expect(new ClaimMeter().status('2026-06').ledgerId).toBe(before.ledgerId);
-    // The header is the first line, written once.
+    // The header is the first line, written once. Each commit also ends with its frame's
+    // commit marker (H9 b), so the file holds the header, 3 rows and 2 markers.
     const lines = fileLines();
-    expect(lines.length).toBe(4);
+    expect(lines.filter((l) => l.kind !== 'commit').length).toBe(4);
+    expect(lines.filter((l) => l.kind === 'commit').length).toBe(2);
     expect(lines[0]).toMatchObject({ kind: 'header', ledgerId: before.ledgerId, version: 1 });
     expect(lines.filter((l) => l.kind === 'header').length).toBe(1);
   });
@@ -448,5 +521,119 @@ describe('meteredScan (work outside a request)', () => {
     await expect(meteredScan(key.id, 8, randomUUID(), 'mock', async () => { throw new Error('boom'); })).rejects.toThrow('boom');
     expect(getClaimMeter().usageFor(key.id).used).toBe(1);
     expect(getClaimMeter().reservedFor(key.id)).toBe(0);
+  });
+});
+
+// H9 (b): an append that lands rows and then fails, when the cut-back fails too, left a
+// row on disk with no mark that it was refused. The next commit reused its seq, and a
+// restart kept the refused row and dropped the delivered one (seq not advancing).
+describe('a failed rollback fences the ledger (H9 b)', () => {
+  /** The append lands everything it was given, then reports a failure. */
+  const landThenFail = () => setClaimMeterAppendForTests((path, data) => {
+    writeFileSync(path, data, { flag: 'a' });
+    throw new Error('EIO after write');
+  });
+  const truncateFails = () => setClaimMeterTruncateForTests(() => { throw new Error('EIO on truncate'); });
+
+  it('every row line carries the frame it was written in, and the frame ends with a commit marker that is not a row', () => {
+    const meter = new ClaimMeter();
+    meter.commitUsage('k', randomUUID(), [supported('c1'), supported('c2')], null, JUNE);
+    const lines = fileLines();
+    const rows = lines.filter((l) => l.kind === 'usage');
+    expect(rows.length).toBe(2);
+    expect(typeof rows[0].frame).toBe('string');
+    expect(rows[1].frame).toBe(rows[0].frame);
+    expect(lines[lines.length - 1]).toEqual({ kind: 'commit', frame: rows[0].frame, rows: 2 });
+    // The feed serves the contract fields only.
+    expect(Object.keys(meter.page(0, 10).records[0])).not.toContain('frame');
+    expect(Object.keys(new ClaimMeter().page(0, 10).records[0])).not.toContain('frame');
+  });
+
+  it('a refused batch whose cut-back failed: the next commit is refused until the tail is repaired, then continues the seq', () => {
+    const meter = new ClaimMeter();
+    const delivered = randomUUID();
+    meter.commitUsage('k', delivered, [supported('c1')], null, JUNE);
+    landThenFail();
+    truncateFails();
+    const refused = randomUUID();
+    expect(() => meter.commitUsage('k', refused, [supported('c1'), supported('c2')], null, JUNE)).toThrow(ClaimLedgerUnavailableError);
+    // The refused rows are on disk (nothing could remove them) and nothing counted.
+    expect(fileLines().filter((l) => l.scanId === refused).length).toBe(2);
+    expect(meter.usageFor('k', '2026-06').used).toBe(1);
+
+    // The disk is still failing: the fence holds, for commits and for new work.
+    setClaimMeterAppendForTests(() => { throw new Error('EIO'); });
+    expect(() => meter.commitUsage('k', randomUUID(), [supported('c1')], null, JUNE)).toThrow(ClaimLedgerUnavailableError);
+    expect(meter.reserve('k', 1, 100, noCustomer, JUNE)).toEqual({ ok: false, error: 'ledger_unavailable' });
+
+    // The disk recovers (truncate still failing): the repair marks the refused frame, reconciles, and work resumes.
+    setClaimMeterAppendForTests(null);
+    const next = randomUUID();
+    expect(meter.commitUsage('k', next, [supported('c1')], null, JUNE)).toBe(1);
+    expect(fileLines().some((l) => l.kind === 'abort')).toBe(true);
+    expect(meter.page(0, 10).records.map((r) => [r.seq, r.scanId])).toEqual([[1, delivered], [2, next]]);
+
+    // A restart keeps the delivered rows and drops the refused ones, although they share seq 2.
+    const rebuilt = new ClaimMeter();
+    expect(rebuilt.page(0, 10).records.map((r) => [r.seq, r.scanId])).toEqual([[1, delivered], [2, next]]);
+    expect(rebuilt.usageFor('k', '2026-06').used).toBe(2);
+  });
+
+  it('a probe row never lifts the fence: only a repaired tail does', () => {
+    const meter = new ClaimMeter();
+    meter.commitUsage('k', randomUUID(), [supported('c1')], null, JUNE);
+    landThenFail();
+    truncateFails();
+    expect(() => meter.commitUsage('k', randomUUID(), [supported('c1')], null, JUNE)).toThrow(ClaimLedgerUnavailableError);
+    // Only abort markers fail (the repair's write); probes and rows would land.
+    setClaimMeterAppendForTests((path, data) => {
+      if (data.includes('"kind":"abort"')) throw new Error('EIO');
+      writeFileSync(path, data, { flag: 'a' });
+    });
+    expect(meter.reserve('k', 1, 100, noCustomer, JUNE)).toEqual({ ok: false, error: 'ledger_unavailable' });
+    expect(() => meter.commitUsage('k', randomUUID(), [supported('c1')], null, JUNE)).toThrow(ClaimLedgerUnavailableError);
+    expect(meter.usageFor('k', '2026-06').used).toBe(1);
+    // A truncate that works also repairs it: the tail is cut back to before the refused frame.
+    setClaimMeterTruncateForTests(null);
+    const r = meter.reserve('k', 1, 100, noCustomer, JUNE);
+    expect(r.ok).toBe(true);
+    if (r.ok) r.reservation.release();
+    expect(fileLines().filter((l) => l.kind === 'usage').length).toBe(1);
+  });
+
+  it('hydration drops an unterminated frame and an aborted one, and keeps rows written before frames existed', () => {
+    const scanA = randomUUID();
+    const scanB = randomUUID();
+    const scanC = randomUUID();
+    const row = (seq: number, scanId: string, frame?: string) => JSON.stringify({
+      seq, ts: JUNE.toISOString(), period: '2026-06', kind: 'usage', keyId: 'k', stripeCustomerId: null, scanId,
+      claimId: 'c1', verdict: 'supported', provider: 'mock', identifier: `${scanId}:c1`, ...(frame ? { frame } : {}),
+    });
+    writeFileSync(ledger, [
+      JSON.stringify({ kind: 'header', ledgerId: 'legacy-ledger', version: 1, createdAt: JUNE.toISOString() }),
+      row(1, scanA), // written before frames existed: kept
+      row(2, scanB, 'f-unterminated'), // no commit marker: dropped
+      row(2, scanC, 'f-aborted'),
+      JSON.stringify({ kind: 'commit', frame: 'f-aborted', rows: 1 }),
+      JSON.stringify({ kind: 'abort', frame: 'f-aborted' }), // refused although its marker landed: dropped
+      row(2, scanC, 'f-good'),
+      JSON.stringify({ kind: 'commit', frame: 'f-good', rows: 1 }),
+      '',
+    ].join('\n'));
+    const meter = new ClaimMeter();
+    expect(meter.page(0, 10).records.map((r) => [r.seq, r.scanId])).toEqual([[1, scanA], [2, scanC]]);
+    expect(meter.usageFor('k', '2026-06').used).toBe(2);
+    expect(meter.status('2026-06').ledgerId).toBe('legacy-ledger');
+  });
+
+  it('a frame whose marker counts fewer rows than it holds is dropped', () => {
+    const scan = randomUUID();
+    const frame = 'f-short';
+    const line = (claimId: string, seq: number) => JSON.stringify({
+      seq, ts: JUNE.toISOString(), period: '2026-06', kind: 'usage', keyId: 'k', stripeCustomerId: null, scanId: scan,
+      claimId, verdict: 'supported', provider: 'mock', identifier: `${scan}:${claimId}`, frame,
+    });
+    writeFileSync(ledger, [line('c1', 1), line('c2', 2), JSON.stringify({ kind: 'commit', frame, rows: 1 }), ''].join('\n'));
+    expect(new ClaimMeter().page(0, 10).records).toEqual([]);
   });
 });

@@ -23,10 +23,11 @@ class ScanStore {
   private scans: StoredScan[] = [];
   private readonly MAX = 1000;
 
-  record(keyId: string, text: string, result: Record<string, unknown>): StoredScan {
+  /** Store a scan. `id` lets a route bill the scan under its id before it is stored. */
+  record(keyId: string, text: string, result: Record<string, unknown>, id: string = randomUUID()): StoredScan {
     assertValidScanResult(result);
     const entry: StoredScan = {
-      id: randomUUID(),
+      id,
       keyId,
       text,
       result,

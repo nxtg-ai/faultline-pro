@@ -19,6 +19,7 @@ import { isExtractionError } from '@nxtg/faultline/providers/extraction-error.js
 import { extractionFailedBody } from '../lib/extraction-failure.js';
 import { randomUUID } from 'node:crypto';
 import { commitStreamedClaim, planVerifyCap, releaseClaims, reserveClaims } from '../plugins/claim-meter.js';
+import { isClaimLedgerUnavailable } from '../store/claim-meter.js';
 import { billingSummary, claimOrderOf } from '@nxtg/faultline/lib/verdict-guard.js';
 
 type ScanProvider = 'gemini' | 'openai' | 'claude' | 'perplexity' | 'mock';
@@ -93,6 +94,8 @@ function sseHeaders(reply: FastifyReply): Record<string, string> {
 }
 
 const GENERIC_STREAM_ERROR = 'Scan failed — the verification service hit an error. Please retry.';
+/** The stream's error when a verdict's usage row cannot be written; the verdict is not sent. */
+const LEDGER_UNAVAILABLE_STREAM_ERROR = 'The scan could not be recorded for billing, so its results were not sent. Please retry later.';
 const EXTRACTION_STREAM_ERROR = 'Scan failed — claims could not be extracted from the text, so nothing was verified. Please retry.';
 /** A retry cannot succeed against an empty provider account, so this text never asks for one. */
 const OUT_OF_CREDITS_STREAM_ERROR =
@@ -104,6 +107,7 @@ const OUT_OF_CREDITS_STREAM_ERROR =
  * of POST /scan; never the raw provider error.
  */
 function streamErrorEvent(err: unknown): Record<string, unknown> {
+  if (isClaimLedgerUnavailable(err)) return { type: 'error', error: 'ledger_unavailable', message: LEDGER_UNAVAILABLE_STREAM_ERROR };
   if (isConsensusUnavailableError(err)) return { type: 'error', error: 'consensus_unavailable', message: CONSENSUS_UNAVAILABLE_MESSAGE };
   if (isExtractionError(err)) {
     const message = err.reason === 'provider_out_of_credits' ? OUT_OF_CREDITS_STREAM_ERROR : EXTRACTION_STREAM_ERROR;
@@ -174,6 +178,8 @@ export async function streamRoutes(fastify: FastifyInstance): Promise<void> {
       const verifyPolicy = resolveVerifyPolicy(keyId, request.headers['x-user-tier']);
       // The stream issues no scanId, so its claim-meter rows get their own.
       const meterScanId = randomUUID();
+      // Set when a verdict's usage row could not be written: nothing more is sent.
+      let ledgerFailed = false;
 
       try {
         // Spend is recorded inside scanWithSpend, also when the scan throws after a provider call.
@@ -185,6 +191,15 @@ export async function streamRoutes(fastify: FastifyInstance): Promise<void> {
           undefined,
           undefined,
           (claim, verdict, index, total) => {
+            if (ledgerFailed) return;
+            // Billed before it is sent: a verdict whose usage row cannot be written is never
+            // sent, and the throw ends the scan with a ledger_unavailable error event (H9).
+            try {
+              commitStreamedClaim(request, meterScanId, claim.id, verdict, effectiveProvider);
+            } catch (err) {
+              ledgerFailed = true;
+              throw err;
+            }
             // Emit start on first claim — claimCount known from total param
             if (!startEmitted) {
               emit({ type: 'start', claimCount: total, provider: effectiveProvider });
@@ -196,8 +211,6 @@ export async function streamRoutes(fastify: FastifyInstance): Promise<void> {
               claim: claim as unknown as Record<string, unknown>,
               verdict: verdict as unknown as Record<string, unknown>,
             });
-            // Billed as delivered: the caller has this verdict even if the scan fails later.
-            commitStreamedClaim(request, meterScanId, claim.id, verdict, effectiveProvider);
           },
           /* pipelineConfig */ undefined,
           { verifyCap: verifyPolicy.cap, evidence: apiEvidenceOptions(), doi: API_DOI_CHECK, independentEvidence: apiIndependentEvidenceOptions(), ...groundingOption() },
@@ -289,6 +302,8 @@ export async function streamRoutes(fastify: FastifyInstance): Promise<void> {
       const verifyPolicy = resolveVerifyPolicy(keyId, request.headers['x-user-tier']);
       // The stream issues no scanId, so its claim-meter rows get their own.
       const meterScanId = randomUUID();
+      // Set when a verdict's usage row could not be written: nothing more is sent.
+      let ledgerFailed = false;
 
       try {
         // Spend is recorded inside scanWithSpend, also when the scan throws after a provider call.
@@ -300,6 +315,14 @@ export async function streamRoutes(fastify: FastifyInstance): Promise<void> {
           /* ruleNames */ undefined,
           /* onProgress */ undefined,
           (claim, verdict, index, total) => {
+            if (ledgerFailed) return;
+            // Billed before it is sent (see GET /scan/stream).
+            try {
+              commitStreamedClaim(request, meterScanId, claim.id, verdict, effectiveProvider);
+            } catch (err) {
+              ledgerFailed = true;
+              throw err;
+            }
             if (!startEmitted) {
               emit({ type: 'start', claimCount: total, provider: effectiveProvider });
               startEmitted = true;
@@ -310,8 +333,6 @@ export async function streamRoutes(fastify: FastifyInstance): Promise<void> {
               claim: claim as unknown as Record<string, unknown>,
               verdict: verdict as unknown as Record<string, unknown>,
             });
-            // Billed as delivered: the caller has this verdict even if the scan fails later.
-            commitStreamedClaim(request, meterScanId, claim.id, verdict, effectiveProvider);
           },
           pipelineConfig,
           { verifyCap: verifyPolicy.cap, evidence: apiEvidenceOptions(), doi: API_DOI_CHECK, independentEvidence: apiIndependentEvidenceOptions(), ...groundingOption() },
