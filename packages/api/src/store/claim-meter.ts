@@ -33,6 +33,9 @@ import { currentMonth } from './provider-spend.js';
  * check-and-increment, so two concurrent requests cannot both pass a cap only
  * one fits. After the run the route commits the claims with a billable verdict and
  * releases the rest. A crash loses only reservations, which frees capacity.
+ * The reservation records the key's Stripe customer as it is when the claims are
+ * reserved, and its rows carry that customer even if the key is rebound,
+ * cleared or deleted before they are committed.
  *
  * No claim text, evidence or key material is ever written.
  */
@@ -139,14 +142,19 @@ export type ReserveOutcome = { ok: true; reservation: ClaimReservation } | Claim
  * rows; `release` frees whatever is still held. Both are safe to call more than
  * once, and a commit after release still records the verdicts it was given
  * (they were delivered).
+ *
+ * The payer is the key's Stripe customer when the reservation was made, and
+ * every row this reservation commits carries it. Rebinding, clearing or
+ * deleting the key while the work runs changes nothing for this reservation:
+ * the new binding applies to work reserved after it.
  */
 export class ClaimReservation {
   constructor(
     private readonly meter: ClaimMeter,
     readonly keyId: string,
     private holding: number,
-    /** The key's Stripe customer, read when a row is committed (never at reservation). */
-    private readonly customerAtCommit: () => string | null,
+    /** The key's Stripe customer when the claims were reserved: the payer of every row committed here. */
+    readonly stripeCustomerId: string | null,
   ) {}
 
   /** Claims still held. */
@@ -156,7 +164,7 @@ export class ClaimReservation {
 
   /** Record the given claims under `scanId`. Returns how many rows were new. */
   commit(scanId: string, claims: CommittedClaim[], now: Date = new Date()): number {
-    const added = this.meter.commitUsage(this.keyId, scanId, claims, this.customerAtCommit(), now);
+    const added = this.meter.commitUsage(this.keyId, scanId, claims, this.stripeCustomerId, now);
     this.free(Math.min(this.holding, added));
     return added;
   }
@@ -366,13 +374,14 @@ export class ClaimMeter {
    * Hold `claims` for `keyId` against `cap` in the current period, or refuse.
    * Synchronous on purpose: the check and the increment cannot interleave with
    * another request. Refused when used + reserved + claims > cap; a request
-   * larger than what remains is refused whole.
+   * larger than what remains is refused whole. `stripeCustomerId` is the
+   * key's customer now; the reservation keeps it as the payer of its rows.
    */
   reserve(
     keyId: string,
     claims: number,
     cap: number,
-    customerAtCommit: () => string | null,
+    stripeCustomerId: string | null,
     now: Date = new Date(),
   ): ReserveOutcome {
     this.ensureHydrated();
@@ -384,7 +393,7 @@ export class ClaimMeter {
       return { ok: false, cap, used, remaining: Math.max(0, cap - used - reserved), period, resetsAt: periodResetsAt(now) };
     }
     this.reserved.set(keyId, reserved + want);
-    return { ok: true, reservation: new ClaimReservation(this, keyId, want, customerAtCommit) };
+    return { ok: true, reservation: new ClaimReservation(this, keyId, want, stripeCustomerId) };
   }
 
   /** Give back held claims (called by ClaimReservation). */

@@ -15,6 +15,10 @@
 //     verify or critique), admin routes and GraphQL included, is either one of
 //     the routes swept in step 2 or listed in NOT_METERED with a one-line
 //     reason. A listed route that no longer reaches a provider fails too.
+//  4. Each verifying route is called with a key bound to its own customer, and
+//     the binding is changed (then, in a second pass, cleared) while the
+//     provider verifies that route's claim. Every row the route commits carries
+//     the customer bound when it reserved.
 //  Red control: a route added to the test server that calls the engine without
 //  the meter is found in step 1 and flagged in step 2.
 //
@@ -52,6 +56,8 @@ vi.mock('@nxtg/faultline/cli/extract.js', () => ({
 const verified: string[] = [];
 /** Everything any provider call was given (extract, verify, critique), as JSON. */
 const touched: string[] = [];
+/** Called with each claim text as the provider starts verifying it (the payer sweep rebinds keys here). */
+let onVerify: ((text: string) => void) | null = null;
 
 vi.mock('@nxtg/faultline/providers/registry.js', async (importOriginal) => {
   const { engineStandInRegistry } = await import('./helpers/engine-stand-in.js');
@@ -64,6 +70,7 @@ vi.mock('@nxtg/faultline/providers/registry.js', async (importOriginal) => {
         .map((s, i) => ({ id: `c${i + 1}`, text: s, type: 'fact' as const, importance: 5 }));
     },
     verifyClaim: async (claim: Claim): Promise<VerificationResult> => {
+      onVerify?.(claim.text);
       verified.push(claim.text);
       touched.push(JSON.stringify(claim.text));
       return { claimId: claim.id, status: 'supported', explanation: 'ok', sources: ONE_SOURCE };
@@ -114,6 +121,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  onVerify = null;
   for (const k of ENV_KEYS) {
     if (saved[k] === undefined) delete process.env[k];
     else process.env[k] = saved[k];
@@ -339,6 +347,38 @@ async function sweepZeroCap(app: FastifyInstance, verifying: RouteRow[], key: Ke
   return violations;
 }
 
+interface PayerViolation { route: string; payers: Array<string | null> }
+
+/**
+ * Step 4: each verifying route is called with its own metered key bound to its
+ * own customer. While the provider is verifying that route's claim, the key is
+ * rebound (`to`). Every row the route commits must carry the customer bound
+ * when it reserved, never the new binding.
+ */
+async function sweepRebind(app: FastifyInstance, verifying: RouteRow[], to: (i: number) => string | null): Promise<PayerViolation[]> {
+  resetState();
+  const markers = verifying.map((_, i) => markerFor('D', i));
+  const keys = verifying.map((_, i) => getKeyStore().create(`payer-${i}`, ['scan', 'pro'], undefined,
+    { claimCap: 1_000_000, metered: true, stripeCustomerId: `cus_Admitted${i}` }));
+  onVerify = (text) => {
+    const i = markers.findIndex((m) => text.includes(m));
+    if (i < 0) return;
+    const next = to(i);
+    getKeyStore().update(keys[i].id, { stripeCustomerId: next });
+  };
+  for (const [i, r] of verifying.entries()) await probe(app, r, keys[i], markers[i]);
+  await driveRunners();
+  onVerify = null;
+  const rows = getClaimMeter().page(0, 10_000).records;
+  const violations: PayerViolation[] = [];
+  for (const [i, r] of verifying.entries()) {
+    const payers = rows.filter((row) => row.keyId === keys[i].id).map((row) => row.stripeCustomerId);
+    // A route that committed nothing proves nothing: it is a violation too.
+    if (payers.length === 0 || payers.some((p) => p !== `cus_Admitted${i}`)) violations.push({ route: `${r.method} ${r.url}`, payers });
+  }
+  return violations;
+}
+
 describe('every verifying route is metered', () => {
   it('finds the verifying routes by behaviour, and each refuses a zero-cap key before any provider call', async () => {
     verified.length = 0;
@@ -366,6 +406,10 @@ describe('every verifying route is metered', () => {
 
       const zero = getKeyStore().create('zero', ['scan', 'pro'], undefined, { claimCap: 0, metered: true });
       expect(await sweepZeroCap(app, verifying, zero)).toEqual([]);
+
+      // Step 4: a payer rebound, or cleared, while a route's provider call is in flight bills nothing to the new binding.
+      expect(await sweepRebind(app, verifying, (i) => `cus_Rebound${i}`)).toEqual([]);
+      expect(await sweepRebind(app, verifying, () => null)).toEqual([]);
 
       // Step 3: nothing else reaches a provider unless it is listed with a reason.
       resetState();
