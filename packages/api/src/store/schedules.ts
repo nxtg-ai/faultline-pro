@@ -21,6 +21,7 @@ import { isGroundedScanResult } from './cache.js';
 import { ENGINE_VERIFY_CAP, meteredScan } from '../lib/claim-meter.js';
 import { PROVIDER_BUDGET_EXHAUSTED, providerBudgetRefuses } from '../plugins/provider-spend-cap.js';
 import type { ManagedScanCostEvent } from './costs.js';
+import { registerAcceptedWork } from '../lib/payer-binding.js';
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -464,3 +465,6 @@ export function resetScheduleRunner(): void {
   if (runnerInstance) runnerInstance.stop();
   runnerInstance = new ScheduleRunner();
 }
+
+// Any schedule counts, whatever its status: a paused or finished one can be set active again (lib/payer-binding.ts).
+registerAcceptedWork('schedules', (keyId) => getScheduleStore().list(keyId).length > 0);
