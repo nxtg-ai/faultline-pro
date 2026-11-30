@@ -68,6 +68,9 @@ const BODY_SCHEMA = {
       },
       additionalProperties: false,
     },
+    // Verify at most this many claims (never more than the plan's cap). The hosted MCP
+    // tool sends its max_claims here, so it verifies, records and bills only what it shows.
+    maxClaims: { type: 'integer', minimum: 1, maximum: 1000 },
   },
   additionalProperties: false,
 } as const;
@@ -78,6 +81,19 @@ interface ScanBody {
   text: string;
   provider?: ScanProvider;
   pipelineConfig?: PipelineConfig;
+  maxClaims?: number;
+}
+
+/**
+ * The verify cap of a POST /scan: the plan's cap, or the request's `maxClaims` when
+ * that is lower. Server-side only: the plan cap comes from the entitled tier, and
+ * maxClaims can only lower it. The reservation, the replay key, the cache key and
+ * the engine all use this one number.
+ */
+export function scanVerifyCap(request: FastifyRequest): number {
+  const plan = resolveVerifyPolicy(request.keyId ?? 'unknown', request.headers['x-user-tier']).cap;
+  const limit = (request.body as { maxClaims?: unknown } | undefined)?.maxClaims;
+  return typeof limit === 'number' && Number.isInteger(limit) && limit >= 1 ? Math.min(plan, limit) : plan;
 }
 
 const SCAN_TEMPLATE_SCHEMA = {
@@ -115,7 +131,7 @@ export function scanReplayRequest(request: FastifyRequest, caller: string): Repl
     caller,
     text: body.text ?? '',
     provider: body.provider ?? 'gemini',
-    verifyCap: resolveVerifyPolicy(request.keyId ?? 'unknown', request.headers['x-user-tier']).cap,
+    verifyCap: scanVerifyCap(request),
     pipelineConfig: body.pipelineConfig ?? null,
     grounding: requestGrounding(),
   };
@@ -145,7 +161,7 @@ export async function scanRoutes(fastify: FastifyInstance): Promise<void> {
     '/scan',
     {
       config: { access: 'owner' },
-      preHandler: [requireApiKey, enforceConsensusEntitlement, validateConsensusVoters, rateLimitScan, enforceMonthlyCap, enforceProviderSpendCap, openReplay(scanReplayRequest), reserveClaims(replayAware(planVerifyCap))],
+      preHandler: [requireApiKey, enforceConsensusEntitlement, validateConsensusVoters, rateLimitScan, enforceMonthlyCap, enforceProviderSpendCap, openReplay(scanReplayRequest), reserveClaims(replayAware(scanVerifyCap))],
       schema: { tags: ['Scan'], summary: 'Scan text for claim verification', body: BODY_SCHEMA },
     },
     async (request, reply) => {
@@ -160,7 +176,8 @@ export async function scanRoutes(fastify: FastifyInstance): Promise<void> {
       const recorded = request.replay?.result;
       if (recorded) return sendRecorded(request, reply, recorded, verifyPolicy.tier);
       // A partly recorded request verifies only the claims it has no verdict for.
-      const scanOptions = { verifyCap: verifyPolicy.cap, evidence: apiEvidenceOptions(), doi: API_DOI_CHECK, independentEvidence: apiIndependentEvidenceOptions(), ...groundingOption(), ...replayResume(request) };
+      const verifyCap = scanVerifyCap(request);
+      const scanOptions = { verifyCap, evidence: apiEvidenceOptions(), doi: API_DOI_CHECK, independentEvidence: apiIndependentEvidenceOptions(), ...groundingOption(), ...replayResume(request) };
 
       // FR-3: pipelineConfig path — bypass cache and circuit breaker, use explicit providers
       if (pipelineConfig) {
@@ -232,7 +249,7 @@ export async function scanRoutes(fastify: FastifyInstance): Promise<void> {
       }
 
       const caller = cacheCaller(request);
-      const hit = caller === null ? null : getScanCache().get(caller, text, effectiveProvider, verifyPolicy.cap);
+      const hit = caller === null ? null : getScanCache().get(caller, text, effectiveProvider, verifyCap);
       const cached = hit?.result;
       if (hit && cached) {
         reply.header('X-Cache', 'HIT');
@@ -315,9 +332,11 @@ export async function scanRoutes(fastify: FastifyInstance): Promise<void> {
           const scanId = replayScanId(request, `scan-${randomUUID()}`);
           committed = commitClaims(request, scanId, result, p) > 0;
           recordReplayResult(request, result);
-          if (caller !== null) getScanCache().set(caller, text, effectiveProvider, result as unknown as Record<string, unknown>, verifyPolicy.cap);
+          if (caller !== null) getScanCache().set(caller, text, effectiveProvider, result as unknown as Record<string, unknown>, verifyCap);
+          // Only recorded verdicts are published: a claim the scan did not verify (past the
+          // verify cap or maxClaims) is not indexed as if it had been checked.
           getClaimIndex().ingest(
-            Array.isArray(result.claims) ? (result.claims as Array<{ id: string; text: string; type?: string }>) : [],
+            Array.isArray(result.claims) ? (result.claims as Array<{ id: string; text: string; type?: string }>).filter((c) => result.verifications?.[c.id] !== undefined) : [],
             (result.verifications ?? {}) as Record<string, { status?: string; sources?: Array<{ title: string; uri: string }> }>,
             scanId,
             caller,
