@@ -8,13 +8,15 @@
  * measurement key (FAULTLINE_MEASUREMENT_KEY, keyId 'measurement'), admin keys
  * and every key without `metered: true` run exactly as they do with the meter
  * off. A metered key with no `claimCap` is refused (402 claim_cap_unset): the
- * meter fails closed. A metered key that was disabled, expired or deleted gets
+ * meter fails closed. A metered org key with no `stripeCustomerId` is refused
+ * (402 org_key_requires_payer): its rows would be billed to no one. A metered key that was disabled, expired or deleted gets
  * no new reservation (403 key_revoked); rows it already committed stay.
  */
 import { DEFAULT_VERIFY_CAP } from '@nxtg/faultline/cli/verify-cap.js';
 import { isBillableVerdict } from '@nxtg/faultline/lib/verdict-guard.js';
 import type { VerificationResult } from '@nxtg/faultline/types.js';
 import { getKeyStore, type ApiKey } from '../store/keys.js';
+import { getOrgStore } from '../store/orgs.js';
 import { MEASUREMENT_KEY_ID } from '../plugins/auth.js';
 import {
   getClaimMeter,
@@ -41,12 +43,15 @@ export interface ClaimCapReachedBody {
 export type MeterRefusal =
   | { ok: false; statusCode: 402; body: ClaimCapReachedBody }
   | { ok: false; statusCode: 402; body: { error: 'claim_cap_unset' } }
-  | { ok: false; statusCode: 403; body: { error: 'key_revoked' } };
+  | { ok: false; statusCode: 402; body: { error: 'org_key_requires_payer' } }
+  | { ok: false; statusCode: 403; body: { error: 'key_revoked' } }
+  | { ok: false; statusCode: 503; body: { error: 'ledger_unavailable' } };
 
 export type MeterOutcome = { ok: true; reservation?: ClaimReservation } | MeterRefusal;
 
 const CAP_UNSET: MeterRefusal = { ok: false, statusCode: 402, body: { error: 'claim_cap_unset' } };
 const KEY_REVOKED: MeterRefusal = { ok: false, statusCode: 403, body: { error: 'key_revoked' } };
+const LEDGER_UNAVAILABLE: MeterRefusal = { ok: false, statusCode: 503, body: { error: 'ledger_unavailable' } };
 
 type MeterCheck =
   | { kind: 'unmetered' }
@@ -56,6 +61,14 @@ type MeterCheck =
 const UNMETERED: MeterCheck = { kind: 'unmetered' };
 const REVOKED_CHECK: MeterCheck = { kind: 'refused', refusal: KEY_REVOKED };
 const CAP_UNSET_CHECK: MeterCheck = { kind: 'refused', refusal: CAP_UNSET };
+const ORG_KEY_NO_PAYER_CHECK: MeterCheck = { kind: 'refused', refusal: { ok: false, statusCode: 402, body: { error: 'org_key_requires_payer' } } };
+
+/**
+ * An org key: issued for an org (it carries `orgId`, which survives a restart
+ * and the org's deletion), or listed as one of an org's keys (a key issued
+ * before keys recorded their org).
+ */
+const isOrgKey = (key: ApiKey): boolean => key.orgId !== undefined || getOrgStore().isOrgKey(key.id);
 
 /**
  * Identities that are never metered, whatever the keystore holds: no owner
@@ -80,6 +93,9 @@ export function meterCheck(keyId: string | undefined, now: Date = new Date()): M
   if (isRevoked(key, now)) return REVOKED_CHECK;
   const cap = key.claimCap;
   if (typeof cap !== 'number' || !Number.isInteger(cap) || cap < 0) return CAP_UNSET_CHECK;
+  // A metered org key with no payer would write rows billed to no one (H3): refused
+  // until an admin gives it a stripeCustomerId.
+  if (key.stripeCustomerId === undefined && isOrgKey(key)) return ORG_KEY_NO_PAYER_CHECK;
   return { kind: 'metered', key: key as ApiKey & { claimCap: number } };
 }
 
@@ -89,9 +105,6 @@ export function isMeteredKey(keyId: string | undefined): keyId is string {
   const key = getKeyStore().validateById(keyId);
   return key?.metered === true && !key.permissions.includes('admin');
 }
-
-/** The key's Stripe customer as it is now (read at commit time). */
-const customerOf = (keyId: string) => (): string | null => getKeyStore().validateById(keyId)?.stripeCustomerId ?? null;
 
 export function claimCapReachedBody(refusal: ClaimCapRefusal): ClaimCapReachedBody {
   return {
@@ -107,14 +120,26 @@ export function claimCapReachedBody(refusal: ClaimCapRefusal): ClaimCapReachedBo
 /**
  * Hold `claims` for `keyId`. An unmetered key gets `{ ok: true }` with no
  * reservation; a metered key over its cap, without a cap, or revoked gets the
- * refusal and nothing is held.
+ * refusal and nothing is held, and so does every metered key while the usage
+ * record cannot be written (503 ledger_unavailable).
+ *
+ * The payer is taken here, at admission: the reservation carries the key's
+ * `stripeCustomerId` as it is now, and every row it commits is billed to that
+ * customer. The API never changes a key's payer once set (lib/payer-binding.ts);
+ * this keeps admitted work on its payer even if the key is deleted, or the
+ * keystore written past the API, while it runs. Every verifying route,
+ * background runner and full-scan job reserves through this function.
  */
 export function reserveClaimsFor(keyId: string | undefined, claims: number, now: Date = new Date()): MeterOutcome {
   const check = meterCheck(keyId, now);
   if (check.kind === 'unmetered') return { ok: true };
   if (check.kind === 'refused') return check.refusal;
-  const outcome = getClaimMeter().reserve(check.key.id, claims, check.key.claimCap, customerOf(check.key.id), now);
-  if (outcome.ok === false) return { ok: false, statusCode: 402, body: claimCapReachedBody(outcome) };
+  const outcome = getClaimMeter().reserve(check.key.id, claims, check.key.claimCap, check.key.stripeCustomerId ?? null, now);
+  if (outcome.ok === false) {
+    // The usage record cannot be written: refused before any provider call (store/claim-meter.ts, H9).
+    if ('error' in outcome) return LEDGER_UNAVAILABLE;
+    return { ok: false, statusCode: 402, body: claimCapReachedBody(outcome) };
+  }
   return outcome;
 }
 
@@ -183,6 +208,9 @@ export function jobRecordScanId(jobId: string): string {
  * Run engine work for a key outside a request: reserve `maxClaims` first, run,
  * commit the verdicts of the result under `scanId`, release the rest. A key
  * that may not reserve throws ClaimMeterRefusedError before `run` is called.
+ * When the result's rows cannot be written the commit throws
+ * ClaimLedgerUnavailableError and the result is never returned, so no runner
+ * stores or delivers a verdict that has no usage row.
  */
 export async function meteredScan<T>(
   keyId: string | undefined,

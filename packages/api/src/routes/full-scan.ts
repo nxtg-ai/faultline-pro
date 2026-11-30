@@ -14,7 +14,7 @@ import { enforceProviderSpendCap, resolveSpendCapTier } from '../plugins/provide
 import { admitMonthlyScans, enforceMonthlyCap } from '../plugins/usage-cap.js';
 import { isServerKeyId, resolveEntitledTier } from '../plugins/consensus-entitlement.js';
 import { recordProviderSpend } from '../store/provider-spend.js';
-import type { Claim } from '@nxtg/faultline/types.js';
+import type { Claim, VerificationResult } from '@nxtg/faultline/types.js';
 import { committedClaim, jobRecordScanId, meterCheck, reserveClaimsFor } from '../lib/claim-meter.js';
 import { getClaimMeter, isClaimMeterEnabled, type ClaimReservation } from '../store/claim-meter.js';
 import { getUsageMeter } from '../store/usage.js';
@@ -30,6 +30,8 @@ import {
   getFullScanJobStore,
   describeJob,
   describeLedgerRow,
+  recordedNothing,
+  rowRecordedNothing,
   type ClaimProgress,
   type FullScanJob,
   type FullScanJobStore,
@@ -249,6 +251,12 @@ async function runFullScanJob(store: FullScanJobStore, job: FullScanJob): Promis
     return;
   }
   // A full scan's result is stored here, not through issueScanId, so it is stamped here.
+  // A job stopped by an unwritable usage record keeps no result: the result would carry
+  // the verdicts that were never recorded. Its recorded verdicts stay in its progress.
+  if (job.ledgerUnavailable === true) {
+    store.finish(job, 'stopped');
+    return;
+  }
   store.finish(job, job.controller.signal.aborted ? 'stopped' : 'done', withEngineCommit(outcome.value));
 }
 
@@ -261,10 +269,6 @@ function ownerRevoked(keyId: string): boolean {
 }
 
 /**
- * Commit a finished job's served claims (a verdict, `unverified` included) and
- * release the rest of its reservation. A failed job served nothing.
- */
-/**
  * The estimate's fact claims that can be billed: every fact claim except a coverage
  * re-check (Claim.coverageRecheck), whose verdict isBillableVerdict always refuses.
  * Falls back to the estimate's fact count when its claims were already released.
@@ -274,27 +278,30 @@ export function billableFactClaims(estimate: { factClaims: number; claims?: Clai
   return estimate.claims.filter((c) => c.type === 'fact' && c.coverageRecheck !== true).length;
 }
 
-function settleJobClaims(reservation: ClaimReservation, job: FullScanJob, progress: ClaimProgress[]): void {
-  const served = progress.flatMap((p) => {
-    if (p.status !== 'served') return [];
-    const claim = committedClaim(p.claimId, p.verdict, job.provider);
-    return claim ? [claim] : [];
-  });
-  reservation.commit(jobRecordScanId(job.jobId), served);
-  reservation.release();
+/**
+ * Write one landed verdict's usage row, before the job stores it (recordVerdict's
+ * hook), so no poll, stop or result shows a billable verdict that has no row.
+ * Throws ClaimLedgerUnavailableError when the row cannot be written.
+ */
+function commitJobVerdict(reservation: ClaimReservation, job: FullScanJob, index: number, verdict: VerificationResult): void {
+  const claim = committedClaim(job.factIds[index] ?? verdict.claimId, verdict, job.provider);
+  if (claim) reservation.commit(jobRecordScanId(job.jobId), [claim]);
 }
 
 /**
- * Voids for a result its owner can never see. Called when the owner is
- * answered `resultAvailable: false` (the verdicts were lost with the process)
- * or `job_lost`. Unless the job's result was served first, every usage row the
- * owner committed for the job is cancelled, once (a void identifier already
- * recorded is skipped). A failed job commits nothing, so it has nothing to void.
- * With the meter off nothing is appended to the usage record, voids included.
+ * Voids for verdicts their owner can never see. Called when the owner is
+ * answered `resultAvailable: false` for a job reloaded after a restart (the
+ * verdicts were lost with the process) or `job_lost`. Every usage row the owner
+ * committed for the job is cancelled, once (a void identifier already recorded
+ * is skipped), except a claim a poll or stop returned to the owner (`served`,
+ * the job's served marks): a served claim is never voided. `'all'` is a ledger
+ * row written before served marks whose result was served: nothing is voided.
+ * A failed job commits nothing, so it has nothing to void. With the meter off
+ * nothing is appended to the usage record, voids included.
  */
-function voidUnseenResult(jobId: string, keyId: string, served: boolean): void {
-  if (served || !isClaimMeterEnabled()) return;
-  getClaimMeter().voidScan(keyId, jobRecordScanId(jobId));
+function voidUnseenResult(jobId: string, keyId: string, served: ReadonlySet<string> | 'all'): void {
+  if (served === 'all' || !isClaimMeterEnabled()) return;
+  getClaimMeter().voidScan(keyId, jobRecordScanId(jobId), new Date(), served);
 }
 
 // ── Routes ──────────────────────────────────────────────────────────────────
@@ -325,18 +332,25 @@ function sendLookup(reply: FastifyReply, jobId: string, keyId: string, stop: boo
   const store = getFullScanJobStore();
   const found = store.lookup(jobId, keyId);
   if (found.kind === 'error') {
-    if (found.error === 'job_lost') voidUnseenResult(jobId, keyId, false);
+    if (found.error === 'job_lost') voidUnseenResult(jobId, keyId, store.servedClaimIds(jobId, keyId));
     return reply.status(found.statusCode).send({ error: found.error });
   }
   if (found.kind === 'row') {
     const view = describeLedgerRow(found.row);
-    voidUnseenResult(jobId, keyId, found.row.resultServedAt !== undefined);
+    voidUnseenResult(jobId, keyId, found.row.resultServedAt !== undefined ? 'all' : store.servedClaimIds(jobId, keyId));
+    if (rowRecordedNothing(found.row)) return reply.status(503).send({ error: 'ledger_unavailable', job: view });
     return reply.status(200).send(view);
   }
   if (stop) store.stop(found.job);
   const view = describeJob(found.job);
-  // The owner now holds verdicts: the job's result counts as served, so it is never voided.
-  if (view.progress.some((p) => p.status === 'served')) store.markResultServed(found.job);
+  // No verdict could be recorded (the first usage row failed): nothing to serve.
+  if (recordedNothing(found.job)) return reply.status(503).send({ error: 'ledger_unavailable', job: view });
+  // The committed verdicts in this answer are recorded as served before it is sent, so a
+  // restart never voids them. A mark that cannot be written fails closed: no verdict is returned.
+  const served = view.progress.filter((p) => p.status === 'served').map((p) => p.claimId);
+  if (served.length > 0 && !store.markClaimsServed(found.job, served)) {
+    return reply.status(503).send({ error: 'ledger_unavailable' });
+  }
   return reply.status(200).send(view);
 }
 
@@ -451,7 +465,9 @@ export async function fullScanRoutes(fastify: FastifyInstance): Promise<void> {
       const reservation = metered.reservation;
       if (reservation) {
         job.metered = true;
-        job.onTerminal = (finished, progress) => settleJobClaims(reservation, finished, progress);
+        job.onVerdict = (running, index, verdict) => commitJobVerdict(reservation, running, index, verdict);
+        // Every verdict was committed as it landed; what is still held is released.
+        job.onTerminal = () => reservation.release();
       }
       // Counted here, once per job, when it is admitted, whatever its outcome: the
       // server.ts onResponse hook counts only /scan and /scan/upload. Settling only

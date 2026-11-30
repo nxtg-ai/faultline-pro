@@ -9,6 +9,7 @@ import { scanInRequestMode } from '../lib/grounding.js';
 import { scanWithSpend } from '../lib/scan-spend.js';
 import type { ScanResult } from '@nxtg/faultline/cli/scan.js';
 import { commitClaims, engineVerifyCap, reserveClaims } from '../plugins/claim-meter.js';
+import { isClaimLedgerUnavailable } from '../store/claim-meter.js';
 import { evidenceLine, type PdfSourceEvidence } from '../store/pdf-report.js';
 
 const BODY_SCHEMA = {
@@ -252,6 +253,8 @@ export async function reportRoutes(fastify: FastifyInstance): Promise<void> {
           .header('Content-Disposition', `attachment; filename="faultline-report-${scanDate}.pdf"`)
           .send(pdf);
       } catch (err) {
+        // No usage row, no result: the server answers 503 ledger_unavailable (store/claim-meter.ts).
+        if (isClaimLedgerUnavailable(err)) throw err;
         const message = err instanceof Error ? err.message : String(err);
         return reply.status(500).send({ error: message });
       }

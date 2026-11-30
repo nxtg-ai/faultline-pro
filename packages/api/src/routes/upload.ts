@@ -9,6 +9,7 @@ import { scanInRequestMode } from '../lib/grounding.js';
 import { scanWithSpend } from '../lib/scan-spend.js';
 import { extractTextFromBuffer } from '@nxtg/faultline/cli/extract.js';
 import { commitClaims, engineVerifyCap, reserveClaims } from '../plugins/claim-meter.js';
+import { isClaimLedgerUnavailable } from '../store/claim-meter.js';
 import { getAnalyticsStore } from '../store/analytics.js';
 import type { RiskLevel } from '../store/analytics.js';
 import { fireWebhookEvent } from '../store/webhooks.js';
@@ -90,6 +91,8 @@ export async function uploadRoutes(fastify: FastifyInstance): Promise<void> {
         fireWebhookEvent('scan.complete', delivered, requestOwner(request));
         return reply.status(200).send(delivered);
       } catch (scanErr) {
+        // No usage row, no result: the server answers 503 ledger_unavailable (store/claim-meter.ts).
+        if (isClaimLedgerUnavailable(scanErr)) throw scanErr;
         const message = scanErr instanceof Error ? scanErr.message : String(scanErr);
         fireWebhookEvent('scan.failed', { error: message }, requestOwner(request));
         return reply.status(500).send({ error: message });

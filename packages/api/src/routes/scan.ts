@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { API_DOI_CHECK, apiEvidenceOptions, apiIndependentEvidenceOptions } from '../lib/evidence.js';
 import { groundingOption } from '../lib/grounding.js';
 import { assertValidScanResult, isInvalidVerdictError } from '@nxtg/faultline/lib/verdict-guard.js';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { requireApiKey, resolveRequestTenantId } from '../plugins/auth.js';
 import { rateLimitScan } from '../plugins/ratelimit.js';
 import { enforceMonthlyCap } from '../plugins/usage-cap.js';
@@ -36,6 +36,8 @@ import { resolveVerifyPolicy, withVerificationTier } from '../plugins/verify-cap
 import { isExtractionError, type ExtractionError } from '@nxtg/faultline/providers/extraction-error.js';
 import { sendExtractionFailed } from '../lib/extraction-failure.js';
 import { commitClaims, planVerifyCap, reserveClaims } from '../plugins/claim-meter.js';
+import { cacheHitOr, type CacheLookup } from '../lib/cache-billing.js';
+import { isClaimLedgerUnavailable } from '../store/claim-meter.js';
 
 
 const PROVIDER_ENUM = ['gemini', 'openai', 'claude', 'perplexity', 'mock'] as const;
@@ -65,6 +67,10 @@ const BODY_SCHEMA = {
       },
       additionalProperties: false,
     },
+    // Verify at most this many claims (never more than the plan's cap). The hosted MCP
+    // tool sends its max_claims here, so it verifies, records and bills only what it shows.
+    // The maximum is HOSTED_MAX_CLAIMS in packages/cli/cli/transport.ts, which clamps to it.
+    maxClaims: { type: 'integer', minimum: 1, maximum: 1000 },
   },
   additionalProperties: false,
 } as const;
@@ -75,6 +81,30 @@ interface ScanBody {
   text: string;
   provider?: ScanProvider;
   pipelineConfig?: PipelineConfig;
+  maxClaims?: number;
+}
+
+/**
+ * The verify cap of a POST /scan: the plan's cap, or the request's `maxClaims` when
+ * that is lower. Server-side only: the plan cap comes from the entitled tier, and
+ * maxClaims can only lower it. The reservation, the cache key (beside
+ * requestedMaxClaims) and the engine all use this one number.
+ */
+export function scanVerifyCap(request: FastifyRequest): number {
+  const plan = resolveVerifyPolicy(request.keyId ?? 'unknown', request.headers['x-user-tier']).cap;
+  const limit = requestedMaxClaims(request);
+  return limit === undefined ? plan : Math.min(plan, limit);
+}
+
+/**
+ * The `maxClaims` a POST /scan sent, as sent (the schema allows 1 to 1000), or
+ * undefined when it sent none. Part of the cache key beside the verify cap, at
+ * lookup and at insertion: two requests that differ only in it are different
+ * requests, even when the plan's cap makes them verify the same claims.
+ */
+export function requestedMaxClaims(request: FastifyRequest): number | undefined {
+  const limit = (request.body as { maxClaims?: unknown } | undefined)?.maxClaims;
+  return typeof limit === 'number' && Number.isInteger(limit) && limit >= 1 ? limit : undefined;
 }
 
 const SCAN_TEMPLATE_SCHEMA = {
@@ -102,12 +132,20 @@ function causeHead(err: Error): string {
   return (cause instanceof Error ? cause.message : String(cause ?? '')).slice(0, 200);
 }
 
+/** POST /scan's cache lookup; a pipelineConfig request is never served from the cache. */
+function scanCacheLookup(request: FastifyRequest): CacheLookup | null {
+  const body = (request.body ?? {}) as Partial<ScanBody>;
+  if (body.pipelineConfig || typeof body.text !== 'string') return null;
+  const provider = body.provider ?? 'gemini';
+  return { text: body.text, cacheProvider: provider, billingProvider: provider, verifyCap: scanVerifyCap(request), requestedLimit: requestedMaxClaims(request) };
+}
+
 export async function scanRoutes(fastify: FastifyInstance): Promise<void> {
   fastify.post<{ Body: ScanBody }>(
     '/scan',
     {
       config: { access: 'owner' },
-      preHandler: [requireApiKey, enforceConsensusEntitlement, validateConsensusVoters, rateLimitScan, enforceMonthlyCap, enforceProviderSpendCap, reserveClaims(planVerifyCap)],
+      preHandler: [requireApiKey, enforceConsensusEntitlement, validateConsensusVoters, rateLimitScan, enforceMonthlyCap, enforceProviderSpendCap, reserveClaims(cacheHitOr(scanCacheLookup, scanVerifyCap))],
       schema: { tags: ['Scan'], summary: 'Scan text for claim verification', body: BODY_SCHEMA },
     },
     async (request, reply) => {
@@ -118,7 +156,8 @@ export async function scanRoutes(fastify: FastifyInstance): Promise<void> {
       // Server-side only: the cap comes from the entitled plan, never the body
       // (ScanOptions is not PipelineConfig, so no body field reaches it).
       const verifyPolicy = resolveVerifyPolicy(keyId, request.headers['x-user-tier']);
-      const scanOptions = { verifyCap: verifyPolicy.cap, evidence: apiEvidenceOptions(), doi: API_DOI_CHECK, independentEvidence: apiIndependentEvidenceOptions(), ...groundingOption() };
+      const verifyCap = scanVerifyCap(request);
+      const scanOptions = { verifyCap, evidence: apiEvidenceOptions(), doi: API_DOI_CHECK, independentEvidence: apiIndependentEvidenceOptions(), ...groundingOption() };
 
       // FR-3: pipelineConfig path — bypass cache and circuit breaker, use explicit providers
       if (pipelineConfig) {
@@ -169,6 +208,8 @@ export async function scanRoutes(fastify: FastifyInstance): Promise<void> {
           fireWebhookEvent('scan.complete', delivered, requestOwner(request));
           return reply.status(200).send(withBilling(delivered));
         } catch (err) {
+          // No usage row, no result: the server answers 503 ledger_unavailable.
+          if (isClaimLedgerUnavailable(err)) throw err;
           if (isConsensusUnavailableError(err)) {
             return reply.status(503).send({ error: 'consensus_unavailable', message: CONSENSUS_UNAVAILABLE_MESSAGE });
           }
@@ -187,7 +228,8 @@ export async function scanRoutes(fastify: FastifyInstance): Promise<void> {
       }
 
       const caller = cacheCaller(request);
-      const hit = caller === null ? null : getScanCache().get(caller, text, effectiveProvider, verifyPolicy.cap);
+      // The lookup made when the reservation was sized (lib/cache-billing.ts): one lookup per request.
+      const hit = request.scanCacheHit !== undefined ? request.scanCacheHit : (caller === null ? null : getScanCache().get(caller, text, effectiveProvider, verifyCap, requestedMaxClaims(request)));
       const cached = hit?.result;
       if (hit && cached) {
         reply.header('X-Cache', 'HIT');
@@ -208,12 +250,15 @@ export async function scanRoutes(fastify: FastifyInstance): Promise<void> {
           ...cached,
           complianceScore: cachedCompReport.complianceScore,
           compliancePass: cachedCompGate.pass,
-          // Said in the result itself, so a cached verdict never reads as fresh.
-          cache: { hit: true, checkedAt: hit.checkedAt },
+          // Said in the result itself, so a cached verdict never reads as fresh,
+          // with the scan its verdicts are billed under.
+          cache: { hit: true, checkedAt: hit.checkedAt, billedScanId: hit.billedScanId },
         }, verifyPolicy.tier);
         const delivered = issueScanId(cachedEnriched, request.keyId);
-        // A cached verdict delivered to the caller bills like a fresh one.
-        commitClaims(request, delivered.scanId, cached, effectiveProvider);
+        // Not billed again (docs/billing-event.md rule 3): the hit commits under the scan id
+        // the entry is billed under, so a claim already billed adds no row. An entry never
+        // billed (stored while the key was not metered) is billed once, here, before it is served.
+        commitClaims(request, hit.billedScanId, cached, effectiveProvider);
         recordDeliveredScan(request, (delivered as { verifications?: unknown }).verifications);
         fireWebhookEvent('scan.complete', delivered, requestOwner(request));
         return reply.status(200).send(withBilling(delivered));
@@ -234,6 +279,8 @@ export async function scanRoutes(fastify: FastifyInstance): Promise<void> {
       const startTime = Date.now();
 
       for (const p of chain) {
+        // Once this provider's rows are written, no failure may fail over and bill a second scan.
+        let committed = false;
         try {
           // Real measured usage composed across the fan-out, in the cost store, the
           // scan-cost log and the provider-spend ledger. A provider that fails after
@@ -262,12 +309,16 @@ export async function scanRoutes(fastify: FastifyInstance): Promise<void> {
             keyId,
             tenantId: resolveRequestTenantId(keyId),
           });
-
-
-          if (caller !== null) getScanCache().set(caller, text, effectiveProvider, result as unknown as Record<string, unknown>, verifyPolicy.cap);
+          // Billed before anything can serve it (the cache, the claim index, the reply).
+          // A row that cannot be written throws: no result is kept or sent (H9).
           const scanId = `scan-${randomUUID()}`;
+          committed = commitClaims(request, scanId, result, p) > 0;
+          // The entry keeps this scan id, so a cache hit bills under it (not again).
+          if (caller !== null) getScanCache().set(caller, text, effectiveProvider, result as unknown as Record<string, unknown>, verifyCap, scanId, requestedMaxClaims(request));
+          // Only recorded verdicts are published: a claim the scan did not verify (past the
+          // verify cap or maxClaims) is not indexed as if it had been checked.
           getClaimIndex().ingest(
-            Array.isArray(result.claims) ? (result.claims as Array<{ id: string; text: string; type?: string }>) : [],
+            Array.isArray(result.claims) ? (result.claims as Array<{ id: string; text: string; type?: string }>).filter((c) => result.verifications?.[c.id] !== undefined) : [],
             (result.verifications ?? {}) as Record<string, { status?: string; sources?: Array<{ title: string; uri: string }> }>,
             scanId,
             caller,
@@ -296,12 +347,13 @@ export async function scanRoutes(fastify: FastifyInstance): Promise<void> {
             compliancePass: compGate.pass,
           }, verifyPolicy.tier);
           const delivered = issueScanId(enriched, request.keyId, scanId);
-          commitClaims(request, delivered.scanId, result, p);
           recordDeliveredScan(request, delivered.verifications);
           fireWebhookEvent('scan.complete', delivered, requestOwner(request));
           return reply.status(200).send(withBilling(delivered));
         } catch (err) {
-          if (isInvalidVerdictError(err)) throw err;
+          // None is a provider failure: no failover to another paid provider (a committed
+          // scan is billed; a second provider would bill it again).
+          if (isInvalidVerdictError(err) || isClaimLedgerUnavailable(err) || committed) throw err;
           cb.recordFailure(p);
           attempted.push(p);
           lastFailure = err;
@@ -369,9 +421,10 @@ export async function scanRoutes(fastify: FastifyInstance): Promise<void> {
       const result = withVerificationTier(scanned, verifyPolicy.tier);
 
       getAnalyticsStore().record(keyId, result.overallRisk as RiskLevel);
-      meterScan(keyId, result.verifications);
       const delivered = issueScanId(result, request.keyId);
       commitClaims(request, delivered.scanId, result, effectiveProvider);
+      // Counted only once the rows are written: a 503 ledger_unavailable uses no monthly scan.
+      meterScan(keyId, result.verifications);
       fireWebhookEvent('scan.complete', delivered, requestOwner(request));
 
       return reply.status(200).send(withBilling(delivered));

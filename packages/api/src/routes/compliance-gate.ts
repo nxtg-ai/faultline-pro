@@ -1,4 +1,6 @@
 import type { FastifyInstance } from 'fastify';
+import { randomUUID } from 'node:crypto';
+import { assertValidScanResult } from '@nxtg/faultline/lib/verdict-guard.js';
 import { requireApiKey, scanHistoryKeyScope } from '../plugins/auth.js';
 import { enforceProviderSpendCap } from '../plugins/provider-spend-cap.js';
 import { rateLimitScan } from '../plugins/ratelimit.js';
@@ -223,8 +225,13 @@ export async function complianceGateRoutes(fastify: FastifyInstance): Promise<vo
       const keyId = request.keyId ?? 'unknown';
 
       const result = await scanWithSpend({ text, provider, keyId }, () => scanInRequestMode(text, provider));
-      const stored = getScanStore().record(keyId, text, result as unknown as Record<string, unknown>);
-      commitClaims(request, stored.id, result, provider ?? 'gemini');
+      // Billed before the scan is stored: a row that cannot be written throws, and the
+      // server answers 503 ledger_unavailable with nothing stored or served (H9).
+      // A verdict outside the allowlist is refused (502) before anything is billed, as the store would.
+      assertValidScanResult(result);
+      const scanId = randomUUID();
+      commitClaims(request, scanId, result, provider ?? 'gemini');
+      const stored = getScanStore().record(keyId, text, result as unknown as Record<string, unknown>, scanId);
       const report = buildEuComplianceReport(result, { projectName });
       const gate = evaluateComplianceGate(report, { threshold, strict });
 

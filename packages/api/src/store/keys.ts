@@ -87,12 +87,18 @@ export interface ApiKey {
   expiresAt?: string;
   /** Claims this key may have verified per calendar month (UTC). A metered key without one is refused. */
   claimCap?: number;
-  /** Stripe customer copied onto each usage row when it is committed. */
+  /** The key's payer: set once (PATCH /keys/:id refuses a change), held by each reservation and copied onto its usage rows. */
   stripeCustomerId?: string;
   /** True: the claim meter counts this key's claims (only while FAULTLINE_CLAIM_METER is on). */
   metered?: boolean;
   /** Scopes this key holds (see KEY_SCOPES). */
   scopes?: KeyScope[];
+  /**
+   * The org this key was issued for (POST /orgs/:id/keys). Kept on the key so it
+   * survives a restart and the org's deletion: a metered org key with no
+   * stripeCustomerId is refused at scan admission (org_key_requires_payer).
+   */
+  orgId?: string;
 }
 
 /** What `create()` returns: the new entry plus its plaintext `key`, shown once. */
@@ -137,7 +143,8 @@ function isStorableRecord(k: Record<string, unknown>): boolean {
     && optional(k.claimCap, (v) => typeof v === 'number' && Number.isFinite(v))
     && optional(k.stripeCustomerId, isString)
     && optional(k.metered, (v) => typeof v === 'boolean')
-    && optional(k.scopes, (v) => Array.isArray(v) && v.every((s) => (KEY_SCOPES as readonly unknown[]).includes(s)));
+    && optional(k.scopes, (v) => Array.isArray(v) && v.every((s) => (KEY_SCOPES as readonly unknown[]).includes(s)))
+    && optional(k.orgId, (v) => isString(v) && v !== '');
 }
 
 /** A key field the keystore cannot store (an unknown permission, an unparsable date). Nothing was changed. */
@@ -190,7 +197,7 @@ function parseKeystoreFile(raw: string): StoredKey[] {
 const STORED_FIELDS = [
   'id', 'keyHash', 'previousKeyHash', 'keyPrefix', 'name', 'permissions', 'createdAt', 'disabled',
   'previousKeyExpiresAt', 'lastRotatedAt', 'lastUsedAt', 'expiresAt', 'claimCap', 'stripeCustomerId',
-  'metered', 'scopes',
+  'metered', 'scopes', 'orgId',
 ] as const;
 
 /** Billing fields set at issuance or with PATCH /keys/:id. */
@@ -479,7 +486,7 @@ export class KeyStore {
    * Issue a key. The returned object carries the plaintext `key`; the store
    * keeps only its hash and prefix, so this is the only time it is available.
    */
-  create(name: string, permissions: Permission[] = ['scan'], expiresAt?: string, billing: KeyBillingFields = {}): IssuedApiKey {
+  create(name: string, permissions: Permission[] = ['scan'], expiresAt?: string, billing: KeyBillingFields = {}, issuedFor: { orgId?: string } = {}): IssuedApiKey {
     const key = randomBytes(32).toString('hex');
     const entry: ApiKey = {
       id: randomUUID(),
@@ -492,6 +499,7 @@ export class KeyStore {
       ...(billing.stripeCustomerId !== undefined ? { stripeCustomerId: billing.stripeCustomerId } : {}),
       ...(billing.metered !== undefined ? { metered: billing.metered } : {}),
       ...(billing.scopes !== undefined ? { scopes: billing.scopes } : {}),
+      ...(issuedFor.orgId !== undefined ? { orgId: issuedFor.orgId } : {}),
     };
     const hashes = { keyHash: hashApiKey(key) };
     const stored = storableCopy(entry, hashes);
@@ -693,7 +701,9 @@ export class KeyStore {
     // null clears a billing field; a metered key with no claimCap is refused (claim_cap_unset).
     if (patch.claimCap === null) delete entry.claimCap;
     else if (patch.claimCap !== undefined) entry.claimCap = patch.claimCap;
-    // A new customer id applies to rows committed from now on; past rows keep theirs.
+    // PATCH /keys/:id refuses a payer change on a key that has one, or that has
+    // accepted work (lib/payer-binding.ts, billing-event rule 5). Every reservation
+    // still holds the payer it was made under, so past rows and admitted scans keep theirs.
     if (patch.stripeCustomerId === null) delete entry.stripeCustomerId;
     else if (patch.stripeCustomerId !== undefined) entry.stripeCustomerId = patch.stripeCustomerId;
     if (patch.metered !== undefined) entry.metered = patch.metered;

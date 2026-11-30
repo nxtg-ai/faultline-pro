@@ -58,14 +58,32 @@ components:
       description: >
         Claim meter (metered keys only, while FAULTLINE_CLAIM_METER=1). The
         request was refused before any provider call: its key's monthly claim
-        cap cannot cover the most claims it may verify (claim_cap_reached), or
-        the metered key has no claimCap (claim_cap_unset).
+        cap cannot cover the most claims it may verify (claim_cap_reached),
+        the metered key has no claimCap (claim_cap_unset), or the metered key
+        is an org key (issued by POST /orgs/{id}/keys) with no
+        stripeCustomerId (org_key_requires_payer).
       content:
         application/json:
           schema:
             oneOf:
               - $ref: '#/components/schemas/ClaimCapReached'
               - $ref: '#/components/schemas/ClaimCapUnset'
+              - $ref: '#/components/schemas/OrgKeyRequiresPayer'
+    LedgerUnavailable:
+      description: >
+        Claim meter (metered keys only). A verdict's usage row could not be
+        written, or the usage record cannot be written yet, so no verdict was
+        served and nothing was charged; the request's reserved claims are
+        released (docs/billing-event.md, rule 4). Retry later.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              error:
+                type: string
+                enum: [ledger_unavailable]
 
   schemas:
     # ── Core domain types ────────────────────────────────────────────────────
@@ -631,8 +649,15 @@ components:
         stripeCustomerId:
           type: string
           pattern: '^cus_[A-Za-z0-9]{1,64}$'
-          description: Copied onto each usage row when the row is committed.
+          description: The key's payer, set once (PATCH /keys/{id} answers 409 payer_change_requires_new_key to a change). Copied onto every usage row of the key's scans.
           example: "cus_ABC123"
+        orgId:
+          type: string
+          description: >
+            Set on a key issued by POST /orgs/{id}/keys: the org it was issued
+            for. It stays on the key after a restart or the org's deletion. A
+            metered org key with no stripeCustomerId is refused at scan
+            admission (402 org_key_requires_payer).
         scopes:
           type: array
           uniqueItems: true
@@ -875,6 +900,12 @@ components:
       properties:
         error: { type: string, enum: [claim_cap_unset] }
 
+    OrgKeyRequiresPayer:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string, enum: [org_key_requires_payer] }
+
     UsageRecord:
       type: object
       description: >
@@ -886,7 +917,7 @@ components:
         period: { type: string, description: 'YYYY-MM (UTC) of ts.', example: "2026-11" }
         kind: { type: string, enum: [usage, void] }
         keyId: { type: string, description: The key id, never the key. }
-        stripeCustomerId: { type: string, nullable: true, description: The key's customer at commit time. }
+        stripeCustomerId: { type: string, nullable: true, description: "The key's payer. A key's payer is set once (PATCH /keys/{id} refuses to change it), and each reservation also holds the payer it was made under, so a row always carries the customer bound when its claims were reserved. A void copies the payer of the row it cancels." }
         scanId: { type: string, format: uuid }
         claimId: { type: string, maxLength: 58 }
         verdict: { type: string, enum: [supported, contradicted, mixed], description: 'Only a billable verdict (isBillableVerdict) is recorded: supported, contradicted or mixed, with at least one source, an engine-set retriever and no API error. An unverified verdict is never billed.' }
@@ -1008,10 +1039,24 @@ paths:
                     September 2021.
                 provider:
                   $ref: '#/components/schemas/Provider'
+                maxClaims:
+                  type: integer
+                  minimum: 1
+                  maximum: 1000
+                  description: >
+                    Verify at most this many claims (never more than the plan's
+                    cap). Claims past it are not verified and not billed. The
+                    hosted MCP tool sends its max_claims here.
       responses:
         "402": { $ref: '#/components/responses/ClaimMeterRefused' }
+        "503": { $ref: '#/components/responses/LedgerUnavailable' }
         "200":
-          description: Scan completed successfully.
+          description: >
+            Scan completed successfully. Every billable verdict's usage row was
+            written before this answer. A repeat of the same request by the same
+            key while its result is in the 24-hour cache (header X-Cache: HIT)
+            is not billed again: its body carries `cache.billedScanId`, the scan
+            its claims were billed under. Any other repeat is billed again.
           headers:
             X-RateLimit-Limit:
               $ref: '#/components/headers/X-RateLimit-Limit'
@@ -1450,7 +1495,7 @@ paths:
                 stripeCustomerId:
                   type: string
                   pattern: '^cus_[A-Za-z0-9]{1,64}$'
-                  description: Copied onto each usage row at commit time (scope keys:write).
+                  description: The key's payer, copied onto every usage row the key's scans commit (scope keys:write). Set once; PATCH /keys/{id} refuses to change or clear it (409 payer_change_requires_new_key). A new payer means a new key.
                 scopes:
                   type: array
                   uniqueItems: true
@@ -1503,9 +1548,8 @@ paths:
       operationId: updateKey
       summary: Update a key's name, permissions, expiry or billing binding
       description: >
-        `null` clears expiresAt, claimCap or stripeCustomerId, except that a
-        metered non-admin key cannot have its claimCap cleared (400
-        claim_cap_required). A non-admin key's claimCap must be an integer
+        `null` clears expiresAt or claimCap, except that a metered non-admin
+        key cannot have its claimCap cleared (400 claim_cap_required). A non-admin key's claimCap must be an integer
         from 100 to 10000 (400 claim_cap_out_of_range). A numeric string cap
         is coerced like every other field ("500" is 500), and the rule is on
         the coerced value. The check is on the key as it will be after the
@@ -1514,10 +1558,17 @@ paths:
         ends up metered must have one (400 claim_cap_required), and an
         admin key re-scoped to non-admin becomes metered with claimCap 1000
         unless the same patch sets metered or claimCap (a cap it already
-        holds is kept and checked). A refused patch changes nothing. A new
-        stripeCustomerId applies to rows committed from then on; past rows keep
-        theirs. Setting metered, claimCap, stripeCustomerId or scopes needs
-        scope keys:write; granting scopes needs an admin key.
+        holds is kept and checked). A refused patch changes nothing.
+        A key's payer (stripeCustomerId) is set once (docs/billing-event.md,
+        rule 5): a new payer means a new key. Changing a key's
+        stripeCustomerId to a different value, or clearing it, is refused
+        with 409 payer_change_requires_new_key. A key with none may be given
+        one only while nothing has been accepted on it (no usage row, no
+        claims reserved, no queued scan, job, schedule, bulk upload or open
+        full-scan job); otherwise the same 409. Sending the value the key
+        already has, or null on a key with none, changes nothing. Setting
+        metered, claimCap, stripeCustomerId or scopes needs scope
+        keys:write; granting scopes needs an admin key.
 
         **Requires admin-level API key.**
       tags:
@@ -1562,6 +1613,18 @@ paths:
           description: Not an admin key, or a scope the caller lacks (`scope_required`, `admin_required`).
         "404":
           description: No key found with the given ID.
+        "409":
+          description: >
+            The patch would change or clear the key's payer, or give a payer to
+            a key that already has accepted work. Nothing was changed. Issue a
+            new key for the new payer and retire this one.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error]
+                properties:
+                  error: { type: string, enum: [payer_change_requires_new_key] }
 
     delete:
       operationId: deleteKey
@@ -1722,19 +1785,32 @@ paths:
     get:
       tags: [Scan]
       summary: Stream scan results via Server-Sent Events
-      description: Request and event shapes in docs/INTEGRATION.md. Each delivered billable verdict (isBillableVerdict) is committed to the claim meter as it is sent. The `complete` event carries `billing` (BillingSummary).
+      description: >
+        Request and event shapes in docs/INTEGRATION.md. Each billable verdict's
+        usage row is written before its claim_verified event is sent. On a
+        metered key the 200 and the event-stream headers wait until the first
+        billable verdict's row is written or the scan ends; if that row cannot
+        be written the answer is a plain 503 ledger_unavailable. A row that
+        fails after the stream began ends it with an error event carrying
+        code ledger_unavailable. A restarted stream is a new verification and
+        is billed again. The `complete` event carries `billing` (BillingSummary).
       responses:
         "200":
           description: text/event-stream
         "402": { $ref: '#/components/responses/ClaimMeterRefused' }
+        "503": { $ref: '#/components/responses/LedgerUnavailable' }
     post:
       tags: [Scan]
       summary: Stream scan results via SSE (POST)
-      description: Request and event shapes in docs/INTEGRATION.md. The `complete` event carries `billing` (BillingSummary).
+      description: >
+        Request and event shapes in docs/INTEGRATION.md. Billing, header timing
+        and ledger_unavailable as on GET /scan/stream. The `complete` event
+        carries `billing` (BillingSummary).
       responses:
         "200":
           description: text/event-stream
         "402": { $ref: '#/components/responses/ClaimMeterRefused' }
+        "503": { $ref: '#/components/responses/LedgerUnavailable' }
 
   /scan/full:
     post:
@@ -1742,8 +1818,12 @@ paths:
       summary: Start a full scan from an estimate (Idempotency-Key required)
       description: >
         Request and job shapes in docs/INTEGRATION.md. A metered key reserves
-        the estimate's fact claims; the served claims are committed when the
-        job ends. POST /scan/full/estimate verifies nothing and reserves nothing.
+        the estimate's fact claims; each billable verdict's usage row is
+        written as it lands, before any poll, stop or result shows it, and the
+        rest of the reservation is released when the job ends. A row that
+        cannot be written stops the job (its unrecorded claims read unserved
+        ledger_unavailable, and it keeps no result). POST /scan/full/estimate
+        verifies nothing and reserves nothing.
       responses:
         "202":
           description: Job accepted.

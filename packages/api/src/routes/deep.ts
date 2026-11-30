@@ -1,4 +1,5 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
+import { randomUUID } from 'node:crypto';
 import { requireApiKey } from '../plugins/auth.js';
 import { enforceProviderSpendCap } from '../plugins/provider-spend-cap.js';
 import { rateLimitScan } from '../plugins/ratelimit.js';
@@ -17,6 +18,8 @@ import { getScanCache } from '../store/cache.js';
 import { cacheCaller, requestOwner } from '../lib/cache-caller.js';
 import { buildEvidenceLinks } from '../lib/url-validator.js';
 import { commitClaims, engineVerifyCap, reserveClaims } from '../plugins/claim-meter.js';
+import { cacheHitOr, type CacheLookup } from '../lib/cache-billing.js';
+import { isClaimLedgerUnavailable } from '../store/claim-meter.js';
 
 const BODY_SCHEMA = {
   type: 'object',
@@ -36,13 +39,21 @@ interface DeepScanBody {
   provider?: Provider;
 }
 
+/** POST /scan/deep's cache lookup (provider key `deep:<provider>`, the engine's own cap). */
+function deepCacheLookup(request: FastifyRequest): CacheLookup | null {
+  const body = (request.body ?? {}) as Partial<DeepScanBody>;
+  if (typeof body.text !== 'string') return null;
+  const provider = body.provider ?? 'gemini';
+  return { text: body.text, cacheProvider: `deep:${provider}`, billingProvider: provider };
+}
+
 export async function deepRoutes(fastify: FastifyInstance): Promise<void> {
   fastify.post<{ Body: DeepScanBody }>(
     '/scan/deep',
     {
       config: { access: 'key' },
       // Admission is not reserved: two requests admitted at the same time can both be served; the reservation build fixes that.
-      preHandler: [requireApiKey, rateLimitScan, enforceMonthlyCap, enforceProviderSpendCap, reserveClaims(engineVerifyCap())],
+      preHandler: [requireApiKey, rateLimitScan, enforceMonthlyCap, enforceProviderSpendCap, reserveClaims(cacheHitOr(deepCacheLookup, engineVerifyCap()))],
       schema: { tags: ['Scan'], summary: 'Deep scan with URL evidence validation and scoring', body: BODY_SCHEMA },
     },
     async (request, reply) => {
@@ -52,14 +63,16 @@ export async function deepRoutes(fastify: FastifyInstance): Promise<void> {
 
       // Check cache first
       const caller = cacheCaller(request);
-      const hit = caller === null ? null : getScanCache().get(caller, text, `deep:${effectiveProvider}`);
+      // The lookup made when the reservation was sized (lib/cache-billing.ts): one lookup per request.
+      const hit = request.scanCacheHit !== undefined ? request.scanCacheHit : (caller === null ? null : getScanCache().get(caller, text, `deep:${effectiveProvider}`));
       if (hit) {
-        const cached: Record<string, unknown> = { ...hit.result, cache: { hit: true, checkedAt: hit.checkedAt } };
+        const cached: Record<string, unknown> = { ...hit.result, cache: { hit: true, checkedAt: hit.checkedAt, billedScanId: hit.billedScanId } };
         reply.header('X-Cache', 'HIT');
         getAnalyticsStore().record(keyId, (cached as { overallRisk: string }).overallRisk as RiskLevel);
         const delivered = issueScanId(cached, request.keyId);
-        // A cached verdict delivered to the caller bills like a fresh one.
-        commitClaims(request, delivered.scanId, cached, effectiveProvider);
+        // Not billed again: committed under the scan id the entry is billed under
+        // (see POST /scan's cache hit).
+        commitClaims(request, hit.billedScanId, cached, effectiveProvider);
         // Counted like a /scan cache hit: once, when what it serves holds a billable verdict.
         meterScan(keyId, cached.verifications);
         fireWebhookEvent('scan.complete', delivered, requestOwner(request));
@@ -88,15 +101,21 @@ export async function deepRoutes(fastify: FastifyInstance): Promise<void> {
 
           const enriched = { ...result, evidenceLinks };
 
-          if (caller !== null) getScanCache().set(caller, text, `deep:${effectiveProvider}`, enriched as unknown as Record<string, unknown>);
+          // Billed before anything can serve it (the cache, the reply). A row that cannot be
+          // written throws: nothing is cached or sent (H9).
+          const scanId = `scan-${randomUUID()}`;
+          commitClaims(request, scanId, result, p);
+          // The entry keeps this scan id, so a cache hit bills under it (not again).
+          if (caller !== null) getScanCache().set(caller, text, `deep:${effectiveProvider}`, enriched as unknown as Record<string, unknown>, undefined, scanId);
           getAnalyticsStore().record(keyId, result.overallRisk as RiskLevel);
-          const delivered = issueScanId(enriched, request.keyId);
-          commitClaims(request, delivered.scanId, result, p);
+          const delivered = issueScanId(enriched, request.keyId, scanId);
           meterScan(keyId, result.verifications);
           fireWebhookEvent('scan.complete', delivered, requestOwner(request));
 
           return reply.status(200).send(withBilling(delivered));
         } catch (err) {
+          // Not a provider failure: no failover. No usage row, no result (503 ledger_unavailable).
+          if (isClaimLedgerUnavailable(err)) throw err;
           cb.recordFailure(p);
           lastError = err instanceof Error ? err.message : String(err);
         }
