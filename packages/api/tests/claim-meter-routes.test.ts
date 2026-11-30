@@ -1144,7 +1144,12 @@ describe('the payer is the one bound when the scan was admitted', () => {
   });
 });
 
-describe('voids: a full-scan result its owner can never see', () => {
+// The billing event (docs/billing-event.md): a claim is billed when its verdict is recorded,
+// and billing never depends on delivery. A full scan writes each claim's row before the
+// claim is shown, so every row is a recorded verdict: none is voided for not being fetched,
+// not at a restart, not at job_lost, not at expiry. The result is kept 7 days.
+// These replace the voids-on-unseen-result tests (a void keyed on delivery broke rule 2).
+describe('a full scan\'s recorded verdicts are never voided', () => {
   async function finishedJob(key: { key: string; id: string }, n: number, idem: string): Promise<string> {
     const est = await post('/scan/full/estimate', key.key, { text: sentences(n), provider: ENGINE_PROVIDER });
     expect(est.statusCode).toBe(200);
@@ -1152,6 +1157,8 @@ describe('voids: a full-scan result its owner can never see', () => {
     expect(start.statusCode).toBe(202);
     const jobId = start.json().jobId as string;
     await until(() => usage(key.id).used === n && usage(key.id).reserved === 0, 'the job to commit');
+    await until(() => getFullScanJobStore().lookup(jobId, key.id).kind === 'job'
+      && ['done', 'stopped'].includes((getFullScanJobStore().lookup(jobId, key.id) as { job: { status: string } }).job.status), 'the job to finish');
     return jobId;
   }
 
@@ -1162,53 +1169,23 @@ describe('voids: a full-scan result its owner can never see', () => {
   }
 
   const voidRows = () => ledgerRows().filter((r) => r.kind === 'void');
+  const jobLedger = (): Array<Record<string, unknown>> => readFileSync(process.env.FAULTLINE_FULL_JOBS_LEDGER as string, 'utf8')
+    .split('\n').filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>);
 
-  it('an unserved job read after a restart (resultAvailable false) writes voids once and used drops', async () => {
+  it('a job never polled, read after a restart (resultAvailable false), writes no void: its claims stay billed', async () => {
     const key = customer(100);
     const jobId = await finishedJob(key, 3, 'idem-void-0001');
     expect(ledgerRows().length).toBe(3);
     restart();
-    expect(usage(key.id).used).toBe(3);
     const after = await get(`/scan/full/${jobId}`, key.key);
     expect(after.statusCode).toBe(200);
     expect(after.json().resultAvailable).toBe(false);
-    const voids = voidRows();
-    expect(voids.length).toBe(3);
-    expect(voids.map((v) => v.voids)).toEqual(ledgerRows().filter((r) => r.kind === 'usage').map((r) => r.identifier));
-    expect(voids[0].identifier).toBe(`void:${voids[0].voids}`);
-    expect(usage(key.id).used).toBe(0);
-    // Once: a second read, and a read after another restart, write nothing more.
     await get(`/scan/full/${jobId}`, key.key);
-    restart();
-    await get(`/scan/full/${jobId}`, key.key);
-    expect(voidRows().length).toBe(3);
-    expect(usage(key.id).used).toBe(0);
-  });
-
-  it('a job whose result was served is never voided, across a restart', async () => {
-    const key = customer(100);
-    const jobId = await finishedJob(key, 2, 'idem-void-0002');
-    const served = await get(`/scan/full/${jobId}`, key.key);
-    expect(served.statusCode).toBe(200);
-    expect(served.json().progress.filter((p: { status: string }) => p.status === 'served').length).toBe(2);
-    restart();
-    const after = await get(`/scan/full/${jobId}`, key.key);
-    expect(after.json().resultAvailable).toBe(false);
     expect(voidRows()).toEqual([]);
-    expect(usage(key.id).used).toBe(2);
+    expect(usage(key.id).used).toBe(3);
   });
 
-  it('another key reading the job id voids nothing', async () => {
-    const key = customer(100);
-    const jobId = await finishedJob(key, 2, 'idem-void-0003');
-    restart();
-    const stranger = customer(100);
-    expect((await get(`/scan/full/${jobId}`, stranger.key)).statusCode).toBe(404);
-    expect(voidRows()).toEqual([]);
-    expect(usage(key.id).used).toBe(2);
-  });
-
-  it('job_lost for an unserved job (its terminal row never reached the disk) voids its committed rows', async () => {
+  it('job_lost (the terminal row never reached the disk) writes no void for the rows recorded before the loss', async () => {
     const key = customer(100);
     const est = await post('/scan/full/estimate', key.key, { text: sentences(2), provider: ENGINE_PROVIDER });
     let open!: () => void;
@@ -1222,28 +1199,62 @@ describe('voids: a full-scan result its owner can never see', () => {
     setFullScanLedgerAppendForTests(null);
     restart();
     const lost = await get(`/scan/full/${jobId}`, key.key);
-    expect(lost.statusCode).toBe(404);
-    expect(lost.json()).toEqual({ error: 'job_lost' });
-    expect(voidRows().length).toBe(2);
-    expect(usage(key.id).used).toBe(0);
+    expect([lost.statusCode, lost.json()]).toEqual([404, { error: 'job_lost' }]);
+    expect(voidRows()).toEqual([]);
+    expect(usage(key.id).used).toBe(2);
   });
 
-  it('with the meter off, polling an unserved job after a restart appends nothing and changes no counts', async () => {
+  it('a finished job\'s verdicts and result stay available for 7 days, then read job_expired, and nothing is voided', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-06-10T08:00:00Z'));
+      const key = customer(100);
+      const jobId = await finishedJob(key, 2, 'idem-keep-0001');
+      vi.setSystemTime(new Date('2026-06-17T07:59:00Z'));
+      const late = await get(`/scan/full/${jobId}`, key.key);
+      expect(late.statusCode).toBe(200);
+      expect(late.json().result.verifications).toEqual(expect.objectContaining({ c1: expect.anything(), c2: expect.anything() }));
+      expect(late.json().progress.filter((p: { status: string }) => p.status === 'served').length).toBe(2);
+      vi.setSystemTime(new Date('2026-06-17T08:01:00Z'));
+      getFullScanJobStore().prune();
+      expect((await get(`/scan/full/${jobId}`, key.key)).json()).toEqual({ error: 'job_expired' });
+      expect(voidRows()).toEqual([]);
+      expect(getClaimMeter().usageFor(key.id, '2026-06').used).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a poll writes no delivery mark: the job\'s ledger row is written once, at its end', async () => {
+    const key = customer(100);
+    const jobId = await finishedJob(key, 2, 'idem-mark-0001');
+    await get(`/scan/full/${jobId}`, key.key);
+    await get(`/scan/full/${jobId}`, key.key);
+    const rows = jobLedger().filter((r) => r.jobId === jobId);
+    expect(rows.length).toBe(1);
+    expect(rows[0]).not.toHaveProperty('resultServedAt');
+  });
+
+  it('another key reading the job id voids nothing', async () => {
+    const key = customer(100);
+    const jobId = await finishedJob(key, 2, 'idem-void-0003');
+    restart();
+    const stranger = customer(100);
+    expect((await get(`/scan/full/${jobId}`, stranger.key)).statusCode).toBe(404);
+    expect(voidRows()).toEqual([]);
+    expect(usage(key.id).used).toBe(2);
+  });
+
+  it('with the meter off, polling a job after a restart appends nothing and changes no counts', async () => {
     const key = customer(100);
     const jobId = await finishedJob(key, 3, 'idem-void-0005');
     const before = readFileSync(ledgerPath(), 'utf8');
-    expect(ledgerRows().length).toBe(3);
     restart();
     delete process.env.FAULTLINE_CLAIM_METER;
     const statusBefore = getClaimMeter().status();
-    const usedBefore = getClaimMeter().usageFor(key.id).used;
-    expect(usedBefore).toBe(3);
     const after = await get(`/scan/full/${jobId}`, key.key);
     expect(after.statusCode).toBe(200);
-    expect(after.json().resultAvailable).toBe(false);
     expect(readFileSync(ledgerPath(), 'utf8')).toBe(before);
-    expect(voidRows()).toEqual([]);
     expect(getClaimMeter().status()).toEqual(statusBefore);
-    expect(getClaimMeter().usageFor(key.id).used).toBe(usedBefore);
   });
 });

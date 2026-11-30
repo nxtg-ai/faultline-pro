@@ -22,8 +22,16 @@ import { isClaimLedgerUnavailable } from './claim-meter.js';
  * ESTIMATES live in memory for 30 minutes. They hold the extracted claims, so a
  * job verifies exactly what the user was priced for (no second extraction).
  *
- * JOBS live in memory while the process lives (24 h for a finished one). At most
- * FAULTLINE_FULL_MAX_RUNNING run at once; the rest wait FIFO as `queued`.
+ * JOBS live in memory while the process lives (7 days for a finished one, the
+ * replay window of docs/billing-event.md: the owner may fetch a recorded result
+ * again for 7 days). At most FAULTLINE_FULL_MAX_RUNNING run at once; the rest
+ * wait FIFO as `queued`.
+ *
+ * BILLING. Each claim's usage row is written as its verdict lands, before the
+ * verdict is stored (the job's onVerdict hook), so no poll, stop or result shows
+ * a billable verdict without a row. A recorded verdict is never voided: not when
+ * the owner never polled, not at a restart that lost the result, not at job_lost,
+ * not at expiry (billing never depends on delivery). There is nothing to sweep.
  *
  * THE LEDGER (append-only JSONL on the faultline_ledgers volume, like
  * provider-spend.ts) receives one row per terminal job, so a deploy between a job
@@ -48,8 +56,11 @@ type Tier = ManagedScanCostEvent['tier'];
 
 /** How long an estimate (and its extracted claims) is held. */
 export const ESTIMATE_TTL_MS = 30 * 60_000;
-/** How long a job id is answerable; older ids read as `410 job_expired`. */
-export const JOB_RETENTION_MS = 24 * 3_600_000;
+/**
+ * How long a job id is answerable, and a finished job's result kept in memory: the
+ * 7-day replay window (docs/billing-event.md rule 3). Older ids read as `410 job_expired`.
+ */
+export const JOB_RETENTION_MS = 7 * 24 * 3_600_000;
 /** The window of ledger rows kept in memory for the admin refund-rate report. */
 export const REFUND_WINDOW_DAYS = 7;
 /** A refund rate above this raises `fullScanRefunds.alert` (emma-soul condition 4). */
@@ -175,8 +186,6 @@ export interface FullScanJob {
   ledgerUnavailable?: boolean;
   /** True when the claim meter holds a reservation for this job (a metered key with the meter on). */
   metered?: boolean;
-  /** When a GET first returned this job's verdicts to its owner (see FullScanLedgerRow.resultServedAt). Metered jobs only. */
-  resultServedAt?: string;
 }
 
 /** One terminal job on disk. Counts and ids only (see the header). */
@@ -196,12 +205,6 @@ export interface FullScanLedgerRow {
   /** Unserved claims by reason. */
   reasons: Partial<Record<UnservedReason, number>>;
   unserved: UnservedClaim[];
-  /**
-   * When a GET first returned this job's verdicts to its owner. Written as a
-   * second copy of the terminal row (the ledger is append-only; the last row for
-   * a job wins on reload). A served result is never voided by the claim meter.
-   */
-  resultServedAt?: string;
 }
 
 /** A started job as a replayed POST /scan/full answers it (in memory or reloaded from the ledger). */
@@ -407,7 +410,6 @@ export function ledgerRowFor(job: FullScanJob & { status: TerminalStatus; finish
     verdicts: tally(servedVerdicts, (p) => p.verdict!.status),
     reasons: tally(view.unserved, (u) => u.reason) as Partial<Record<UnservedReason, number>>,
     unserved: view.unserved,
-    ...(job.resultServedAt !== undefined ? { resultServedAt: job.resultServedAt } : {}),
   };
 }
 
@@ -723,22 +725,6 @@ class FullScanJobStore {
     } catch {
       // A failing hook never changes the job's terminal status.
     }
-  }
-
-  /**
-   * Record that the owner was shown a metered job's verdicts, once. While the job is
-   * active the mark is held in memory and goes on its terminal row; after that
-   * a copy of the terminal row carrying the mark is appended.
-   */
-  markResultServed(job: FullScanJob, now: Date = new Date()): void {
-    // Only a metered job can be voided, so only it needs the mark: other jobs' ledger rows stay as they were.
-    if (job.metered !== true || job.resultServedAt !== undefined) return;
-    job.resultServedAt = now.toISOString();
-    if (!isTerminal(job.status)) return;
-    const row = this.ledgerRows.get(job.jobId);
-    if (!row) return;
-    const served = { ...row, resultServedAt: job.resultServedAt };
-    this.persist(served);
   }
 
   /**
