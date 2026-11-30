@@ -70,7 +70,11 @@ export function openReplay(describe: (request: FastifyRequest, caller: string) =
     if (caller === null) return;
     const entry = getReplayStore().open(keyId, replayKey(describe(request, caller)));
     request.replay = entry;
-    request.replayBilled = new Set(getClaimMeter().committedClaimIds(keyId, entry.scanId));
+    // A complete record was billed in full when it was recorded: every claim it re-sends was
+    // billed before, whatever scan id its row is under (a re-extracted fact may have its own, N3).
+    request.replayBilled = entry.result
+      ? new Set(Object.keys(entry.verifications))
+      : new Set(getClaimMeter().committedClaimIds(keyId, entry.scanId));
   };
 }
 

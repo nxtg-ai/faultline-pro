@@ -180,6 +180,12 @@ describe('a repeat is matched on the claim, not on the id its extraction gave it
     expect(usageRows(key.id).length).toBe(4);
     resetStores();
     expect(used(key.id)).toBe(4);
+    // A third: served from the complete record, and its billing says every claim was billed before.
+    const third = await postScan(key.key);
+    expect(third.headers['x-replay']).toBe('HIT');
+    expect(third.json().billing.billedClaims).toBe(0);
+    expect(alreadyBilled(third.json().billing)).toEqual(['c1', 'c2', 'c3', 'c4']);
+    expect(usageRows(key.id).length).toBe(4);
   });
 
   it('full scan: a re-estimate that shifts the ids bills the new fact once and none of the facts already billed', async () => {
