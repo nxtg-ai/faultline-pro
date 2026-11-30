@@ -65,7 +65,7 @@ vi.mock('../src/plugins/provider-entitlement.js', async (importOriginal) => ({
 
 import { buildServer } from '../src/server.js';
 import { getKeyStore, resetKeyStore } from '../src/store/keys.js';
-import { getClaimMeter, resetClaimMeter } from '../src/store/claim-meter.js';
+import { getClaimMeter, resetClaimMeter, setClaimMeterAppendForTests } from '../src/store/claim-meter.js';
 import { resetRateLimiter } from '../src/store/ratelimit.js';
 import { resetUsageMeter } from '../src/store/usage.js';
 import { resetCache } from '../src/store/cache.js';
@@ -109,6 +109,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  setClaimMeterAppendForTests(null);
   await app.close();
   for (const k of ENV_KEYS) {
     if (saved[k] === undefined) delete process.env[k];
@@ -228,5 +229,23 @@ describe('POST /scan: an entry stored while the meter was off', () => {
     expect([res.statusCode, res.json().error]).toEqual([402, 'claim_cap_reached']);
     expect(getClaimMeter().usageFor(key.id).used).toBe(7);
     expect(fixture.scanCalls).toBe(1);
+  });
+});
+
+describe.each(['/scan', '/scan/deep'] as const)('%s: nothing is cached for verdicts whose rows were not written', (path) => {
+  it('a fresh scan refused with 503 ledger_unavailable leaves no cache entry: the retry runs and is billed once', async () => {
+    const key = metered();
+    setClaimMeterAppendForTests(() => { throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' }); });
+    const refused = await app.inject({
+      method: 'POST', url: path,
+      headers: { 'x-api-key': key.key, 'content-type': 'application/json' },
+      payload: { text: TEXT, provider: 'openai' },
+    });
+    expect([refused.statusCode, refused.json()]).toEqual([503, { error: 'ledger_unavailable' }]);
+    setClaimMeterAppendForTests(null);
+    const retry = await post(path, key.key);
+    expect(retry.cache).toBe('MISS');
+    expect(fixture.scanCalls).toBe(2);
+    expect(getClaimMeter().usageFor(key.id).used).toBe(2);
   });
 });
