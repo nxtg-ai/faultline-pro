@@ -71,7 +71,20 @@ export function admitMonthlyScans(request: FastifyRequest, reply: FastifyReply, 
   return true;
 }
 
-/** The one-scan admission check, as a prehandler. */
+/**
+ * True when the request is answered from a complete record (docs/billing-event.md
+ * rule 3; openReplay, plugins/claim-meter.ts): no provider call, no new usage row,
+ * no scan counted. The gates that guard new verification work (this quota, the
+ * fleet spend cap, the claim reservation) let it through (N5). openReplay runs
+ * after auth, the consensus entitlement and the burst limiter, so the caller is
+ * authorized and was counted against the rate limit.
+ */
+export function servedFromRecord(request: FastifyRequest): boolean {
+  return (request as { replay?: { result?: unknown } }).replay?.result !== undefined;
+}
+
+/** The one-scan admission check, as a prehandler. A request served from its complete record passes. */
 export async function enforceMonthlyCap(request: FastifyRequest, reply: FastifyReply): Promise<void> {
+  if (servedFromRecord(request)) return;
   admitMonthlyScans(request, reply, 1);
 }

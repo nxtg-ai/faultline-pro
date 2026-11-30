@@ -35,6 +35,7 @@ import { rateLimitScan } from '../src/plugins/ratelimit.js';
 import { enforceConsensusEntitlement } from '../src/plugins/consensus-entitlement.js';
 import { validateConsensusVoters } from '../src/plugins/consensus-voters.js';
 import { limitFullScanEstimates } from '../src/routes/full-scan.js';
+import { openScanReplay } from '../src/routes/scan.js';
 
 const SRC = resolve(dirname(fileURLToPath(import.meta.url)), '../src');
 const ROUTES_DIR = join(SRC, 'routes');
@@ -124,6 +125,7 @@ const SAFE_BEFORE_GATE = new Map<unknown, string>([
   [enforceConsensusEntitlement, 'plan check for consensus'],
   [validateConsensusVoters, 'checks the requested voters against a fixed list'],
   [limitFullScanEstimates, 'per-key estimate throttle'],
+  [openScanReplay, 'reads the request\'s 7-day record (no provider call), so a complete record is served past the quota (N5)'],
 ]);
 
 /** Usage meter calls: a file that counts what it serves holds one of these. */

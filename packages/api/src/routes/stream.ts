@@ -18,11 +18,11 @@ import { resolveVerifyPolicy, withVerificationTier } from '../plugins/verify-cap
 import { isExtractionError } from '@nxtg/faultline/providers/extraction-error.js';
 import { extractionFailedBody } from '../lib/extraction-failure.js';
 import { randomUUID } from 'node:crypto';
-import { commitStreamedClaim, newlyBilled, openReplay, planVerifyCap, recordReplayResult, releaseClaims, replayAware, replayResume, reserveClaims } from '../plugins/claim-meter.js';
+import { commitStreamedClaim, newlyBilled, planVerifyCap, recordReplayResult, releaseClaims, replayAware, replayResume, reserveClaims } from '../plugins/claim-meter.js';
 import { isClaimCapReachedAtCommit, isClaimLedgerUnavailable } from '../store/claim-meter.js';
 import { billingFor } from '../lib/billing.js';
 import { getReplayStore } from '../store/replay.js';
-import { scanReplayRequest } from './scan.js';
+import { openScanReplay } from './scan.js';
 import type { Claim, VerificationResult } from '@nxtg/faultline/types.js';
 
 type ScanProvider = 'gemini' | 'openai' | 'claude' | 'perplexity' | 'mock';
@@ -273,7 +273,7 @@ export async function streamRoutes(fastify: FastifyInstance): Promise<void> {
     '/scan/stream',
     {
       config: { access: 'key' },
-      preHandler: [requireApiKey, rateLimitScan, enforceMonthlyCap, enforceProviderSpendCap, openReplay(scanReplayRequest), reserveClaims(replayAware(planVerifyCap))],
+      preHandler: [requireApiKey, rateLimitScan, openScanReplay, enforceMonthlyCap, enforceProviderSpendCap, reserveClaims(replayAware(planVerifyCap))],
       schema: {
         tags: ['Scan'],
         summary: 'Stream scan results via Server-Sent Events (progressive per-claim delivery)',
@@ -319,7 +319,7 @@ export async function streamRoutes(fastify: FastifyInstance): Promise<void> {
     '/scan/stream',
     {
       config: { access: 'key' },
-      preHandler: [requireApiKey, enforceConsensusEntitlement, validateConsensusVoters, rateLimitScan, enforceMonthlyCap, enforceProviderSpendCap, openReplay(scanReplayRequest), reserveClaims(replayAware(planVerifyCap))],
+      preHandler: [requireApiKey, enforceConsensusEntitlement, validateConsensusVoters, rateLimitScan, openScanReplay, enforceMonthlyCap, enforceProviderSpendCap, reserveClaims(replayAware(planVerifyCap))],
       schema: {
         tags: ['Scan'],
         summary: 'Stream scan results via SSE (POST — no URL length ceiling)',

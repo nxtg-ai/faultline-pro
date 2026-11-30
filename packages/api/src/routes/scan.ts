@@ -138,6 +138,14 @@ export function scanReplayRequest(request: FastifyRequest, caller: string): Repl
 }
 
 /**
+ * The record lookup of POST /scan and both streams (openReplay), as one function so a
+ * gate-order check can name it: it reads the request's record and calls no provider.
+ * It runs before the monthly scan quota and the spend cap, so a complete record is
+ * served past them (N5).
+ */
+export const openScanReplay = openReplay(scanReplayRequest);
+
+/**
  * A repeat of a recorded request inside the replay window (docs/billing-event.md
  * rule 3): the recorded result under the scan id it was billed under. No provider
  * call, no usage row, no scan counted, no webhook; its billing says every claim
@@ -169,7 +177,7 @@ export async function scanRoutes(fastify: FastifyInstance): Promise<void> {
     '/scan',
     {
       config: { access: 'owner' },
-      preHandler: [requireApiKey, enforceConsensusEntitlement, validateConsensusVoters, rateLimitScan, enforceMonthlyCap, enforceProviderSpendCap, openReplay(scanReplayRequest), reserveClaims(replayAware(scanVerifyCap))],
+      preHandler: [requireApiKey, enforceConsensusEntitlement, validateConsensusVoters, rateLimitScan, openScanReplay, enforceMonthlyCap, enforceProviderSpendCap, reserveClaims(replayAware(scanVerifyCap))],
       schema: { tags: ['Scan'], summary: 'Scan text for claim verification', body: BODY_SCHEMA },
     },
     async (request, reply) => {

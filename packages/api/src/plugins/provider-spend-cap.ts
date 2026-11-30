@@ -3,7 +3,7 @@ import { getProviderSpendStatus, isProviderSpendCapEnabled } from '../store/prov
 import type { ManagedScanCostEvent } from '../store/costs.js';
 import { isAdminKeyId, MEASUREMENT_KEY_ID } from './auth.js';
 import { isServerKeyId, resolveEntitledTier } from './consensus-entitlement.js';
-import { nextMonthResetEpoch } from './usage-cap.js';
+import { nextMonthResetEpoch, servedFromRecord } from './usage-cap.js';
 
 type Tier = ManagedScanCostEvent['tier'];
 
@@ -101,6 +101,8 @@ export function providerBudgetRefuses(tier: Tier | undefined): boolean {
  */
 export async function enforceProviderSpendCap(request: FastifyRequest, reply: FastifyReply): Promise<void> {
   if (!isProviderSpendCapEnabled()) return; // dormant — ledger on, gate inactive
+  // A complete record is served with no provider call, so it spends nothing (N5).
+  if (servedFromRecord(request)) return;
 
   // NO CALLER-SUPPLIED EXEMPTION. Every scan on this API spends OUR env-configured
   // provider keys (there is no BYOK path through it), so no caller-supplied

@@ -15,7 +15,7 @@ import type { Claim, VerificationResult } from '@nxtg/faultline/types.js';
 import { ENGINE_PROVIDER, ONE_SOURCE, placeholderProviderKey } from './helpers/engine-stand-in.js';
 import { buildServer } from '../src/server.js';
 import { getKeyStore, resetKeyStore } from '../src/store/keys.js';
-import { getClaimMeter, resetClaimMeter } from '../src/store/claim-meter.js';
+import { getClaimMeter, resetClaimMeter, setClaimMeterAppendForTests } from '../src/store/claim-meter.js';
 import { resetRateLimiter } from '../src/store/ratelimit.js';
 import { resetUsageMeter } from '../src/store/usage.js';
 import { resetCache } from '../src/store/cache.js';
@@ -315,5 +315,69 @@ describe('on a route that re-verifies, a repeat is free once per claim per key w
     await deep(a.key);
     expect((await deep(b.key)).json().billing.billedClaims).toBe(3);
     expect((await deep(b.key)).json().billing.billedClaims).toBe(0);
+  });
+});
+
+describe('a complete record is served before the gates that guard new work (N5)', () => {
+  const stream = (key: string) => app.inject({ method: 'POST', url: '/scan/stream', headers: headers(key), payload: { text: THREE, provider: ENGINE_PROVIDER } });
+  const events = (body: string) => body.split('\n\n').filter((f) => f.startsWith('data: ')).map((f) => JSON.parse(f.slice(6)) as Record<string, any>);
+
+  it('while the usage record cannot be written: the repeat is served from its record, and new work is still refused 503', async () => {
+    const key = customer();
+    expect((await postScan(key.key)).statusCode).toBe(200);
+    setClaimMeterAppendForTests(() => { throw new Error('no space left on device'); });
+    try {
+      // New work fails to record: 503, and admission closes.
+      expect((await postScan(key.key, 'A new checkable fact.')).statusCode).toBe(503);
+      Object.assign(control, { extractCalls: 0, verified: [] });
+      const again = await postScan(key.key);
+      expect(again.statusCode).toBe(200);
+      expect(again.headers['x-replay']).toBe('HIT');
+      expect(control.extractCalls).toBe(0);
+      const streamed = await stream(key.key);
+      expect(streamed.statusCode).toBe(200);
+      expect(events(streamed.body).filter((e) => e.type === 'claim_verified').length).toBe(3);
+      expect(events(streamed.body).find((e) => e.type === 'complete')?.replayed).toBe(true);
+      expect((await postScan(key.key, 'Another new checkable fact.')).statusCode).toBe(503);
+    } finally {
+      setClaimMeterAppendForTests(null);
+    }
+  });
+
+  it('a cap lowered below what was used: the repeat is served, new work is refused 402', async () => {
+    const key = customer();
+    expect((await postScan(key.key)).statusCode).toBe(200);
+    getKeyStore().update(key.id, { claimCap: 1 });
+    const again = await postScan(key.key);
+    expect([again.statusCode, again.headers['x-replay']]).toEqual([200, 'HIT']);
+    expect((await stream(key.key)).statusCode).toBe(200);
+    expect((await postScan(key.key, 'A new checkable fact.')).statusCode).toBe(402);
+  });
+
+  it('an exhausted monthly scan quota: the repeat is served, new work is refused 402', async () => {
+    const saved = [process.env.FAULTLINE_USAGE_CAP, process.env.FAULTLINE_CAP_FREE];
+    process.env.FAULTLINE_USAGE_CAP = 'on';
+    process.env.FAULTLINE_CAP_FREE = '1';
+    try {
+      const key = customer();
+      expect((await postScan(key.key)).statusCode).toBe(200);
+      const again = await postScan(key.key);
+      expect([again.statusCode, again.headers['x-replay']]).toEqual([200, 'HIT']);
+      expect((await stream(key.key)).statusCode).toBe(200);
+      const refused = await postScan(key.key, 'A new checkable fact.');
+      expect(refused.statusCode).toBe(402);
+    } finally {
+      if (saved[0] === undefined) delete process.env.FAULTLINE_USAGE_CAP; else process.env.FAULTLINE_USAGE_CAP = saved[0];
+      if (saved[1] === undefined) delete process.env.FAULTLINE_CAP_FREE; else process.env.FAULTLINE_CAP_FREE = saved[1];
+    }
+  });
+
+  it('a partly recorded request still passes every gate: it needs new verification', async () => {
+    const key = customer();
+    expect((await postScan(key.key)).statusCode).toBe(200);
+    getKeyStore().update(key.id, { claimCap: 1 });
+    // Same text, a different verify cap: a different request with no record, so it is new work.
+    const other = await app.inject({ method: 'POST', url: '/scan', headers: headers(key.key), payload: { text: THREE, provider: ENGINE_PROVIDER, maxClaims: 2 } });
+    expect(other.statusCode).toBe(402);
   });
 });

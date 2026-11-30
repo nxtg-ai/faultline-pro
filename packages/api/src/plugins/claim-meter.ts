@@ -177,6 +177,9 @@ export function isRecordedRepeat(request: FastifyRequest, inputs: RequestInputs 
  */
 export function reserveClaims(max: MaxClaims, inputs?: RequestInputs): preHandlerAsyncHookHandler {
   return async function reserveClaimsHook(request: FastifyRequest, reply: FastifyReply): Promise<void> {
+    // A complete record is served without a new verdict or row: no reservation, so neither the
+    // ledger fence nor the claim cap refuses it (N5). Anything that needs a new verify reserves.
+    if (request.replay?.result) return;
     const outcome = reserveClaimsFor(request.keyId, max(request), new Date(), { repeat: isRecordedRepeat(request, inputs) });
     if (outcome.ok === false) {
       refuse(reply, outcome);
