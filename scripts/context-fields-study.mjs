@@ -219,6 +219,8 @@ export async function runCase(engine, caseRow, runIndex, { arm, grounding = 'par
   row.abstained = judged.length === 0 || judged.every((m) => m.notCheckable);
   row.abstainReason = judged.length === 0 ? 'no_mapped_fact_claim' : (row.abstained ? 'not_checkable' : null);
   row.judgeFallbackUsed = judged.some((m) => m.judgeFallback);
+  // A judge call that did not run reads 'unverified' with apiError: it is not a verdict, so score such a run as not run.
+  row.judgeApiError = judged.some((m) => m.apiError);
   return row;
 }
 

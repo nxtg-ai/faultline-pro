@@ -228,6 +228,7 @@ describe('context-fields-study.mjs', () => {
     expect(row.matched[2]).toMatchObject({ type: 'opinion', judged: false });
     expect(row.extraction).toMatchObject({ coverageRechecks: 1, claimsCount: 4, models: ['extract-model'], fallbackModel: null });
     expect(row.judgeFallbackUsed).toBe(true);
+    expect(row.judgeApiError).toBe(false);
     expect(row.abstained).toBe(false);
   });
 
@@ -278,6 +279,69 @@ describe('context-fields-study.mjs', () => {
     }
     expect(log.join('\n')).toContain('PARALLEL_API_KEY');
     expect(log.join('\n')).not.toContain('secret-gemini-value-123');
+  });
+
+  it('the study path itself: Gemini extraction with context, the Parallel search through the cache, the Gemini judge (fetch stubbed)', async () => {
+    const cacheDir = mkdtempSync(path.join(tmpdir(), 'ctx-study-cache-'));
+    const saved = { g: process.env.GEMINI_API_KEY, p: process.env.PARALLEL_API_KEY, c: process.env.FAULTLINE_RETRIEVAL_CACHE_DIR, m: process.env.FAULTLINE_PARALLEL_MODE };
+    process.env.GEMINI_API_KEY = 'dummy-gemini';
+    process.env.PARALLEL_API_KEY = 'dummy-parallel';
+    process.env.FAULTLINE_RETRIEVAL_CACHE_DIR = cacheDir;
+    delete process.env.FAULTLINE_PARALLEL_MODE;
+    const extraction = JSON.stringify([
+      { id: 'c1', text: 'The coastal councils cut their maintenance budgets.', type: 'fact', importance: 3 },
+      // subject is in the paragraph and kept; time is in the claim text (kept, not searched); scope is invented (dropped).
+      { id: 'c2', text: CASE.sentence, type: 'fact', importance: 4, context: { subject: 'The coastal councils', time: 'in 2025', scope: 'among inland towns' } },
+      { id: 'c3', text: 'Residents noticed more potholes.', type: 'fact', importance: 2 },
+    ]);
+    const seen: Array<{ url: string; body: string }> = [];
+    const realFetch = globalThis.fetch;
+    const json = (payload: unknown) => new Response(JSON.stringify(payload), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    globalThis.fetch = (async (input: any, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : String(input?.url ?? input);
+      const body = typeof init?.body === 'string' ? init.body : '';
+      seen.push({ url, body });
+      if (url.startsWith('https://api.parallel.ai/')) return json({ search_id: 's', results: [{ url: 'https://councils.example/budget', title: 'Budget', excerpts: ['Road repair spend fell 12% in 2025.'] }] });
+      const text = body.includes('decompose') ? extraction : '{"status":"supported","sourcesAddressClaim":true,"explanation":"ok"}';
+      return json({ candidates: [{ content: { role: 'model', parts: [{ text }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1 } });
+    }) as typeof fetch;
+    try {
+      const engine = await st.loadStudyEngine(REPO_ROOT);
+      const row: any = await st.runCase(engine, CASE, 0, { arm: 'c', provider: 'gemini', grounding: 'parallel' });
+      expect(row.retriever).toBe('CachedParallelSearchRetriever');
+      expect(row.extraction).toMatchObject({ ok: true, extractedCount: 3, claimsCount: 3, coverageRechecks: 0, fallbackModel: null });
+      expect(row.matched).toHaveLength(1);
+      expect(row.matched[0]).toMatchObject({
+        id: 'c2', context: { subject: 'The coastal councils', time: 'in 2025' }, status: 'supported',
+        sourceHosts: ['councils.example'], judgeModel: engine.judgeModel, judgeFallback: false, apiError: false,
+      });
+      expect(row.abstained).toBe(false);
+
+      const parallel = seen.filter((r) => r.url.startsWith('https://api.parallel.ai/'));
+      expect(parallel).toHaveLength(1);
+      const search = JSON.parse(parallel[0].body);
+      expect(search.objective).toContain('(context from the text it was taken from: The coastal councils)');
+      expect(search.search_queries[search.search_queries.length - 1]).toBe('coastal councils');
+      const judge = seen.filter((r) => !r.url.startsWith('https://api.parallel.ai/') && !r.body.includes('decompose'));
+      expect(judge).toHaveLength(1);
+      const prompt = JSON.parse(judge[0].body).contents[0].parts[0].text as string;
+      expect(prompt).toContain('CONTEXT RULE');
+      expect(prompt).toContain('- Subject: The coastal councils');
+      expect(prompt).toContain('- Time: in 2025');
+      expect(prompt).not.toContain('among inland towns');
+
+      // The one cache file is the context-keyed one, never the claim-text key.
+      const { CachedParallelSearchRetriever } = await import('../providers/parallel_search_cache');
+      const r = new CachedParallelSearchRetriever('k', { dir: cacheDir, mode: 'read' }, { mode: 'advanced' });
+      const { readdirSync } = await import('node:fs');
+      expect(readdirSync(cacheDir)).toEqual([path.basename(r.cacheFile(CASE.sentence, 'The coastal councils'))]);
+    } finally {
+      globalThis.fetch = realFetch;
+      for (const [k, v] of [['GEMINI_API_KEY', saved.g], ['PARALLEL_API_KEY', saved.p], ['FAULTLINE_RETRIEVAL_CACHE_DIR', saved.c], ['FAULTLINE_PARALLEL_MODE', saved.m]] as const) {
+        if (v === undefined) delete process.env[k]; else process.env[k] = v;
+      }
+      rmSync(cacheDir, { recursive: true, force: true });
+    }
   });
 
   it('main(): runs the cases file end to end on the mock provider', async () => {

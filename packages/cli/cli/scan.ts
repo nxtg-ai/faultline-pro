@@ -422,16 +422,16 @@ function paragraphSpans(text: string): Array<{ start: number; end: number; text:
 }
 
 /**
- * The paragraph a claim was taken from, or undefined when it cannot be told.
- * With one paragraph in the input, that paragraph. Otherwise the one paragraph
- * that holds every sentence the claim relates to (sentenceIndexesOfClaim); a
- * claim related to no sentence, to sentences in two paragraphs, or only to a
- * sentence that runs across a blank line has no paragraph.
+ * The paragraph a claim was taken from, or undefined when it cannot be told:
+ * the one paragraph that holds every sentence the claim relates to
+ * (sentenceIndexesOfClaim). A claim related to no sentence (one the model
+ * rewrote in its first words), to sentences in two paragraphs, or only to a
+ * sentence that runs across a blank line has no paragraph, even when the input
+ * is a single paragraph.
  */
 export function claimParagraph(text: string, claimText: string): string | undefined {
   const paragraphs = paragraphSpans(text);
   if (paragraphs.length === 0) return undefined;
-  if (paragraphs.length === 1) return paragraphs[0].text;
   const sentences = splitSentences(text);
   // Each sentence is a trimmed slice of the text, in order, so it is found from a moving cursor.
   let cursor = 0;
