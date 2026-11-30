@@ -289,16 +289,19 @@ function commitJobVerdict(reservation: ClaimReservation, job: FullScanJob, index
 }
 
 /**
- * Voids for a result its owner can never see. Called when the owner is
- * answered `resultAvailable: false` (the verdicts were lost with the process)
- * or `job_lost`. Unless the job's result was served first, every usage row the
- * owner committed for the job is cancelled, once (a void identifier already
- * recorded is skipped). A failed job commits nothing, so it has nothing to void.
- * With the meter off nothing is appended to the usage record, voids included.
+ * Voids for verdicts their owner can never see. Called when the owner is
+ * answered `resultAvailable: false` for a job reloaded after a restart (the
+ * verdicts were lost with the process) or `job_lost`. Every usage row the owner
+ * committed for the job is cancelled, once (a void identifier already recorded
+ * is skipped), except a claim a poll or stop returned to the owner (`served`,
+ * the job's served marks): a served claim is never voided. `'all'` is a ledger
+ * row written before served marks whose result was served: nothing is voided.
+ * A failed job commits nothing, so it has nothing to void. With the meter off
+ * nothing is appended to the usage record, voids included.
  */
-function voidUnseenResult(jobId: string, keyId: string, served: boolean): void {
-  if (served || !isClaimMeterEnabled()) return;
-  getClaimMeter().voidScan(keyId, jobRecordScanId(jobId));
+function voidUnseenResult(jobId: string, keyId: string, served: ReadonlySet<string> | 'all'): void {
+  if (served === 'all' || !isClaimMeterEnabled()) return;
+  getClaimMeter().voidScan(keyId, jobRecordScanId(jobId), new Date(), served);
 }
 
 // ── Routes ──────────────────────────────────────────────────────────────────
@@ -329,12 +332,12 @@ function sendLookup(reply: FastifyReply, jobId: string, keyId: string, stop: boo
   const store = getFullScanJobStore();
   const found = store.lookup(jobId, keyId);
   if (found.kind === 'error') {
-    if (found.error === 'job_lost') voidUnseenResult(jobId, keyId, false);
+    if (found.error === 'job_lost') voidUnseenResult(jobId, keyId, store.servedClaimIds(jobId, keyId));
     return reply.status(found.statusCode).send({ error: found.error });
   }
   if (found.kind === 'row') {
     const view = describeLedgerRow(found.row);
-    voidUnseenResult(jobId, keyId, found.row.resultServedAt !== undefined);
+    voidUnseenResult(jobId, keyId, found.row.resultServedAt !== undefined ? 'all' : store.servedClaimIds(jobId, keyId));
     if (rowRecordedNothing(found.row)) return reply.status(503).send({ error: 'ledger_unavailable', job: view });
     return reply.status(200).send(view);
   }
@@ -342,8 +345,12 @@ function sendLookup(reply: FastifyReply, jobId: string, keyId: string, stop: boo
   const view = describeJob(found.job);
   // No verdict could be recorded (the first usage row failed): nothing to serve.
   if (recordedNothing(found.job)) return reply.status(503).send({ error: 'ledger_unavailable', job: view });
-  // The owner now holds verdicts: the job's result counts as served, so it is never voided.
-  if (view.progress.some((p) => p.status === 'served')) store.markResultServed(found.job);
+  // The committed verdicts in this answer are recorded as served before it is sent, so a
+  // restart never voids them. A mark that cannot be written fails closed: no verdict is returned.
+  const served = view.progress.filter((p) => p.status === 'served').map((p) => p.claimId);
+  if (served.length > 0 && !store.markClaimsServed(found.job, served)) {
+    return reply.status(503).send({ error: 'ledger_unavailable' });
+  }
   return reply.status(200).send(view);
 }
 

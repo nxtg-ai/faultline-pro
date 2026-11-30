@@ -36,6 +36,12 @@ import { isClaimLedgerUnavailable } from './claim-meter.js';
  * Google's grounding terms forbid caching grounded output), and NO user-ref (it
  * lives in memory only while a job is active, to enforce one job per user).
  *
+ * The ledger also receives SERVED MARKS: when a poll or stop returns a metered
+ * job's committed verdicts to its owner, the claim ids returned are appended
+ * (`kind: 'served'`, job id, key id, claim ids, time) before the response is
+ * sent. A restart keeps them, so a job that reads job_lost, or a finished job
+ * whose result is gone, voids only the claims its owner was never shown.
+ *
  * Units: a fact claim is SERVED when its verdict is billable (isBillableVerdict:
  * supported, contradicted or mixed, with at least one source, a retriever the
  * engine bound, and no apiError). It is unserved when the provider failed after
@@ -176,8 +182,6 @@ export interface FullScanJob {
   ledgerUnavailable?: boolean;
   /** True when the claim meter holds a reservation for this job (a metered key with the meter on). */
   metered?: boolean;
-  /** When a GET first returned this job's verdicts to its owner (see FullScanLedgerRow.resultServedAt). Metered jobs only. */
-  resultServedAt?: string;
 }
 
 /** One terminal job on disk. Counts and ids only (see the header). */
@@ -198,11 +202,23 @@ export interface FullScanLedgerRow {
   reasons: Partial<Record<UnservedReason, number>>;
   unserved: UnservedClaim[];
   /**
-   * When a GET first returned this job's verdicts to its owner. Written as a
-   * second copy of the terminal row (the ledger is append-only; the last row for
-   * a job wins on reload). A served result is never voided by the claim meter.
+   * Rows written before served marks (FullScanServedRow) only: when a GET first
+   * returned this job's verdicts to its owner. Such a job is never voided. No
+   * row is written with it now; served claims are recorded as served marks.
    */
   resultServedAt?: string;
+}
+
+/**
+ * A served mark: these committed claims of a metered job were returned to its
+ * owner by a poll or stop. Appended before that response is sent. Claim ids only.
+ */
+export interface FullScanServedRow {
+  kind: 'served';
+  jobId: string;
+  keyId: string;
+  claimIds: string[];
+  servedAt: string;
 }
 
 /** A started job as a replayed POST /scan/full answers it (in memory or reloaded from the ledger). */
@@ -429,13 +445,24 @@ export function ledgerRowFor(job: FullScanJob & { status: TerminalStatus; finish
     verdicts: tally(servedVerdicts, (p) => p.verdict!.status),
     reasons: tally(view.unserved, (u) => u.reason) as Partial<Record<UnservedReason, number>>,
     unserved: view.unserved,
-    ...(job.resultServedAt !== undefined ? { resultServedAt: job.resultServedAt } : {}),
   };
+}
+
+function parseServedRow(line: string): FullScanServedRow | null {
+  try {
+    const row = JSON.parse(line) as Partial<FullScanServedRow>;
+    const valid = row.kind === 'served' && typeof row.jobId === 'string' && typeof row.keyId === 'string'
+      && Array.isArray(row.claimIds) && row.claimIds.every((id) => typeof id === 'string');
+    return valid ? (row as FullScanServedRow) : null;
+  } catch {
+    return null;
+  }
 }
 
 function parseLedgerRow(line: string): FullScanLedgerRow | null {
   try {
-    const row = JSON.parse(line) as Partial<FullScanLedgerRow>;
+    const row = JSON.parse(line) as Partial<FullScanLedgerRow> & { kind?: unknown };
+    if (row.kind !== undefined) return null;
     const valid = typeof row.jobId === 'string' && typeof row.keyId === 'string'
       && (row.status === 'done' || row.status === 'stopped' || row.status === 'failed')
       && typeof row.finishedAt === 'string' && Array.isArray(row.unserved)
@@ -563,6 +590,8 @@ class FullScanJobStore {
   private activeByUser = new Map<string, string>();
   /** Terminal rows from the ledger (last REFUND_WINDOW_DAYS) plus this process's. */
   private ledgerRows = new Map<string, FullScanLedgerRow>();
+  /** (keyId, jobId) → claim ids whose verdicts were returned to the owner (served marks on disk). */
+  private served = new Map<string, Set<string>>();
   private writeFailures = 0;
   private lastPrune = 0;
   private pruneTimer: ReturnType<typeof setInterval> | null = null;
@@ -756,19 +785,30 @@ class FullScanJobStore {
   }
 
   /**
-   * Record that the owner was shown a metered job's verdicts, once. While the job is
-   * active the mark is held in memory and goes on its terminal row; after that
-   * a copy of the terminal row carrying the mark is appended.
+   * Record, durably, that these committed claims of a metered job are being
+   * returned to its owner. Call before the response is sent: only claim ids not
+   * already marked are appended, as one served mark. Returns false when the mark
+   * could not be written (the caller must not return the verdicts). Only a
+   * metered job can be voided, so another job needs no mark and returns true.
    */
-  markResultServed(job: FullScanJob, now: Date = new Date()): void {
-    // Only a metered job can be voided, so only it needs the mark: other jobs' ledger rows stay as they were.
-    if (job.metered !== true || job.resultServedAt !== undefined) return;
-    job.resultServedAt = now.toISOString();
-    if (!isTerminal(job.status)) return;
-    const row = this.ledgerRows.get(job.jobId);
-    if (!row) return;
-    const served = { ...row, resultServedAt: job.resultServedAt };
-    this.persist(served);
+  markClaimsServed(job: FullScanJob, claimIds: string[], now: Date = new Date()): boolean {
+    if (job.metered !== true) return true;
+    const key = scopeKey(job.keyId, job.jobId);
+    const marked = this.served.get(key) ?? new Set<string>();
+    const fresh = [...new Set(claimIds)].filter((id) => !marked.has(id));
+    if (fresh.length === 0) return true;
+    const row: FullScanServedRow = { kind: 'served', jobId: job.jobId, keyId: job.keyId, claimIds: fresh, servedAt: now.toISOString() };
+    // Led by a newline: a mark that reports success parses after a restart whatever precedes
+    // it (a failed attempt's fragment, retried here, or an earlier append's). Blank lines are skipped.
+    if (!this.append('\n' + JSON.stringify(row) + '\n')) return false;
+    for (const id of fresh) marked.add(id);
+    this.served.set(key, marked);
+    return true;
+  }
+
+  /** The claim ids of `keyId`'s job `jobId` that a poll or stop returned to the owner (from served marks). */
+  servedClaimIds(jobId: string, keyId: string): ReadonlySet<string> {
+    return this.served.get(scopeKey(keyId, jobId)) ?? new Set<string>();
   }
 
   /**
@@ -799,12 +839,17 @@ class FullScanJobStore {
    */
   private persist(row: FullScanLedgerRow): boolean {
     this.ledgerRows.set(row.jobId, row);
+    return this.append(JSON.stringify(row) + '\n');
+  }
+
+  /** Append one line, retrying once. A failure is counted and opens the breaker. */
+  private append(line: string): boolean {
     const path = fullScanLedgerPath();
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const dir = dirname(path);
         if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-        appendLedger(path, JSON.stringify(row) + '\n');
+        appendLedger(path, line);
         return true;
       } catch {
         // retry once, then count it
@@ -833,11 +878,26 @@ class FullScanJobStore {
     const horizon = now - REFUND_WINDOW_DAYS * 86_400_000;
     for (const line of raw.split('\n')) {
       if (line.trim() === '') continue;
+      const mark = parseServedRow(line);
+      if (mark) {
+        this.hydrateServed(mark, now);
+        continue;
+      }
       const row = parseLedgerRow(line);
       if (!row || Date.parse(row.finishedAt) < horizon) continue;
       this.ledgerRows.set(row.jobId, row);
       this.indexReplay(row, now);
     }
+  }
+
+  /** Keep a reloaded served mark while its job id is answerable. */
+  private hydrateServed(mark: FullScanServedRow, now: number): void {
+    const createdAt = jobIdCreatedAt(mark.jobId, now);
+    if (createdAt === null || now - createdAt > JOB_RETENTION_MS) return;
+    const key = scopeKey(mark.keyId, mark.jobId);
+    const marked = this.served.get(key) ?? new Set<string>();
+    for (const id of mark.claimIds) marked.add(id);
+    this.served.set(key, marked);
   }
 
   /** Map a reloaded row's (key, Idempotency-Key) to its job while the job id is answerable. */
@@ -926,6 +986,10 @@ class FullScanJobStore {
     for (const [key, jobId] of [...this.idempotency]) {
       const createdAt = jobIdCreatedAt(jobId, now);
       if (createdAt === null || now - createdAt > JOB_RETENTION_MS) this.idempotency.delete(key);
+    }
+    for (const key of [...this.served.keys()]) {
+      const createdAt = jobIdCreatedAt(key.slice(key.lastIndexOf('\u0000') + 1), now);
+      if (createdAt === null || now - createdAt > JOB_RETENTION_MS) this.served.delete(key);
     }
     const horizon = now - REFUND_WINDOW_DAYS * 86_400_000;
     for (const row of [...this.ledgerRows.values()]) {

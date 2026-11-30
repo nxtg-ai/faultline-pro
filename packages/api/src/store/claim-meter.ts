@@ -853,16 +853,18 @@ export class ClaimMeter {
 
   /**
    * Cancel every usage row `keyId` committed under `scanId`, once: a void
-   * identifier already recorded is skipped. Each void row copies the usage
-   * row's customer, claim, verdict and provider. Returns how many voids were written.
+   * identifier already recorded is skipped, and so is a row whose claimId is in
+   * `keep` (a claim whose verdict was served is never voided). Each void row
+   * copies the usage row's customer, claim, verdict and provider. Returns how
+   * many voids were written.
    */
-  voidScan(keyId: string, scanId: string, now: Date = new Date()): number {
+  voidScan(keyId: string, scanId: string, now: Date = new Date(), keep: ReadonlySet<string> = new Set()): number {
     this.ensureHydrated();
     let written = 0;
     for (const usageId of this.usageByScan.get(usageKey(keyId, scanId)) ?? []) {
       const usage = this.byIdentifier.get(usageId);
       const identifier = voidIdentifier(usageId);
-      if (!usage || this.byIdentifier.has(identifier)) continue;
+      if (!usage || this.byIdentifier.has(identifier) || keep.has(usage.claimId)) continue;
       const ok = this.appendRows([{
         ts: now.toISOString(),
         period: currentMonth(now),

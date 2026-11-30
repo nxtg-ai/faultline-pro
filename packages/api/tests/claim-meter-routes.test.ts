@@ -7,7 +7,7 @@
 // calls, return chosen verdicts, fail extraction, or hold verifies in flight.
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
-import { mkdtempSync, readFileSync, rmSync, existsSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
@@ -15,7 +15,7 @@ import type { Claim, VerificationResult } from '@nxtg/faultline/types.js';
 import { ENGINE_PROVIDER, ONE_SOURCE, placeholderProviderKey } from './helpers/engine-stand-in.js';
 import { buildServer } from '../src/server.js';
 import { getKeyStore, resetKeyStore, type KeyScope } from '../src/store/keys.js';
-import { getClaimMeter, resetClaimMeter, type UsageRecord } from '../src/store/claim-meter.js';
+import { getClaimMeter, resetClaimMeter, setClaimMeterAppendForTests, type UsageRecord } from '../src/store/claim-meter.js';
 import { jobRecordScanId } from '../src/lib/claim-meter.js';
 import { resetRateLimiter } from '../src/store/ratelimit.js';
 import { resetUsageMeter } from '../src/store/usage.js';
@@ -24,7 +24,7 @@ import { cacheCaller } from '../src/lib/cache-caller.js';
 import { resolveVerifyPolicy } from '../src/plugins/verify-cap.js';
 import { resetProviderSpendLedger } from '../src/store/provider-spend.js';
 import { resetCircuitBreaker } from '../src/store/circuit-breaker.js';
-import { describeJob, getFullScanJobStore, resetFullScanJobStore, setFullScanLedgerAppendForTests } from '../src/store/full-scan-jobs.js';
+import { describeJob, getFullScanJobStore, resetFullScanJobStore, setFullScanLedgerAppendForTests, type FullScanJob } from '../src/store/full-scan-jobs.js';
 import { resetFullScanEstimateLimiter } from '../src/routes/full-scan.js';
 import { getJobScheduler, getJobStore, resetJobStore, resetJobScheduler } from '../src/store/jobs.js';
 import { getScanQueue, resetScanQueue } from '../src/store/scan-queue.js';
@@ -49,6 +49,8 @@ const control = {
   verdicts: {} as Record<string, Verdict>,
   /** While set, every verify waits on it. */
   gate: null as Promise<void> | null,
+  /** Per claim id: that claim's verify waits on its gate. */
+  claimGates: {} as Record<string, Promise<void>>,
   /** While set, extraction rewrites "hours" as "days", so each sentence gets a coverage re-check. */
   rewriteHours: false,
 };
@@ -67,6 +69,7 @@ vi.mock('@nxtg/faultline/providers/registry.js', async (importOriginal) => {
     verifyClaim: async (claim: Claim): Promise<VerificationResult> => {
       control.verifyCalls += 1;
       if (control.gate) await control.gate;
+      if (control.claimGates[claim.id]) await control.claimGates[claim.id];
       return { claimId: claim.id, status: 'supported', explanation: 'ok', sources: ONE_SOURCE, ...control.verdicts[claim.id] } as VerificationResult;
     },
     generateCritiqueAndPrompt: async () => ({ critique: '', improvedPrompt: '' }),
@@ -96,7 +99,7 @@ beforeEach(async () => {
   process.env.FAULTLINE_PROVIDER_SPEND_LEDGER = join(dir, 'provider-spend.jsonl');
   process.env.FAULTLINE_FULL_JOBS_LEDGER = join(dir, 'full-scan-jobs.jsonl');
   process.env.FAULTLINE_GROUNDING_LEDGER = join(dir, 'grounding.jsonl');
-  Object.assign(control, { extractCalls: 0, verifyCalls: 0, extractFails: false, verdicts: {}, gate: null });
+  Object.assign(control, { extractCalls: 0, verifyCalls: 0, extractFails: false, verdicts: {}, gate: null, claimGates: {} });
   resetClaimMeter();
   resetKeyStore();
   resetRateLimiter();
@@ -1391,6 +1394,161 @@ describe('voids: a full-scan result its owner can never see', () => {
     expect(lost.json()).toEqual({ error: 'job_lost' });
     expect(voidRows().length).toBe(2);
     expect(usage(key.id).used).toBe(0);
+  });
+
+  // H1: served marks. A poll that returns a committed verdict to its owner records that
+  // claim as served in the job ledger, durably, before the response is sent. A restart
+  // then voids only the claims the owner was never shown.
+  describe('served marks (H1)', () => {
+    /** A gate per claim: its verify waits until the gate is opened. */
+    function gate(claimId: string): () => void {
+      let open!: () => void;
+      control.claimGates[claimId] = new Promise<void>((resolve) => { open = resolve; });
+      return open;
+    }
+
+    async function startJob(key: { key: string; id: string }, n: number, idem: string): Promise<string> {
+      const est = await post('/scan/full/estimate', key.key, { text: sentences(n), provider: ENGINE_PROVIDER });
+      expect(est.statusCode).toBe(200);
+      const res = await post('/scan/full', key.key, { estimateId: est.json().estimateId }, { 'idempotency-key': idem });
+      expect(res.statusCode).toBe(202);
+      return res.json().jobId as string;
+    }
+
+    const shown = (body: { progress?: Array<{ claimId: string; verdict?: unknown }> }) =>
+      (body.progress ?? []).filter((p) => p.verdict !== undefined).map((p) => p.claimId);
+    const voidedClaims = () => voidRows().map((r) => r.claimId).sort();
+    /** The job object of the process before a restart. */
+    function runningJob(jobId: string, keyId: string): FullScanJob {
+      const found = getFullScanJobStore().lookup(jobId, keyId);
+      if (found.kind !== 'job') throw new Error(`job ${jobId} is not in memory`);
+      return found.job;
+    }
+    /** The old process's job, held in flight, finishes once the test has asserted: wait for it, so it writes nothing into a later test. */
+    async function settle(job: FullScanJob, ...opens: Array<() => void>): Promise<void> {
+      for (const open of opens) open();
+      await until(() => job.status === 'done' || job.status === 'stopped' || job.status === 'failed', 'the old process\'s job to finish');
+    }
+
+    it('claim A served in progress, claim B\'s append fails part-way, restart before the terminal row: job_lost voids nothing served', async () => {
+      const key = customer(100);
+      const openB = gate('c2');
+      const openC = gate('c3');
+      const jobId = await startJob(key, 3, 'idem-served-0001');
+      await until(() => usage(key.id).used === 1, 'claim A to commit');
+      const seen = await get(`/scan/full/${jobId}`, key.key);
+      expect(seen.statusCode).toBe(200);
+      expect(seen.json().status).toBe('running');
+      expect(shown(seen.json())).toEqual(['c1']);
+      // Claim B's append writes a prefix and throws: the job stops recording and aborts.
+      setClaimMeterAppendForTests((path, data) => {
+        appendFileSync(path, data.slice(0, Math.floor(data.length / 2)));
+        throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+      });
+      openB();
+      await until(() => {
+        const found = getFullScanJobStore().lookup(jobId, key.id);
+        return found.kind === 'job' && found.job.ledgerUnavailable === true;
+      }, 'claim B\'s append to fail');
+      setClaimMeterAppendForTests(null);
+      const job = runningJob(jobId, key.id);
+      // Claim C is still in flight, so the job has no terminal row: the restart loses it.
+      restart();
+      const lost = await get(`/scan/full/${jobId}`, key.key);
+      expect([lost.statusCode, lost.json()]).toEqual([404, { error: 'job_lost' }]);
+      expect(ledgerRows().filter((r) => r.kind === 'usage').map((r) => r.claimId)).toEqual(['c1']);
+      expect(voidRows()).toEqual([]);
+      expect(usage(key.id).used).toBe(1);
+      // A second read, and another restart, void nothing either.
+      restart();
+      await get(`/scan/full/${jobId}`, key.key);
+      expect(voidRows()).toEqual([]);
+      expect(usage(key.id).used).toBe(1);
+      await settle(job, openC);
+    });
+
+    it('job_lost voids only the committed claims the owner was never shown', async () => {
+      const key = customer(100);
+      const openB = gate('c2');
+      const openC = gate('c3');
+      const jobId = await startJob(key, 3, 'idem-served-0002');
+      await until(() => usage(key.id).used === 1, 'claim A to commit');
+      expect(shown((await get(`/scan/full/${jobId}`, key.key)).json())).toEqual(['c1']);
+      // Claim B commits, but no poll shows it before the restart.
+      openB();
+      await until(() => usage(key.id).used === 2, 'claim B to commit');
+      const job = runningJob(jobId, key.id);
+      restart();
+      const lost = await get(`/scan/full/${jobId}`, key.key);
+      expect(lost.json()).toEqual({ error: 'job_lost' });
+      expect(voidedClaims()).toEqual(['c2']);
+      expect(usage(key.id).used).toBe(1);
+      await settle(job, openC);
+    });
+
+    it('a finished job read after a restart voids only the claims no poll showed', async () => {
+      const key = customer(100);
+      const openB = gate('c2');
+      const jobId = await startJob(key, 3, 'idem-served-0003');
+      await until(() => usage(key.id).used === 2, 'claims A and C to commit');
+      // Claims A and C are shown while B is still in flight.
+      expect(shown((await get(`/scan/full/${jobId}`, key.key)).json()).sort()).toEqual(['c1', 'c3']);
+      openB();
+      await until(() => getFullScanJobStore().lookup(jobId, key.id).kind === 'job'
+        && (getFullScanJobStore().lookup(jobId, key.id) as { job: { status: string } }).job.status === 'done', 'the job to finish');
+      expect(usage(key.id).used).toBe(3);
+      restart();
+      const after = await get(`/scan/full/${jobId}`, key.key);
+      expect(after.statusCode).toBe(200);
+      expect(after.json().resultAvailable).toBe(false);
+      expect(voidedClaims()).toEqual(['c2']);
+      expect(usage(key.id).used).toBe(2);
+    });
+
+    it('a mark whose first append lands part-way and is retried is read back after a restart: the served claim is not voided', async () => {
+      const key = customer(100);
+      const openB = gate('c2');
+      const jobId = await startJob(key, 2, 'idem-served-0005');
+      await until(() => usage(key.id).used === 1, 'claim A to commit');
+      // The first append writes 20 bytes and throws; the retry lands in full.
+      setFullScanLedgerAppendForTests((path, data) => {
+        appendFileSync(path, data.slice(0, 20));
+        setFullScanLedgerAppendForTests(null);
+        throw new Error('EIO part-way');
+      });
+      const seen = await get(`/scan/full/${jobId}`, key.key);
+      expect(seen.statusCode).toBe(200);
+      expect(shown(seen.json())).toEqual(['c1']);
+      const job = runningJob(jobId, key.id);
+      restart();
+      const lost = await get(`/scan/full/${jobId}`, key.key);
+      expect(lost.json()).toEqual({ error: 'job_lost' });
+      expect(voidRows()).toEqual([]);
+      expect(usage(key.id).used).toBe(1);
+      await settle(job, openB);
+    });
+
+    it('a mark that cannot be written fails closed: 503 ledger_unavailable, no verdict returned, and the claim stays voidable', async () => {
+      const key = customer(100);
+      const openB = gate('c2');
+      const jobId = await startJob(key, 2, 'idem-served-0004');
+      await until(() => usage(key.id).used === 1, 'claim A to commit');
+      setFullScanLedgerAppendForTests(() => { throw new Error('disk full'); });
+      const refused = await get(`/scan/full/${jobId}`, key.key);
+      expect([refused.statusCode, refused.json()]).toEqual([503, { error: 'ledger_unavailable' }]);
+      expect(refused.body).not.toContain('"verdict"');
+      const stopRefused = await post(`/scan/full/${jobId}/stop`, key.key, {});
+      expect([stopRefused.statusCode, stopRefused.json()]).toEqual([503, { error: 'ledger_unavailable' }]);
+      setFullScanLedgerAppendForTests(null);
+      const job = runningJob(jobId, key.id);
+      // Claim B is still in flight, so the stopped job has no terminal row: the restart loses it.
+      restart();
+      const lost = await get(`/scan/full/${jobId}`, key.key);
+      expect(lost.json()).toEqual({ error: 'job_lost' });
+      expect(voidedClaims()).toEqual(['c1']);
+      expect(usage(key.id).used).toBe(0);
+      await settle(job, openB);
+    });
   });
 
   it('with the meter off, polling an unserved job after a restart appends nothing and changes no counts', async () => {
