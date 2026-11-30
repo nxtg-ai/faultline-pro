@@ -111,8 +111,13 @@ export interface ReplayEntry {
   readonly keyId: string;
   /** The usage record's scan id (a bare UUID) every row of this request is written under. */
   readonly scanId: string;
-  /** When the window opened: the first row's time, or when this entry was opened. */
-  readonly since: number;
+  /**
+   * When the window opened: the time of the request's first usage row (the meter's
+   * replay record), the one clock for keeping the record and for billing dedup (N6).
+   * Before any row is written it is when the entry was opened, and it moves to the
+   * first row's time when that row is written.
+   */
+  since: number;
   /** The claims the request's extraction returned, once known. */
   claims?: Claim[];
   /** Recorded verdicts by claim id. Never a provider error. */
@@ -126,6 +131,8 @@ export interface KeptJob {
   jobId: string;
   keyId: string;
   createdAt: number;
+  /** When its window opened: its first usage row's time, or when its result was recorded (N6). */
+  since: number;
   [field: string]: unknown;
 }
 
@@ -237,9 +244,9 @@ export class ReplayStore {
     this.write(entry);
   }
 
-  /** Keep a finished full-scan job's result for its owner, for the window from its creation. */
+  /** Keep a full-scan job for its owner, for the window from its `since` (N6). */
   keepJob(job: KeptJob): void {
-    this.append({ kind: 'job', id: jobId(job.jobId), keyId: job.keyId, since: job.createdAt, bytes: 0, job });
+    this.append({ kind: 'job', id: jobId(job.jobId), keyId: job.keyId, since: job.since, bytes: 0, job });
   }
 
   /** A kept full-scan job, for its owner only, inside the window. */
@@ -256,6 +263,10 @@ export class ReplayStore {
   }
 
   private write(entry: ReplayEntry): void {
+    // One clock (N6): once the request has a usage row, its window starts at that row, so
+    // the record is kept exactly as long as the meter answers repeats under its scan id.
+    const billed = getClaimMeter().replayRecord(entry.keyId, entry.key);
+    if (billed && billed.scanId === entry.scanId) entry.since = billed.since;
     this.append({ kind: 'replay', id: entry.key, keyId: entry.keyId, since: entry.since, bytes: 0, entry });
   }
 

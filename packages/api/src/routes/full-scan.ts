@@ -286,7 +286,11 @@ function commitJobVerdict(reservation: ClaimReservation, job: FullScanJob, index
   const claimId = job.factIds[index] ?? verdict.claimId;
   // The claim's text is its identity for repeats (N3): a re-estimate can give the same fact another id.
   const claim = committedClaim(claimId, verdict, job.provider, job.claims.find((c) => c.id === claimId)?.text);
-  if (claim) reservation.commitScans([{ scanId: jobRecordScanId(job.jobId), claims: [claim], ...(replay !== undefined ? { replay } : {}) }]);
+  if (!claim) return;
+  const now = new Date();
+  const added = reservation.commitScans([{ scanId: jobRecordScanId(job.jobId), claims: [claim], ...(replay !== undefined ? { replay } : {}) }], now);
+  // The job's window opens at its first usage row (N6): the row's own timestamp.
+  if (added > 0 && job.since === undefined) job.since = now.getTime();
 }
 
 /** The route a full scan's claims are billed under, for repeats. */

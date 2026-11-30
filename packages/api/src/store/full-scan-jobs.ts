@@ -193,6 +193,11 @@ export interface FullScanJob {
   ledgerUnavailable?: boolean;
   /** Why: the record was unwritable, or a repeat's new claims would pass the claim cap. */
   commitRefusal?: 'ledger_unavailable' | 'claim_cap_reached';
+  /**
+   * When the job's 7-day window opened (N6): its first usage row's time. Unset until a
+   * row is written; a job that wrote none uses its finish time (windowStart).
+   */
+  since?: number;
   /** True when the claim meter holds a reservation for this job (a metered key with the meter on). */
   metered?: boolean;
 }
@@ -321,6 +326,17 @@ export function jobIdCreatedAt(jobId: string, now: number = Date.now()): number 
 const isTerminal = (status: FullScanJobStatus): status is TerminalStatus =>
   status === 'done' || status === 'stopped' || status === 'failed';
 
+/**
+ * When a job's 7-day window opened (N6), the one clock for keeping its result and
+ * answering its id: its first usage row's time; for a job that wrote no row, when
+ * it finished (its result was recorded then); before that, when it was created.
+ */
+export function windowStart(job: Pick<FullScanJob, 'since' | 'finishedAt' | 'createdAt'>): number {
+  if (typeof job.since === 'number') return job.since;
+  const finished = job.finishedAt === undefined ? Number.NaN : Date.parse(job.finishedAt);
+  return Number.isFinite(finished) ? finished : job.createdAt;
+}
+
 const reasonOf = (verdict: VerificationResult): UnservedReason => verdict.apiErrorReason ?? 'provider_error';
 
 /**
@@ -383,7 +399,7 @@ export function describeJob(job: FullScanJob): FullScanJobView {
 /** What is kept of a finished metered job: enough to answer GET as before the restart. */
 function keptJobOf(job: FullScanJob): KeptJob {
   return {
-    jobId: job.jobId, keyId: job.keyId, createdAt: job.createdAt, estimateId: job.estimateId, idempotencyKey: job.idempotencyKey,
+    jobId: job.jobId, keyId: job.keyId, createdAt: job.createdAt, since: windowStart(job), estimateId: job.estimateId, idempotencyKey: job.idempotencyKey,
     provider: job.provider, tier: job.tier, spendCapTier: job.spendCapTier, factClaims: job.factClaims, charged: job.charged,
     factIds: job.factIds, verdicts: job.verdicts.map((v) => v ?? null), status: job.status, finishedAt: job.finishedAt,
     ...(job.result !== undefined ? { result: job.result } : {}),
@@ -400,7 +416,7 @@ function jobFromKept(kept: KeptJob): FullScanJob {
     createdAt: k.createdAt, provider: k.provider, tier: k.tier, spendCapTier: k.spendCapTier,
     factClaims: k.factClaims, charged: k.charged, claims: [], text: '', factIds: k.factIds,
     verdicts: k.verdicts.map((v) => v ?? undefined), status: k.status, controller: new AbortController(),
-    finishedAt: k.finishedAt, durable: true, metered: true,
+    finishedAt: k.finishedAt, durable: true, metered: true, since: k.since,
     ...(k.result !== undefined ? { result: k.result } : {}),
     ...(k.refusedReason !== undefined ? { refusedReason: k.refusedReason } : {}),
     ...(k.ledgerUnavailable === true ? { ledgerUnavailable: true } : {}),
@@ -782,12 +798,12 @@ class FullScanJobStore {
   lookup(jobId: string, keyId: string, now: number = Date.now()): JobLookup {
     this.pruneIfDue(now);
     const job = this.jobs.get(jobId);
-    if (job && !(isTerminal(job.status) && now - job.createdAt > JOB_RETENTION_MS)) {
+    if (job && !(isTerminal(job.status) && now - windowStart(job) >= JOB_RETENTION_MS)) {
       return job.keyId === keyId ? { kind: 'job', job } : JOB_NOT_FOUND;
     }
     const createdAt = jobIdCreatedAt(jobId, now);
     // A metered job's result kept on the volume (for its owner only) answers as the job itself.
-    const kept = createdAt !== null && now - createdAt <= JOB_RETENTION_MS ? getReplayStore().keptJob(jobId, keyId, now) : undefined;
+    const kept = createdAt !== null ? getReplayStore().keptJob(jobId, keyId, now) : undefined;
     if (kept) {
       const restored = jobFromKept(kept);
       this.jobs.set(jobId, restored);
@@ -931,7 +947,7 @@ class FullScanJobStore {
       if (estimate.expiresAt <= now) this.dropEstimate(estimate);
     }
     for (const job of [...this.jobs.values()]) {
-      if (!isTerminal(job.status) || now - job.createdAt <= JOB_RETENTION_MS) continue;
+      if (!isTerminal(job.status) || now - windowStart(job) < JOB_RETENTION_MS) continue;
       this.jobs.delete(job.jobId);
     }
     for (const [key, jobId] of [...this.idempotency]) {

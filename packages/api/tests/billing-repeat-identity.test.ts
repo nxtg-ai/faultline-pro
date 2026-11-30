@@ -30,6 +30,8 @@ const control = {
   verified: [] as string[],
   /** Sentences the next extractions return first, before the text's own. */
   lead: [] as string[],
+  /** Runs as each claim is verified (a test moves the clock here). */
+  onVerify: null as null | (() => void),
 };
 
 vi.mock('@nxtg/faultline/providers/registry.js', async (importOriginal) => {
@@ -43,6 +45,7 @@ vi.mock('@nxtg/faultline/providers/registry.js', async (importOriginal) => {
       return sentences.map((s, i) => ({ id: `c${i + 1}`, text: s, type: 'fact' as const, importance: 5 }));
     },
     verifyClaim: async (claim: Claim): Promise<VerificationResult> => {
+      control.onVerify?.();
       control.verified.push(claim.text);
       return { claimId: claim.id, status: 'supported', explanation: `checked ${claim.text}`, sources: ONE_SOURCE } as VerificationResult;
     },
@@ -77,7 +80,7 @@ beforeEach(async () => {
   process.env.FAULTLINE_GROUNDING_LEDGER = join(dir, 'grounding.jsonl');
   process.env.FAULTLINE_KEY_IDEMPOTENCY_LEDGER = join(dir, 'key-idempotency.jsonl');
   process.env.FAULTLINE_FULL_JOBS_LEDGER = join(dir, 'full-scan-jobs.jsonl');
-  Object.assign(control, { extractCalls: 0, verified: [], lead: [] });
+  Object.assign(control, { extractCalls: 0, verified: [], lead: [], onVerify: null });
   resetStores();
   resetKeyStore();
   resetRateLimiter();
@@ -199,5 +202,61 @@ describe('a repeat is matched on the claim, not on the id its extraction gave it
     expect(readFileSync(ledgerPath(), 'utf8')).not.toContain('Alpha');
     const feed = await app.inject({ method: 'GET', url: '/admin/usage-records?limit=10', headers: { 'x-api-key': SERVER_KEY } });
     expect(Object.keys(feed.json().records[0])).not.toContain('claimKey');
+  });
+});
+
+describe('the 7 days start when the billable verdict is recorded, not when the work started (N6)', () => {
+  const T0 = Date.parse('2026-06-01T10:00:00Z');
+  const HOUR = 3_600_000;
+  const DAY = 24 * HOUR;
+
+  it('POST /scan: a record whose first row landed an hour after the scan opened is served for 7 days from that row', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(T0);
+    const key = customer();
+    // The verdicts are recorded an hour after the request opened its record.
+    control.onVerify = () => vi.setSystemTime(T0 + HOUR);
+    const first = await postScan(key.key);
+    expect(first.json().billing.billedClaims).toBe(3);
+    control.onVerify = null;
+    expect(usageRows(key.id).every((r) => r.ts === new Date(T0 + HOUR).toISOString())).toBe(true);
+    // 7 days after the request opened, but inside 7 days of its rows: still its record, with or without a restart.
+    vi.setSystemTime(T0 + 7 * DAY + 30 * 60_000);
+    for (const restart of [false, true]) {
+      if (restart) resetStores();
+      Object.assign(control, { extractCalls: 0, verified: [] });
+      const again = await postScan(key.key);
+      expect(again.headers['x-replay']).toBe('HIT');
+      expect(control.extractCalls).toBe(0);
+      expect(again.json().scanId).toBe(first.json().scanId);
+    }
+    // 7 days after the rows, the record and the billing window close together.
+    vi.setSystemTime(T0 + HOUR + 7 * DAY);
+    Object.assign(control, { extractCalls: 0, verified: [] });
+    const after = await postScan(key.key);
+    expect(after.headers['x-replay']).toBeUndefined();
+    expect(after.json().billing.billedClaims).toBe(3);
+  });
+
+  it('full scan: a job whose first verdict was recorded an hour after it started answers for 7 days from that verdict', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(T0);
+    const key = customer();
+    control.onVerify = () => vi.setSystemTime(T0 + HOUR);
+    const done = await fullScan(key.key, THREE, 'idem-window-full-0001');
+    control.onVerify = null;
+    expect(done.status).toBe('done');
+    const jobId = done.jobId as string;
+    vi.setSystemTime(T0 + 7 * DAY + 30 * 60_000);
+    for (const restart of [false, true]) {
+      if (restart) resetStores();
+      const poll = await app.inject({ method: 'GET', url: `/scan/full/${jobId}`, headers: { 'x-api-key': key.key } });
+      expect(poll.statusCode).toBe(200);
+      expect(poll.json().status).toBe('done');
+      expect(poll.json().result).toBeDefined();
+    }
+    vi.setSystemTime(T0 + HOUR + 7 * DAY);
+    const expired = await app.inject({ method: 'GET', url: `/scan/full/${jobId}`, headers: { 'x-api-key': key.key } });
+    expect(expired.statusCode).toBe(410);
   });
 });
