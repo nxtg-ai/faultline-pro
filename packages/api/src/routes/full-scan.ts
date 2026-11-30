@@ -16,7 +16,7 @@ import { isServerKeyId, resolveEntitledTier } from '../plugins/consensus-entitle
 import { recordProviderSpend } from '../store/provider-spend.js';
 import type { Claim } from '@nxtg/faultline/types.js';
 import { committedClaim, jobRecordScanId, meterCheck, reserveClaimsFor } from '../lib/claim-meter.js';
-import { getClaimMeter, isClaimMeterEnabled, type ClaimReservation } from '../store/claim-meter.js';
+import { getClaimMeter, isClaimLedgerUnavailable, isClaimMeterEnabled, type ClaimReservation } from '../store/claim-meter.js';
 import { getUsageMeter } from '../store/usage.js';
 import {
   getCostStore,
@@ -280,8 +280,17 @@ function settleJobClaims(reservation: ClaimReservation, job: FullScanJob, progre
     const claim = committedClaim(p.claimId, p.verdict, job.provider);
     return claim ? [claim] : [];
   });
-  reservation.commit(jobRecordScanId(job.jobId), served);
-  reservation.release();
+  try {
+    reservation.commit(jobRecordScanId(job.jobId), served);
+  } catch (err) {
+    // A full scan's verdicts reach the owner while the job runs, so a failed write cannot
+    // un-serve them. Nothing is counted for them (no debit without a row); the failure
+    // shows in the claim meter's ledgerWriteFailures and closes metered admission.
+    if (!isClaimLedgerUnavailable(err)) throw err;
+    console.error(`claim meter: ${served.length} served full-scan claim(s) not recorded, usage ledger unwritable`);
+  } finally {
+    reservation.release();
+  }
 }
 
 /**
