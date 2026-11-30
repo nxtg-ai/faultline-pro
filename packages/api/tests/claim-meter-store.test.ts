@@ -637,3 +637,104 @@ describe('a failed rollback fences the ledger (H9 b)', () => {
     expect(new ClaimMeter().page(0, 10).records).toEqual([]);
   });
 });
+
+describe('a restart repairs the ledger tail before it serves or writes (N1)', () => {
+  const truncateFails = () => setClaimMeterTruncateForTests(() => { throw new Error('EIO on truncate'); });
+  /** The append lands only part of what it was given, then reports a failure. */
+  const landPartThenFail = (keep: (data: string) => string) => setClaimMeterAppendForTests((path, data) => {
+    writeFileSync(path, keep(data), { flag: 'a' });
+    throw new Error('EIO after a partial write');
+  });
+  const half = (data: string) => data.slice(0, Math.floor(data.length / 2));
+  const allButNewline = (data: string) => data.slice(0, -1);
+  const scans = (meter: ClaimMeter) => meter.page(0, 10).records.map((r) => [r.seq, r.scanId]);
+
+  it('an unterminated fragment left by a refused frame is cut away on boot: the next commit is served and survives the next restart', () => {
+    const meter = new ClaimMeter();
+    const delivered = randomUUID();
+    meter.commitUsage('k', delivered, [supported('c1')], null, JUNE);
+    landPartThenFail(half);
+    truncateFails();
+    expect(() => meter.commitUsage('k', randomUUID(), [supported('c1'), supported('c2')], null, JUNE)).toThrow(ClaimLedgerUnavailableError);
+    expect(readFileSync(ledger, 'utf8').endsWith('\n')).toBe(false);
+    // A restart with a working disk.
+    setClaimMeterAppendForTests(null);
+    setClaimMeterTruncateForTests(null);
+    const restarted = new ClaimMeter();
+    const next = randomUUID();
+    expect(restarted.commitUsage('k', next, [supported('c1')], null, JUNE)).toBe(1);
+    expect(scans(restarted)).toEqual([[1, delivered], [2, next]]);
+    const again = new ClaimMeter();
+    expect(scans(again)).toEqual([[1, delivered], [2, next]]);
+    expect(again.usageFor('k', '2026-06').used).toBe(2);
+  });
+
+  it('when the boot cut-back fails too, the tail is closed on a fresh line, and the next commit still survives a restart', () => {
+    const meter = new ClaimMeter();
+    const delivered = randomUUID();
+    meter.commitUsage('k', delivered, [supported('c1')], null, JUNE);
+    landPartThenFail(half);
+    truncateFails();
+    expect(() => meter.commitUsage('k', randomUUID(), [supported('c1')], null, JUNE)).toThrow(ClaimLedgerUnavailableError);
+    setClaimMeterAppendForTests(null);
+    const restarted = new ClaimMeter();
+    const next = randomUUID();
+    expect(restarted.commitUsage('k', next, [supported('c1')], null, JUNE)).toBe(1);
+    const again = new ClaimMeter();
+    expect(scans(again)).toEqual([[1, delivered], [2, next]]);
+    expect(again.usageFor('k', '2026-06').used).toBe(2);
+  });
+
+  it('a refused frame whose commit marker landed without its newline is not accepted on restart', () => {
+    const meter = new ClaimMeter();
+    const delivered = randomUUID();
+    meter.commitUsage('k', delivered, [supported('c1')], null, JUNE);
+    landPartThenFail(allButNewline);
+    truncateFails();
+    expect(() => meter.commitUsage('k', randomUUID(), [supported('c1')], null, JUNE)).toThrow(ClaimLedgerUnavailableError);
+    expect(meter.usageFor('k', '2026-06').used).toBe(1);
+    setClaimMeterAppendForTests(null);
+    const restarted = new ClaimMeter();
+    expect(scans(restarted)).toEqual([[1, delivered]]);
+    expect(restarted.usageFor('k', '2026-06').used).toBe(1);
+    const next = randomUUID();
+    expect(restarted.commitUsage('k', next, [supported('c1')], null, JUNE)).toBe(1);
+    expect(scans(new ClaimMeter())).toEqual([[1, delivered], [2, next]]);
+  });
+
+  it('a boot repair that lands only its line break never completes the refused marker\'s line', () => {
+    const meter = new ClaimMeter();
+    const delivered = randomUUID();
+    meter.commitUsage('k', delivered, [supported('c1')], null, JUNE);
+    landPartThenFail(allButNewline);
+    truncateFails();
+    expect(() => meter.commitUsage('k', randomUUID(), [supported('c1')], null, JUNE)).toThrow(ClaimLedgerUnavailableError);
+    // The restart's repair write lands only up to its first newline, then fails.
+    landPartThenFail((data) => data.slice(0, data.indexOf('\n') + 1));
+    expect(scans(new ClaimMeter())).toEqual([[1, delivered]]);
+    setClaimMeterAppendForTests(null);
+    const again = new ClaimMeter();
+    expect(scans(again)).toEqual([[1, delivered]]);
+    expect(again.usageFor('k', '2026-06').used).toBe(1);
+  });
+
+  it('a boot whose repair cannot write starts fenced: nothing is reserved or committed until the tail is repaired', () => {
+    const meter = new ClaimMeter();
+    const delivered = randomUUID();
+    meter.commitUsage('k', delivered, [supported('c1')], null, JUNE);
+    landPartThenFail(allButNewline);
+    truncateFails();
+    expect(() => meter.commitUsage('k', randomUUID(), [supported('c1')], null, JUNE)).toThrow(ClaimLedgerUnavailableError);
+    // A restart while every write still fails.
+    setClaimMeterAppendForTests(() => { throw new Error('EIO'); });
+    const restarted = new ClaimMeter();
+    expect(scans(restarted)).toEqual([[1, delivered]]);
+    expect(restarted.reserve('k', 1, 100, noCustomer, JUNE)).toEqual({ ok: false, error: 'ledger_unavailable' });
+    expect(() => restarted.commitUsage('k', randomUUID(), [supported('c1')], null, JUNE)).toThrow(ClaimLedgerUnavailableError);
+    // The disk recovers: the repair runs first, then work resumes, and a restart keeps it.
+    setClaimMeterAppendForTests(null);
+    const next = randomUUID();
+    expect(restarted.commitUsage('k', next, [supported('c1')], null, JUNE)).toBe(1);
+    expect(scans(new ClaimMeter())).toEqual([[1, delivered], [2, next]]);
+  });
+});
