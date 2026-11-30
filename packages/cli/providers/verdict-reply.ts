@@ -28,6 +28,14 @@ export const SOURCES_ADDRESS_KEY = 'sourcesAddressClaim';
 export const SOURCES_ADDRESS_RULE =
   `SOURCES RULE: Set "${SOURCES_ADDRESS_KEY}" to false when no source says anything about the subject of the claim (for example, the claim describes the text it comes from and the sources are about other things). Otherwise set it to true.`;
 
+/**
+ * Gap 2 (docs/research/2026-12-01-gap2-judge/PREREG.md): a source about a different subject,
+ * event, place or period neither supports nor contradicts the claim. Added to the grounded and
+ * the parallel judge prompts only.
+ */
+export const SAME_SUBJECT_RULE =
+  `SAME-SUBJECT RULE: A source contradicts the claim only when it states something incompatible with the claim about the same subject, event, place and period. A source about a different subject, event, place or period, even a similar or related one, neither supports nor contradicts the claim. If only such sources are found, return "unverified".`;
+
 /** A verdict read from a reply. */
 export interface ReplyVerdict {
   status: ClaimStatus;

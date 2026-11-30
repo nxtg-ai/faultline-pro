@@ -42,11 +42,13 @@ const NO_RESULTS = '{"status":"contradicted","explanation":"No search results we
  * except the two that carry the sources rule (GoPMO 1.18.11.7.19): geminiGrounded (the google arm,
  * was a02663d97aeb677f) and geminiParallel (the parallel arm's judge, not pinned before). Their G0
  * arm run, before and after on the same seeded 200 claims, is owed before this wording ships.
+ * geminiGrounded, geminiParallel and geminiConsensus (the consensus Gemini voter reuses the grounded
+ * prompt) also carry SAME_SUBJECT_RULE, measured by docs/research/2026-12-01-gap2-judge/PREREG.md.
  */
 const FINGERPRINTS = {
-  geminiGrounded: '9688389c9afec158',
-  geminiParallel: 'e32c1d64f20a71f8',
-  geminiConsensus: 'a32aa1bab5a7acde',
+  geminiGrounded: '6be91a4ab8d2bde4',
+  geminiParallel: '0aa54adf7108fb0e',
+  geminiConsensus: '4b5870289a9ba109',
   sharedConsensus: 'b122686a73d834a9',
   openai: '0fda1aedb7347549',
   claude: 'a10708b4c1450e76',

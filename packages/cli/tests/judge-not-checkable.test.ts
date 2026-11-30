@@ -322,3 +322,13 @@ describe('what a not-checkable claim does downstream', () => {
     expect(links.rankedClaims.map((c) => c.claimId)).toEqual(['b']);
   });
 });
+
+// Gap 2 (docs/research/2026-12-01-gap2-judge/PREREG.md): the same-subject rule is in the Gemini
+// grounded and parallel judge prompts, once each.
+import { SAME_SUBJECT_RULE } from '../providers/verdict-reply';
+describe('same-subject rule (gap 2)', () => {
+  it('states that off-subject evidence neither supports nor contradicts, and leads to unverified', () => {
+    expect(SAME_SUBJECT_RULE).toContain('neither supports nor contradicts');
+    expect(SAME_SUBJECT_RULE).toContain('"unverified"');
+  });
+});

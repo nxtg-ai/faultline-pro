@@ -5,7 +5,7 @@ import type { Claim, VerificationResult } from '../types';
 import { sanitizeVerifyError } from './verify-error';
 import { recordUsage } from '../lib/usage-sink';
 import { ExtractionError, classifyApiError, isRateLimitError, parseExtractedClaims } from '../providers/extraction-error';
-import { readVerdictReply, truncatedVerdict, unparseableVerdict, SOURCES_ADDRESS_KEY, SOURCES_ADDRESS_RULE } from '../providers/verdict-reply';
+import { readVerdictReply, truncatedVerdict, unparseableVerdict, SOURCES_ADDRESS_KEY, SOURCES_ADDRESS_RULE, SAME_SUBJECT_RULE } from '../providers/verdict-reply';
 import { geminiCeilingConfig } from '../providers/call-ceilings';
 import { isGeminiTruncated, OutputTruncatedError } from '../providers/output-truncation';
 import type { RetrievalOutcome } from '../providers/base_provider';
@@ -293,6 +293,8 @@ export const verifyClaim = async (claim: Claim, apiKey: string): Promise<Verific
     When in doubt between "contradicted" and "mixed", always choose "mixed".
 
     ${SOURCES_ADDRESS_RULE}
+
+    ${SAME_SUBJECT_RULE}
 
     OUTPUT INSTRUCTION:
     Return strictly a JSON object. Do not include markdown formatting or preamble.
@@ -619,6 +621,8 @@ export const verifyClaimGrounded = async (
 ${sourcesRule ? `
     ${SOURCES_ADDRESS_RULE}
 ` : ''}
+    ${SAME_SUBJECT_RULE}
+
     Return strictly a JSON object. No markdown, no preamble.
     { "status": "supported" | "contradicted" | "mixed" | "unverified", ${sourcesRule ? `"${SOURCES_ADDRESS_KEY}": true | false, ` : ''}"explanation": "Concise assessment (max 2 sentences)." }
   `;
