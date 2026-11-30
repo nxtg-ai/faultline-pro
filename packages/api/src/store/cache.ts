@@ -1,5 +1,5 @@
 import { abstainScanWithoutSource, assertValidScanResult } from '@nxtg/faultline/lib/verdict-guard.js';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { isGroundingRedirect } from '@nxtg/faultline/evidence/grounding.js';
 import { DEFAULT_VERIFY_CAP, resolveVerifyCap } from '@nxtg/faultline/cli/verify-cap.js';
 
@@ -9,6 +9,8 @@ interface CacheEntry {
   result: ScanResult;
   cachedAt: number;
   expiresAt: number;
+  /** The scan id this entry's verdicts are billed under (see CacheHit.billedScanId). */
+  billedScanId: string;
 }
 
 const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
@@ -76,6 +78,14 @@ export interface CacheHit {
   result: ScanResult;
   /** When the cached scan ran (ISO). Shown in the response so a hit never reads as fresh. */
   checkedAt: string;
+  /**
+   * The scan id the entry's verdicts are billed under: the id the scan that
+   * stored them was issued, or one minted when the entry was stored. A hit
+   * commits its claims under this id, so the claim meter's `scanId:claimId`
+   * identifier bills each claim of an entry at most once, however many times
+   * the cache serves it.
+   */
+  billedScanId: string;
 }
 
 /**
@@ -122,11 +132,21 @@ class ScanCache {
     }
     this._hits++;
     // Guarded on read, for /scan and /scan/deep alike: the stored entry is not rewritten.
-    return { result: abstainScanWithoutSource(entry.result), checkedAt: new Date(entry.cachedAt).toISOString() };
+    return { result: abstainScanWithoutSource(entry.result), checkedAt: new Date(entry.cachedAt).toISOString(), billedScanId: entry.billedScanId };
   }
 
-  /** Store a result for `caller`. Returns false when the result may not be cached. */
-  set(caller: string, text: string, provider: string, result: ScanResult, verifyCap: number = DEFAULT_VERIFY_CAP): boolean {
+  /**
+   * Store a result for `caller`. Returns false when the result may not be cached.
+   * `billedScanId` is the scan id the route bills the result under (minted when absent).
+   */
+  set(
+    caller: string,
+    text: string,
+    provider: string,
+    result: ScanResult,
+    verifyCap: number = DEFAULT_VERIFY_CAP,
+    billedScanId: string = `scan-${randomUUID()}`,
+  ): boolean {
     // Never cache a scan whose verification did not run (provider quota/auth/5xx).
     // A cached error report is a served defect that survives the key/config fix —
     // it re-serves the raw failure for the full TTL. Origin: 2026-07-13 prod
@@ -137,7 +157,7 @@ class ScanCache {
     if (holdsGroundedResults(result)) return false;
     const key = cacheKey(caller, text, provider, verifyCap);
     const now = Date.now();
-    this.store.set(key, { result, cachedAt: now, expiresAt: now + this.ttlMs });
+    this.store.set(key, { result, cachedAt: now, expiresAt: now + this.ttlMs, billedScanId });
     return true;
   }
 

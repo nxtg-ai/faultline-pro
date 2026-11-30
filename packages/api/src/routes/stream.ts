@@ -92,6 +92,72 @@ function sseHeaders(reply: FastifyReply): Record<string, string> {
   return headers;
 }
 
+/**
+ * One hijacked SSE response, and whether the caller can still receive it.
+ *
+ * A streamed verdict is billed only once it was written to an open socket:
+ * `deliver` writes the event and runs `onDelivered` from the write callback,
+ * and only when the write succeeded and the response had not closed. After the
+ * caller disconnects nothing more is written and nothing more is committed; a
+ * verification still running then finishes unseen and unbilled, and the
+ * route's finalizer releases what the request still holds. `settled()` waits
+ * for every outstanding write callback, so the finalizer releases only after
+ * the last delivered verdict is committed (no window where a claim is neither
+ * held nor used).
+ *
+ * The one ambiguity left: a write the kernel accepted just before the peer
+ * vanished counts as delivered (the server cannot see past its own socket).
+ */
+interface SseResponse {
+  /** Write an event that bills nothing (start, complete, error). */
+  emit(data: Record<string, unknown>): void;
+  /** Write an event and run `onDelivered` once the write succeeded on the open socket. */
+  deliver(data: Record<string, unknown>, onDelivered: () => void): void;
+  /** Resolves when every `deliver` has either committed or been dropped. */
+  settled(): Promise<void>;
+  end(): void;
+}
+
+function openSse(reply: FastifyReply): SseResponse {
+  const res = reply.raw;
+  res.writeHead(200, sseHeaders(reply));
+  reply.hijack();
+  let closed = false;
+  const pending: Array<Promise<void>> = [];
+  const dropOnClose: Array<() => void> = [];
+  res.on('close', () => {
+    closed = true;
+    for (const drop of dropOnClose.splice(0)) drop();
+  });
+  const isOpen = (): boolean => !closed && !res.destroyed && !res.writableEnded && res.socket?.destroyed !== true;
+  const frame = (data: Record<string, unknown>): string => `data: ${JSON.stringify(data)}\n\n`;
+  return {
+    emit(data) {
+      if (isOpen()) res.write(frame(data));
+    },
+    deliver(data, onDelivered) {
+      if (!isOpen()) return;
+      pending.push(new Promise<void>((resolve) => {
+        let done = false;
+        const finish = (delivered: boolean): void => {
+          if (done) return;
+          done = true;
+          if (delivered) onDelivered();
+          resolve();
+        };
+        dropOnClose.push(() => finish(false));
+        res.write(frame(data), (err) => finish(!err && !closed));
+      }));
+    },
+    async settled() {
+      await Promise.all(pending);
+    },
+    end() {
+      if (!res.writableEnded && !res.destroyed) res.end();
+    },
+  };
+}
+
 const GENERIC_STREAM_ERROR = 'Scan failed — the verification service hit an error. Please retry.';
 const EXTRACTION_STREAM_ERROR = 'Scan failed — claims could not be extracted from the text, so nothing was verified. Please retry.';
 /** A retry cannot succeed against an empty provider account, so this text never asks for one. */
@@ -161,11 +227,10 @@ export async function streamRoutes(fastify: FastifyInstance): Promise<void> {
       // note). hijack() + X-Accel-Buffering:no defeat Fastify + proxy buffering.
       // sseHeaders() carries the CORS + security headers hijack would otherwise
       // drop (BLG-fp-20260713-A).
-      reply.raw.writeHead(200, sseHeaders(reply));
-      reply.hijack();
-      const emit = (data: Record<string, unknown>): void => {
-        reply.raw.write(`data: ${JSON.stringify(data)}\n\n`);
-      };
+      const sse = openSse(reply);
+      const emit = sse.emit;
+      // The verdicts the caller received: the scan quota counts only these.
+      const delivered: Record<string, unknown> = {};
 
       let startEmitted = false;
       const keyId = (request as unknown as { keyId?: string }).keyId ?? 'unknown';
@@ -190,14 +255,18 @@ export async function streamRoutes(fastify: FastifyInstance): Promise<void> {
               emit({ type: 'start', claimCount: total, provider: effectiveProvider });
               startEmitted = true;
             }
-            emit({
+            // Billed once written to the open socket: the caller then has this
+            // verdict even if the scan fails later. A verdict produced after the
+            // caller left is neither written nor billed.
+            sse.deliver({
               type: 'claim_verified',
               index,
               claim: claim as unknown as Record<string, unknown>,
               verdict: verdict as unknown as Record<string, unknown>,
+            }, () => {
+              delivered[claim.id] = verdict;
+              commitStreamedClaim(request, meterScanId, claim.id, verdict, effectiveProvider);
             });
-            // Billed as delivered: the caller has this verdict even if the scan fails later.
-            commitStreamedClaim(request, meterScanId, claim.id, verdict, effectiveProvider);
           },
           /* pipelineConfig */ undefined,
           { verifyCap: verifyPolicy.cap, evidence: apiEvidenceOptions(), doi: API_DOI_CHECK, independentEvidence: apiIndependentEvidenceOptions(), ...groundingOption() },
@@ -219,8 +288,9 @@ export async function streamRoutes(fastify: FastifyInstance): Promise<void> {
           ...(result.evidenceCoverage ? { evidenceCoverage: result.evidenceCoverage } : {}),
         }));
 
-        // Counted toward the monthly quota only when the result holds a billable verdict.
-        meterScan(keyId, result.verifications);
+        // Counted toward the monthly quota only when a delivered verdict is billable.
+        await sse.settled();
+        meterScan(keyId, delivered);
       } catch (err) {
         // BLG-fp-20260713-A: log raw for ops, emit a generic client-safe message.
         console.error(`/scan/stream GET failed for key ${keyId}:`, err);
@@ -229,9 +299,11 @@ export async function streamRoutes(fastify: FastifyInstance): Promise<void> {
         }
         emit(streamErrorEvent(err));
       } finally {
-        // A hijacked reply: release here rather than rely on the server's onResponse hook.
+        // A hijacked reply: release here rather than rely on the server's onResponse
+        // hook, after every delivered verdict is committed.
+        await sse.settled();
         releaseClaims(request);
-        reply.raw.end();
+        sse.end();
       }
     },
   );
@@ -276,11 +348,10 @@ export async function streamRoutes(fastify: FastifyInstance): Promise<void> {
       // X-Accel-Buffering:no defeats Fly/proxy buffering so each write flushes.
       // sseHeaders() carries the CORS + security headers hijack would otherwise
       // drop (BLG-fp-20260713-A — Wolf cert refute).
-      reply.raw.writeHead(200, sseHeaders(reply));
-      reply.hijack();
-      const emit = (data: Record<string, unknown>): void => {
-        reply.raw.write(`data: ${JSON.stringify(data)}\n\n`);
-      };
+      const sse = openSse(reply);
+      const emit = sse.emit;
+      // The verdicts the caller received: the scan quota counts only these.
+      const delivered: Record<string, unknown> = {};
 
       let startEmitted = false;
       const keyId = (request as unknown as { keyId?: string }).keyId ?? 'unknown';
@@ -304,14 +375,18 @@ export async function streamRoutes(fastify: FastifyInstance): Promise<void> {
               emit({ type: 'start', claimCount: total, provider: effectiveProvider });
               startEmitted = true;
             }
-            emit({
+            // Billed once written to the open socket: the caller then has this
+            // verdict even if the scan fails later. A verdict produced after the
+            // caller left is neither written nor billed.
+            sse.deliver({
               type: 'claim_verified',
               index,
               claim: claim as unknown as Record<string, unknown>,
               verdict: verdict as unknown as Record<string, unknown>,
+            }, () => {
+              delivered[claim.id] = verdict;
+              commitStreamedClaim(request, meterScanId, claim.id, verdict, effectiveProvider);
             });
-            // Billed as delivered: the caller has this verdict even if the scan fails later.
-            commitStreamedClaim(request, meterScanId, claim.id, verdict, effectiveProvider);
           },
           pipelineConfig,
           { verifyCap: verifyPolicy.cap, evidence: apiEvidenceOptions(), doi: API_DOI_CHECK, independentEvidence: apiIndependentEvidenceOptions(), ...groundingOption() },
@@ -340,8 +415,9 @@ export async function streamRoutes(fastify: FastifyInstance): Promise<void> {
           ...(result.evidenceCoverage ? { evidenceCoverage: result.evidenceCoverage } : {}),
         }));
 
-        // Counted toward the monthly quota only when the result holds a billable verdict.
-        meterScan(keyId, result.verifications);
+        // Counted toward the monthly quota only when a delivered verdict is billable.
+        await sse.settled();
+        meterScan(keyId, delivered);
       } catch (err) {
         // BLG-fp-20260713-A: never leak the raw provider/engine error to the
         // client — log it for ops, emit a generic client-safe message.
@@ -351,9 +427,11 @@ export async function streamRoutes(fastify: FastifyInstance): Promise<void> {
         }
         emit(streamErrorEvent(err));
       } finally {
-        // A hijacked reply: release here rather than rely on the server's onResponse hook.
+        // A hijacked reply: release here rather than rely on the server's onResponse
+        // hook, after every delivered verdict is committed.
+        await sse.settled();
         releaseClaims(request);
-        reply.raw.end();
+        sse.end();
       }
     },
   );

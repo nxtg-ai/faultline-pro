@@ -1,4 +1,5 @@
 import type { FastifyInstance } from 'fastify';
+import { randomUUID } from 'node:crypto';
 import { requireApiKey } from '../plugins/auth.js';
 import { enforceProviderSpendCap } from '../plugins/provider-spend-cap.js';
 import { rateLimitScan } from '../plugins/ratelimit.js';
@@ -54,12 +55,13 @@ export async function deepRoutes(fastify: FastifyInstance): Promise<void> {
       const caller = cacheCaller(request);
       const hit = caller === null ? null : getScanCache().get(caller, text, `deep:${effectiveProvider}`);
       if (hit) {
-        const cached: Record<string, unknown> = { ...hit.result, cache: { hit: true, checkedAt: hit.checkedAt } };
+        const cached: Record<string, unknown> = { ...hit.result, cache: { hit: true, checkedAt: hit.checkedAt, billedScanId: hit.billedScanId } };
         reply.header('X-Cache', 'HIT');
         getAnalyticsStore().record(keyId, (cached as { overallRisk: string }).overallRisk as RiskLevel);
         const delivered = issueScanId(cached, request.keyId);
-        // A cached verdict delivered to the caller bills like a fresh one.
-        commitClaims(request, delivered.scanId, cached, effectiveProvider);
+        // Not billed again: committed under the scan id the entry is billed under
+        // (see POST /scan's cache hit).
+        commitClaims(request, hit.billedScanId, cached, effectiveProvider);
         // Counted like a /scan cache hit: once, when what it serves holds a billable verdict.
         meterScan(keyId, cached.verifications);
         fireWebhookEvent('scan.complete', delivered, requestOwner(request));
@@ -88,9 +90,11 @@ export async function deepRoutes(fastify: FastifyInstance): Promise<void> {
 
           const enriched = { ...result, evidenceLinks };
 
-          if (caller !== null) getScanCache().set(caller, text, `deep:${effectiveProvider}`, enriched as unknown as Record<string, unknown>);
+          const scanId = `scan-${randomUUID()}`;
+          // The entry keeps this scan id, so a cache hit bills under it (not again).
+          if (caller !== null) getScanCache().set(caller, text, `deep:${effectiveProvider}`, enriched as unknown as Record<string, unknown>, undefined, scanId);
           getAnalyticsStore().record(keyId, result.overallRisk as RiskLevel);
-          const delivered = issueScanId(enriched, request.keyId);
+          const delivered = issueScanId(enriched, request.keyId, scanId);
           commitClaims(request, delivered.scanId, result, p);
           meterScan(keyId, result.verifications);
           fireWebhookEvent('scan.complete', delivered, requestOwner(request));

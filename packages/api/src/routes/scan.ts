@@ -208,12 +208,15 @@ export async function scanRoutes(fastify: FastifyInstance): Promise<void> {
           ...cached,
           complianceScore: cachedCompReport.complianceScore,
           compliancePass: cachedCompGate.pass,
-          // Said in the result itself, so a cached verdict never reads as fresh.
-          cache: { hit: true, checkedAt: hit.checkedAt },
+          // Said in the result itself, so a cached verdict never reads as fresh,
+          // with the scan its verdicts are billed under.
+          cache: { hit: true, checkedAt: hit.checkedAt, billedScanId: hit.billedScanId },
         }, verifyPolicy.tier);
         const delivered = issueScanId(cachedEnriched, request.keyId);
-        // A cached verdict delivered to the caller bills like a fresh one.
-        commitClaims(request, delivered.scanId, cached, effectiveProvider);
+        // Not billed again: the hit commits under the scan id the entry is billed
+        // under, so a claim already billed adds no row. An entry never billed (the
+        // key was not metered when it was stored) is billed once, here.
+        commitClaims(request, hit.billedScanId, cached, effectiveProvider);
         recordDeliveredScan(request, (delivered as { verifications?: unknown }).verifications);
         fireWebhookEvent('scan.complete', delivered, requestOwner(request));
         return reply.status(200).send(withBilling(delivered));
@@ -264,8 +267,9 @@ export async function scanRoutes(fastify: FastifyInstance): Promise<void> {
           });
 
 
-          if (caller !== null) getScanCache().set(caller, text, effectiveProvider, result as unknown as Record<string, unknown>, verifyPolicy.cap);
           const scanId = `scan-${randomUUID()}`;
+          // The entry keeps this scan id, so a cache hit bills under it (not again).
+          if (caller !== null) getScanCache().set(caller, text, effectiveProvider, result as unknown as Record<string, unknown>, verifyPolicy.cap, scanId);
           getClaimIndex().ingest(
             Array.isArray(result.claims) ? (result.claims as Array<{ id: string; text: string; type?: string }>) : [],
             (result.verifications ?? {}) as Record<string, { status?: string; sources?: Array<{ title: string; uri: string }> }>,

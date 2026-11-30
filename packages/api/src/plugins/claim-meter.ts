@@ -75,14 +75,18 @@ export function requireClaimHeadroom(max: MaxClaims): preHandlerAsyncHookHandler
   };
 }
 
-/** Commit the billable claims of a delivered scan result under the scan id the API issued. */
+/**
+ * Commit the billable claims of a delivered scan result under the scan id they
+ * are billed under: the id the API issued, or a cache hit's `billedScanId` (so a
+ * claim already billed for that entry adds no row).
+ */
 export function commitClaims(request: FastifyRequest, issuedScanId: string, result: unknown, provider: string): number {
   const reservation = request.claimReservation;
   if (!reservation) return 0;
   return reservation.commit(recordScanId(issuedScanId), billableClaims(result, provider));
 }
 
-/** Commit one streamed claim verdict as it is delivered. */
+/** Commit one streamed claim verdict once its write to the open socket succeeded. */
 export function commitStreamedClaim(
   request: FastifyRequest,
   scanId: string,
