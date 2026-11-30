@@ -615,10 +615,19 @@ describe('background runners reserve when they run', () => {
     const schedule = getScheduleStore().get(created.json().id)!;
     await getScheduleRunner().runSchedule(schedule);
     expect(usage(key.id)).toEqual({ used: 2, reserved: 0 });
+    // A run of a different text does not fit: 2 used + 8 > 9. (A rerun of the same text is a
+    // repeat, docs/billing-event.md rule 3: it is admitted on the room left and billed nothing new.)
+    const other = await post('/schedules', key.key, { text: distinct(2, 'other'), provider: ENGINE_PROVIDER, cron: '0 0 * * 0', name: 'other' });
+    expect(other.statusCode).toBe(402);
+    const otherSchedule = getScheduleStore().create({ name: 'other', text: distinct(2, 'other'), provider: ENGINE_PROVIDER, cron: '0 0 * * 0' } as never, key.id);
     const calls = control.extractCalls;
-    await getScheduleRunner().runSchedule(schedule); // 2 used + 8 > 9
+    await getScheduleRunner().runSchedule(otherSchedule);
     expect(control.extractCalls).toBe(calls);
-    expect(getScheduleStore().get(schedule.id)?.lastResult?.error).toBe('claim_cap_reached');
+    expect(getScheduleStore().get(otherSchedule.id)?.lastResult?.error).toBe('claim_cap_reached');
+    // The same schedule again is a repeat: it runs, and bills nothing new.
+    await getScheduleRunner().runSchedule(schedule);
+    expect(getScheduleStore().get(schedule.id)?.lastResult?.error).toBeUndefined();
+    expect(usage(key.id)).toEqual({ used: 2, reserved: 0 });
   });
 });
 

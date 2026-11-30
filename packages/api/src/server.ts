@@ -95,7 +95,7 @@ import { stopFullScanJobPruning } from './store/full-scan-jobs.js';
 import { FAULTLINE_API_VERSION } from './version.js';
 import { applyRouteAccess } from './lib/route-access.js';
 import { releaseClaims } from './plugins/claim-meter.js';
-import { isClaimLedgerUnavailable } from './store/claim-meter.js';
+import { isClaimCapReachedAtCommit, isClaimLedgerUnavailable } from './store/claim-meter.js';
 import { refuseMeasurementOutsideAllowlist, warnIfMeasurementKeyCollides } from './plugins/auth.js';
 
 const MAX_FILE_SIZE = 10_485_760; // 10MB
@@ -356,6 +356,8 @@ export function buildServer() {
   fastify.setErrorHandler((error: { statusCode?: number; code?: string; message?: string }, _request, reply) => {
     // A verdict whose usage row could not be written is never served (store/claim-meter.ts, H9).
     if (isClaimLedgerUnavailable(error)) return reply.status(503).send({ error: 'ledger_unavailable' });
+    // A repeat admitted on its record whose commit would pass the cap: nothing served (402).
+    if (isClaimCapReachedAtCommit(error)) return reply.status(402).send(error.body);
     const statusCode = error.statusCode ?? 500;
     const code = error.code ?? (statusCode === 404 ? 'NOT_FOUND' : statusCode === 400 ? 'VALIDATION_ERROR' : 'INTERNAL_ERROR');
     // For 5xx errors, suppress internal details to prevent information leakage

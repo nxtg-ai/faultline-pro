@@ -16,8 +16,8 @@ import type { Provider } from '../store/circuit-breaker.js';
 import { getScanCache } from '../store/cache.js';
 import { cacheCaller, requestOwner } from '../lib/cache-caller.js';
 import { buildEvidenceLinks } from '../lib/url-validator.js';
-import { commitClaims, engineVerifyCap, reserveClaims } from '../plugins/claim-meter.js';
-import { isClaimLedgerUnavailable } from '../store/claim-meter.js';
+import { bodyTextInput, commitClaims, engineVerifyCap, reserveClaims } from '../plugins/claim-meter.js';
+import { isClaimCommitRefused } from '../store/claim-meter.js';
 
 const BODY_SCHEMA = {
   type: 'object',
@@ -43,7 +43,7 @@ export async function deepRoutes(fastify: FastifyInstance): Promise<void> {
     {
       config: { access: 'key' },
       // Admission is not reserved: two requests admitted at the same time can both be served; the reservation build fixes that.
-      preHandler: [requireApiKey, rateLimitScan, enforceMonthlyCap, enforceProviderSpendCap, reserveClaims(engineVerifyCap())],
+      preHandler: [requireApiKey, rateLimitScan, enforceMonthlyCap, enforceProviderSpendCap, reserveClaims(engineVerifyCap(), bodyTextInput)],
       schema: { tags: ['Scan'], summary: 'Deep scan with URL evidence validation and scoring', body: BODY_SCHEMA },
     },
     async (request, reply) => {
@@ -64,7 +64,7 @@ export async function deepRoutes(fastify: FastifyInstance): Promise<void> {
         // Counted like a /scan cache hit: once, when what it serves holds a billable verdict.
         meterScan(keyId, cached.verifications);
         fireWebhookEvent('scan.complete', delivered, requestOwner(request));
-        return reply.status(200).send(withBilling(delivered));
+        return reply.status(200).send(withBilling(delivered, request.replayBilled));
       }
       reply.header('X-Cache', 'MISS');
 
@@ -96,10 +96,10 @@ export async function deepRoutes(fastify: FastifyInstance): Promise<void> {
           meterScan(keyId, result.verifications);
           fireWebhookEvent('scan.complete', delivered, requestOwner(request));
 
-          return reply.status(200).send(withBilling(delivered));
+          return reply.status(200).send(withBilling(delivered, request.replayBilled));
         } catch (err) {
           // Not a provider failure: no failover. No usage row, no result (503 ledger_unavailable).
-          if (isClaimLedgerUnavailable(err)) throw err;
+          if (isClaimCommitRefused(err)) throw err;
           cb.recordFailure(p);
           lastError = err instanceof Error ? err.message : String(err);
         }

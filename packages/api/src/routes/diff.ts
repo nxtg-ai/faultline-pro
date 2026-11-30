@@ -6,7 +6,13 @@ import { rateLimitScan } from '../plugins/ratelimit.js';
 import { enforceMonthlyCap } from '../plugins/usage-cap.js';
 import { meterScan } from '../lib/scan-quota.js';
 import { scanInRequestMode } from '../lib/grounding.js';
-import { commitClaimsAll, engineVerifyCap, reserveClaims } from '../plugins/claim-meter.js';
+import { commitClaimsAll, engineVerifyCap, reserveClaims, type RequestInputs } from '../plugins/claim-meter.js';
+
+/** Both texts of a diff, for the record lookup (a repeat of both is billed nothing new). */
+const diffInputs: RequestInputs = (request) => {
+  const { before, after, provider } = request.body as { before: string; after: string; provider?: string };
+  return [before, after].map((text) => ({ text, provider: provider ?? 'gemini' }));
+};
 import { scanWithSpend } from '../lib/scan-spend.js';
 
 type Provider = 'gemini' | 'openai' | 'claude' | 'perplexity' | 'mock';
@@ -69,7 +75,7 @@ export async function diffRoutes(fastify: FastifyInstance): Promise<void> {
     '/scan/diff',
     {
       config: { access: 'key' },
-      preHandler: [requireApiKey, rateLimitScan, enforceMonthlyCap, enforceProviderSpendCap, reserveClaims(engineVerifyCap(2))],
+      preHandler: [requireApiKey, rateLimitScan, enforceMonthlyCap, enforceProviderSpendCap, reserveClaims(engineVerifyCap(2), diffInputs)],
       schema: { tags: ['Scan'], summary: 'Diff two texts — new/removed/changed claims with inline view', body: BODY_SCHEMA },
     },
     async (request, reply) => {

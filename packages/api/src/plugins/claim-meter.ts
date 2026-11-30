@@ -3,7 +3,7 @@ import { getClaimMeter, type ClaimReservation } from '../store/claim-meter.js';
 import { billableClaims, committedClaim, ENGINE_VERIFY_CAP, isMeteredKey, recordScanId, reserveClaimsFor, type MeterRefusal } from '../lib/claim-meter.js';
 import type { Claim, VerificationResult } from '@nxtg/faultline/types.js';
 import { resolveVerifyPolicy } from './verify-cap.js';
-import { getReplayStore, replayKey, type ReplayEntry, type ReplayRequest } from '../store/replay.js';
+import { getReplayStore, replayKey, routeRequestKey, textSha256, type ReplayEntry, type ReplayRequest } from '../store/replay.js';
 import { cacheCaller } from '../lib/cache-caller.js';
 
 /**
@@ -126,8 +126,8 @@ function replayFor(request: FastifyRequest, scanId: string): string | undefined 
  * this one. The commit writes no row for them, and this request reports them
  * `already_billed`.
  */
-function noteBilledElsewhere(request: FastifyRequest, scanId: string, claimIds: string[]): void {
-  if (replayFor(request, scanId) === undefined || !request.keyId || claimIds.length === 0) return;
+function noteBilledElsewhere(request: FastifyRequest, scanId: string, claimIds: string[], recorded = false): void {
+  if ((!recorded && replayFor(request, scanId) === undefined) || !request.keyId || claimIds.length === 0) return;
   const existing = new Set(getClaimMeter().committedClaimIds(request.keyId, scanId));
   const billed = request.replayBilled ?? new Set<string>();
   for (const id of claimIds) if (existing.has(id)) billed.add(id);
@@ -139,9 +139,42 @@ function refuse(reply: FastifyReply, refusal: MeterRefusal): void {
 }
 
 /** Prehandler: reserve `max(request)` claims for the request's key, or refuse. */
-export function reserveClaims(max: MaxClaims): preHandlerAsyncHookHandler {
+/** The texts a request scans and the provider each runs on, read from the validated request (for the record lookup). */
+export type RequestInputs = (request: FastifyRequest) => Array<{ text: string; provider: string }> | null;
+
+/** The request body's `text` and `provider` (gemini by default, as every hosted scan route). */
+export const bodyTextInput: RequestInputs = (request) => {
+  const body = request.body as { text?: unknown; provider?: unknown } | undefined;
+  return typeof body?.text === 'string' ? [{ text: body.text, provider: typeof body.provider === 'string' ? body.provider : 'gemini' }] : null;
+};
+
+/** The route a request's repeats are matched on: its method and route pattern. */
+export const requestFamily = (request: FastifyRequest): string => `${request.method} ${request.routeOptions.url}`;
+
+/**
+ * True when every text the request scans was billed by this key, on this route,
+ * within the replay window (docs/billing-event.md rule 3): the request is a repeat.
+ * `family` names the route its runs are billed under (default: this route).
+ */
+export function isRecordedRepeat(request: FastifyRequest, inputs: RequestInputs | undefined, family: string = requestFamily(request)): boolean {
+  const keyId = request.keyId;
+  if (request.replay) return request.replay.result !== undefined || (request.replayBilled?.size ?? 0) > 0;
+  if (!inputs || !isMeteredKey(keyId)) return false;
+  const caller = cacheCaller(request);
+  const list = caller === null ? null : inputs(request);
+  if (caller === null || !list || list.length === 0) return false;
+  const meter = getClaimMeter();
+  return list.every((i) => meter.replayRecord(keyId, routeRequestKey(caller, family, textSha256(i.text), i.provider)) !== null);
+}
+
+/**
+ * Prehandler: reserve `max(request)` claims for the request's key, or refuse. A
+ * repeat of a recorded request (`inputs` names its texts) is sized after the record
+ * lookup: admitted on the room left, so a key at its cap may fetch it again.
+ */
+export function reserveClaims(max: MaxClaims, inputs?: RequestInputs): preHandlerAsyncHookHandler {
   return async function reserveClaimsHook(request: FastifyRequest, reply: FastifyReply): Promise<void> {
-    const outcome = reserveClaimsFor(request.keyId, max(request));
+    const outcome = reserveClaimsFor(request.keyId, max(request), new Date(), { repeat: isRecordedRepeat(request, inputs) });
     if (outcome.ok === false) {
       refuse(reply, outcome);
       return;
@@ -155,8 +188,10 @@ export function reserveClaims(max: MaxClaims): preHandlerAsyncHookHandler {
  * queue, bulk uploads): refuse now when the key could not reserve one run,
  * holding nothing. The runner reserves for real when it runs.
  */
-export function requireClaimHeadroom(max: MaxClaims): preHandlerAsyncHookHandler {
+export function requireClaimHeadroom(max: MaxClaims, inputs?: RequestInputs, family?: string): preHandlerAsyncHookHandler {
   return async function requireClaimHeadroomHook(request: FastifyRequest, reply: FastifyReply): Promise<void> {
+    // A repeat of recorded work needs no headroom: its run bills only claims with no row yet.
+    if (inputs && isRecordedRepeat(request, inputs, family)) return;
     const outcome = reserveClaimsFor(request.keyId, max(request));
     if (outcome.ok === false) {
       refuse(reply, outcome);
@@ -179,12 +214,20 @@ export function commitClaims(request: FastifyRequest, issuedScanId: string, resu
 export function commitClaimsAll(request: FastifyRequest, scans: Array<{ scanId: string; result: unknown; provider: string }>): number {
   const reservation = request.claimReservation;
   if (!reservation) return 0;
+  const caller = cacheCaller(request);
   const commits = scans.map((s) => {
     const scanId = recordScanId(s.scanId);
-    const replay = replayFor(request, scanId);
+    // POST /scan and the streams carry their record; every other route keys its repeats here.
+    const sha = (s.result as { inputSha256?: unknown } | null)?.inputSha256;
+    const replay = replayFor(request, scanId)
+      ?? (caller !== null && typeof sha === 'string' ? routeRequestKey(caller, requestFamily(request), sha, s.provider) : undefined);
     return { scanId, claims: billableClaims(s.result, s.provider), ...(replay !== undefined ? { replay } : {}) };
   });
-  for (const c of commits) noteBilledElsewhere(request, c.scanId, c.claims.map((claim) => claim.claimId));
+  for (const c of commits) {
+    // A repeat on any route: claims billed under the record's scan id are reported already billed.
+    const recorded = c.replay !== undefined && request.keyId ? getClaimMeter().replayRecord(request.keyId, c.replay) : null;
+    noteBilledElsewhere(request, recorded?.scanId ?? c.scanId, c.claims.map((claim) => claim.claimId), recorded !== null);
+  }
   return reservation.commitScans(commits);
 }
 

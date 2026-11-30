@@ -11,7 +11,7 @@ import {
 } from '@nxtg/faultline/cli/scan.js';
 import type { ManagedScanCostEvent } from './costs.js';
 import { PROVIDER_BUDGET_EXHAUSTED, providerBudgetRefuses } from '../plugins/provider-spend-cap.js';
-import { isClaimLedgerUnavailable } from './claim-meter.js';
+import { isClaimCapReachedAtCommit, isClaimCommitRefused } from './claim-meter.js';
 import { getReplayStore, type KeptJob } from './replay.js';
 
 /**
@@ -99,12 +99,14 @@ export type TerminalStatus = 'done' | 'stopped' | 'failed';
  * (the job waited in the queue and its metered key was disabled, expired or
  * deleted before it started), and 'ledger_unavailable' (the claim's usage row
  * could not be written, so its verdict was never recorded or shown, and the job
- * started no further claim).
+ * started no further claim), and 'claim_cap_reached' (a repeat of an earlier full
+ * scan, admitted on the room left, verified a claim the earlier one had not billed
+ * and the cap had no room for it: not recorded or shown, and the job stopped).
  */
-export type UnservedReason = ApiErrorReason | 'no_sourced_verdict' | 'not_attempted' | typeof PROVIDER_BUDGET_EXHAUSTED | 'key_revoked' | 'ledger_unavailable';
+export type UnservedReason = ApiErrorReason | 'no_sourced_verdict' | 'not_attempted' | typeof PROVIDER_BUDGET_EXHAUSTED | 'key_revoked' | 'ledger_unavailable' | 'claim_cap_reached';
 export const UNSERVED_REASONS: readonly UnservedReason[] = [
   'rate_limited', 'provider_out_of_credits', 'provider_unavailable', 'timeout', 'provider_error', 'provider_unparseable', 'output_truncated',
-  'no_sourced_verdict', 'not_attempted', PROVIDER_BUDGET_EXHAUSTED, 'key_revoked', 'ledger_unavailable',
+  'no_sourced_verdict', 'not_attempted', PROVIDER_BUDGET_EXHAUSTED, 'key_revoked', 'ledger_unavailable', 'claim_cap_reached',
 ];
 
 export interface UnservedClaim {
@@ -188,6 +190,8 @@ export interface FullScanJob {
   onVerdict?: (job: FullScanJob, index: number, verdict: VerificationResult) => void;
   /** Set when a verdict's usage row could not be written: that verdict and every later one are never recorded. */
   ledgerUnavailable?: boolean;
+  /** Why: the record was unwritable, or a repeat's new claims would pass the claim cap. */
+  commitRefusal?: 'ledger_unavailable' | 'claim_cap_reached';
   /** True when the claim meter holds a reservation for this job (a metered key with the meter on). */
   metered?: boolean;
 }
@@ -337,7 +341,7 @@ function claimProgress(job: FullScanJob): ClaimProgress[] {
     if (job.status === 'failed') return failedClaim(claimId, verdict, job.refusedReason);
     if (verdict === undefined) {
       if (!isTerminal(job.status)) return { claimId, status: 'pending' };
-      return { claimId, status: 'unserved', reason: job.ledgerUnavailable === true ? 'ledger_unavailable' : 'not_attempted' };
+      return { claimId, status: 'unserved', reason: job.ledgerUnavailable === true ? job.commitRefusal ?? 'ledger_unavailable' : 'not_attempted' };
     }
     if (verdict.apiError === true) return { claimId, status: 'unserved', reason: reasonOf(verdict), verdict };
     if (!isBillableVerdict(verdict)) return { claimId, status: 'unserved', reason: 'no_sourced_verdict', verdict };
@@ -716,8 +720,9 @@ class FullScanJobStore {
     try {
       job.onVerdict?.(job, index, guarded);
     } catch (err) {
-      if (!isClaimLedgerUnavailable(err)) throw err;
+      if (!isClaimCommitRefused(err)) throw err;
       job.ledgerUnavailable = true;
+      job.commitRefusal = isClaimCapReachedAtCommit(err) ? 'claim_cap_reached' : 'ledger_unavailable';
       job.controller.abort();
       return;
     }

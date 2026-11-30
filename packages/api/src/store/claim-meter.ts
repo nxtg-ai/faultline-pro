@@ -187,6 +187,8 @@ export class ClaimReservation {
     private holding: number,
     /** The key's Stripe customer when the claims were reserved: the payer of every row committed here. */
     readonly stripeCustomerId: string | null,
+    /** The key's cap when reserved: a commit of more rows than are held must still fit it. */
+    readonly cap: number = Number.POSITIVE_INFINITY,
   ) {}
 
   /** Claims still held. */
@@ -201,7 +203,7 @@ export class ClaimReservation {
 
   /** Record several scans' claims in one write: all of them or none. Throws ClaimLedgerUnavailableError. */
   commitScans(scans: ScanCommit[], now: Date = new Date()): number {
-    const added = this.meter.commitScans(this.keyId, scans, this.stripeCustomerId, now);
+    const added = this.meter.commitScans(this.keyId, scans, this.stripeCustomerId, now, { cap: this.cap, held: this.holding });
     this.free(Math.min(this.holding, added));
     return added;
   }
@@ -236,6 +238,31 @@ export class ClaimLedgerUnavailableError extends Error {
     super('ledger_unavailable');
     this.name = 'ClaimLedgerUnavailableError';
   }
+}
+
+/**
+ * Thrown by a commit that would write more rows than its reservation holds and
+ * than the key's cap has room for (a repeat admitted on its record, which then
+ * verified claims it had not billed). Nothing is written; the caller must not
+ * serve the verdicts, and the server answers 402 claim_cap_reached.
+ */
+export class ClaimCapReachedAtCommitError extends Error {
+  readonly statusCode = 402;
+  readonly code = 'claim_cap_reached';
+
+  constructor(readonly body: { error: 'claim_cap_reached'; cap: number; used: number; remaining: number; period: string; resetsAt: string }) {
+    super('claim_cap_reached');
+    this.name = 'ClaimCapReachedAtCommitError';
+  }
+}
+
+export function isClaimCapReachedAtCommit(err: unknown): err is ClaimCapReachedAtCommitError {
+  return err instanceof ClaimCapReachedAtCommitError;
+}
+
+/** A commit the meter refused: the verdicts must not be served (503 ledger_unavailable or 402 claim_cap_reached). */
+export function isClaimCommitRefused(err: unknown): err is ClaimLedgerUnavailableError | ClaimCapReachedAtCommitError {
+  return err instanceof ClaimLedgerUnavailableError || err instanceof ClaimCapReachedAtCommitError;
 }
 
 export function isClaimLedgerUnavailable(err: unknown): err is ClaimLedgerUnavailableError {
@@ -641,18 +668,23 @@ export class ClaimMeter {
     cap: number,
     stripeCustomerId: string | null,
     now: Date = new Date(),
+    options: { repeat?: boolean } = {},
   ): ReserveOutcome {
     this.ensureHydrated();
     if (!this.ledgerWritable()) return { ok: false, error: 'ledger_unavailable' };
     const period = currentMonth(now);
     const used = this.usage.get(usageKey(period, keyId))?.used ?? 0;
     const reserved = this.reservedFor(keyId);
-    const want = Math.max(0, Math.ceil(claims));
+    let want = Math.max(0, Math.ceil(claims));
+    // A repeat of a recorded request (docs/billing-event.md rule 3) is admitted on
+    // whatever room is left, none included: it is billed only for claims that have no
+    // row yet, and a commit that would pass the cap is refused then (402, unserved).
+    if (options.repeat === true) want = Math.min(want, Math.max(0, cap - used - reserved));
     if (used + reserved + want > cap) {
       return { ok: false, cap, used, remaining: Math.max(0, cap - used - reserved), period, resetsAt: periodResetsAt(now) };
     }
     this.reserved.set(keyId, reserved + want);
-    return { ok: true, reservation: new ClaimReservation(this, keyId, want, stripeCustomerId) };
+    return { ok: true, reservation: new ClaimReservation(this, keyId, want, stripeCustomerId, cap) };
   }
 
   /** Give back held claims (called by ClaimReservation). */
@@ -686,13 +718,25 @@ export class ClaimMeter {
     scans: ScanCommit[],
     stripeCustomerId: string | null,
     now: Date = new Date(),
+    capCheck?: { cap: number; held: number },
   ): number {
     this.ensureHydrated();
     const period = currentMonth(now);
     const rows: RowFields[] = [];
     const seen = new Set<string>();
     let refused = 0;
-    for (const { scanId, claims, replay } of scans) {
+    // BILLING DEDUP (docs/billing-event.md rule 3, every route): rows of a request
+    // that was billed within the window go under the scan id it was billed under,
+    // so a claim it already billed gets no second row. Also within this commit.
+    const billedUnder = new Map<string, string>();
+    for (const commit of scans) {
+      const { claims, replay } = commit;
+      let scanId = commit.scanId;
+      if (replay !== undefined) {
+        const recorded = billedUnder.get(replay) ?? this.replayRecord(keyId, replay, now)?.scanId;
+        if (recorded !== undefined) scanId = recorded;
+        else billedUnder.set(replay, scanId);
+      }
       for (const claim of claims) {
         if (!VERDICTS.has(claim.verdict)) continue;
         if (!UUID_PATTERN.test(scanId) || claim.claimId.length === 0 || claim.claimId.length > MAX_CLAIM_ID_LENGTH) {
@@ -720,6 +764,16 @@ export class ClaimMeter {
     if (refused > 0) {
       this.refused += refused;
       warnRefused(refused);
+    }
+    if (capCheck && rows.length > capCheck.held) {
+      const used = this.usage.get(usageKey(period, keyId))?.used ?? 0;
+      const others = Math.max(0, this.reservedFor(keyId) - capCheck.held);
+      if (used + others + rows.length > capCheck.cap) {
+        throw new ClaimCapReachedAtCommitError({
+          error: 'claim_cap_reached', cap: capCheck.cap, used, remaining: Math.max(0, capCheck.cap - used - others),
+          period, resetsAt: periodResetsAt(now),
+        });
+      }
     }
     if (!this.appendRows(rows, now)) throw new ClaimLedgerUnavailableError();
     return rows.length;

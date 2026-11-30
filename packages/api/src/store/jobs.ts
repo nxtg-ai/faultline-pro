@@ -6,6 +6,9 @@ import type { WebhookEventOwner } from './webhooks.js';
 import { getAuditLogger } from './audit.js';
 import { fetchOutbound } from '../lib/outbound-url.js';
 import { ENGINE_VERIFY_CAP, meteredScan } from '../lib/claim-meter.js';
+
+/** The route a job's runs are billed under, for repeats (docs/billing-event.md rule 3). */
+export const JOBS_FAMILY = 'POST /jobs';
 import { PROVIDER_BUDGET_EXHAUSTED, providerBudgetRefuses } from '../plugins/provider-spend-cap.js';
 import type { ManagedScanCostEvent } from './costs.js';
 
@@ -186,8 +189,9 @@ class JobScheduler {
       const ownerKeyId = owner !== null && owner !== 'public' ? owner.keyId : 'unknown';
       // Each run is metered against the creator's key; over its cap the run fails unscanned.
       const meterKeyId = owner !== null && owner !== 'public' ? owner.keyId : undefined;
-      const result = await meteredScan(meterKeyId, ENGINE_VERIFY_CAP, randomUUID(), job.provider,
-        () => scanWithSpend({ text: job.text, provider: job.provider, keyId: ownerKeyId }, () => scanInRequestMode(job.text, job.provider)));
+      const result = await meteredScan(meterKeyId, ENGINE_VERIFY_CAP, randomUUID(), job.provider ?? 'gemini',
+        () => scanWithSpend({ text: job.text, provider: job.provider, keyId: ownerKeyId }, () => scanInRequestMode(job.text, job.provider)),
+        { family: JOBS_FAMILY, text: job.text });
       const nextRunAt = new Date(Date.now() + job.intervalMs).toISOString();
       getJobStore().update(job.id, {
         lastRunAt: now,

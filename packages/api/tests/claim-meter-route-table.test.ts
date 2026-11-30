@@ -23,6 +23,12 @@
 //     fails (a full volume). No verdict reaches the caller or any other surface:
 //     the response, a stream event, a job or queue result, a full-scan poll, a
 //     webhook, the claim index or the scan store. Nothing is debited or held.
+//  6. Each verifying route is called twice by one key with the same text (docs/
+//     billing-event.md rule 3): the repeat writes no new usage row.
+//  7. The same, with the key's cap lowered to what it has used before the repeat:
+//     the repeat is not refused 402 (the reservation is sized after the record is
+//     looked up) and writes no row. Routes whose text is unknown until the handler
+//     parses an upload are listed in AT_CAP_UNKNOWN_TEXT with the reason.
 //  Red control: a route added to the test server that calls the engine without
 //  the meter is found in step 1 and flagged in step 2.
 //
@@ -51,7 +57,7 @@ import { getTemplateStore } from '../src/store/templates.js';
 import { getScheduleStore, resetScheduleStore, resetScheduleRunner } from '../src/store/schedules.js';
 import { getJobScheduler, getJobStore, resetJobStore, resetJobScheduler } from '../src/store/jobs.js';
 import { getScanQueue, resetScanQueue } from '../src/store/scan-queue.js';
-import { resetFullScanJobStore } from '../src/store/full-scan-jobs.js';
+import { getFullScanJobStore, resetFullScanJobStore } from '../src/store/full-scan-jobs.js';
 import { resetFullScanEstimateLimiter } from '../src/routes/full-scan.js';
 
 // Upload text passes straight through, so an uploaded file's marker reaches the provider.
@@ -230,7 +236,7 @@ const sentence = (marker: string) => `${marker} says the Eiffel Tower is in Pari
 interface Probe { statusCode: number; body?: string }
 
 /** Call one route as `key`, its submitted text carrying `marker`. Routes that need set-up get it here. */
-async function probe(app: FastifyInstance, r: RouteRow, key: Key, marker: string): Promise<Probe> {
+async function probe(app: FastifyInstance, r: RouteRow, key: Key, marker: string, attempt = 1): Promise<Probe> {
   const name = `${r.method} ${r.url}`;
   const json = { 'x-api-key': key.key, 'content-type': 'application/json' };
   const send = async (method: string, url: string, payload?: object, headers: Record<string, string> = {}) =>
@@ -250,7 +256,7 @@ async function probe(app: FastifyInstance, r: RouteRow, key: Key, marker: string
     case 'POST /scan/full': {
       const est = await send('POST', '/scan/full/estimate', { text: sentence(marker), provider: ENGINE_PROVIDER });
       const estimateId = (est.json() as { estimateId?: string }).estimateId ?? 'none';
-      return send('POST', r.url, { estimateId }, { 'idempotency-key': `idem-${marker.toLowerCase()}-0001` });
+      return send('POST', r.url, { estimateId }, { 'idempotency-key': `idem-${marker.toLowerCase()}-000${attempt}` });
     }
     case 'POST /scan/template/:id': {
       const tpl = getTemplateStore().create(`tpl-${marker}`, { provider: ENGINE_PROVIDER }, key.id);
@@ -448,6 +454,59 @@ async function sweepLedgerDown(app: FastifyInstance, verifying: RouteRow[], key:
   return violations;
 }
 
+/** Routes that cannot look the record up before reserving, with the reason (step 7). */
+const AT_CAP_UNKNOWN_TEXT: Readonly<Record<string, string>> = {
+  'POST /scan/upload': 'the text is extracted from the uploaded file in the handler, after the reservation; a repeat still bills no new row (step 6)',
+  'POST /scan/bulk': 'the texts are inside the uploaded archive, unknown when the submit checks headroom; each run looks its record up (step 6)',
+};
+
+/** Wait for every full-scan job to finish (a key may run one at a time). */
+async function fullScansIdle(): Promise<void> {
+  for (let i = 0; i < 400 && getFullScanJobStore().runningCount() > 0; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+}
+
+const usageRows = (keyId: string) => getClaimMeter().page(0, 100_000).records.filter((row) => row.keyId === keyId && row.kind === 'usage').length;
+
+/** No background run of `keyId` failed. */
+function runnersClean(keyId: string): boolean {
+  return getScanQueue().list(keyId).every((item) => item.status !== 'failed')
+    && getJobStore().list().every((job) => job.lastError === undefined)
+    && getScheduleStore().list(keyId).every((s) => s.history.every((run) => run.error === undefined));
+}
+
+/**
+ * Steps 6 and 7: each verifying route, called twice by one key with the same text.
+ * The repeat writes no new usage row; with `atCap`, the key's cap is lowered to what
+ * it used before the repeat, and the repeat must not be refused either.
+ */
+async function sweepRepeat(app: FastifyInstance, verifying: RouteRow[], atCap: boolean): Promise<Violation[]> {
+  const violations: Violation[] = [];
+  for (const [i, r] of verifying.entries()) {
+    const route = `${r.method} ${r.url}`;
+    if (atCap && route in AT_CAP_UNKNOWN_TEXT) continue;
+    resetState();
+    const key = getKeyStore().create(`repeat-${atCap ? 'cap' : 'roomy'}-${i}`, ['scan', 'pro'], undefined, { claimCap: 1_000_000, metered: true });
+    const marker = markerFor(atCap ? 'H' : 'G', i);
+    const first = await probe(app, r, key, marker, 1);
+    await driveRunners();
+    await fullScansIdle();
+    const billed = usageRows(key.id);
+    if (first.statusCode >= 400 || billed === 0) {
+      violations.push({ route, reason: `the first call billed nothing (status ${first.statusCode}), so the sweep proves nothing` });
+      continue;
+    }
+    if (atCap) getKeyStore().update(key.id, { claimCap: getClaimMeter().usageFor(key.id).used });
+    const repeat = await probe(app, r, key, marker, 2);
+    await driveRunners();
+    await fullScansIdle();
+    if (repeat.statusCode >= 400) violations.push({ route, reason: `the repeat answered ${repeat.statusCode}` });
+    else if (usageRows(key.id) !== billed) violations.push({ route, reason: `the repeat billed again (${billed} rows, then ${usageRows(key.id)})` });
+    else if (!runnersClean(key.id)) violations.push({ route, reason: 'a background run of the repeat failed' });
+  }
+  return violations;
+}
+
 describe('every verifying route is metered', () => {
   it('finds the verifying routes by behaviour, and each refuses a zero-cap key before any provider call', async () => {
     verified.length = 0;
@@ -479,6 +538,11 @@ describe('every verifying route is metered', () => {
       // Step 4: a payer rebound, or cleared, while a route's provider call is in flight bills nothing to the new binding.
       expect(await sweepRebind(app, verifying, (i) => `cus_Rebound${i}`)).toEqual([]);
       expect(await sweepRebind(app, verifying, () => null)).toEqual([]);
+
+      // Steps 6 and 7: a repeat by the same key bills nothing new, at its cap too.
+      expect(await sweepRepeat(app, verifying, false)).toEqual([]);
+      expect(await sweepRepeat(app, verifying, true)).toEqual([]);
+      for (const reason of Object.values(AT_CAP_UNKNOWN_TEXT)) expect(reason.length).toBeGreaterThan(20);
 
       // Step 5: with the usage record unwritable, no route serves a verdict anywhere.
       const unwritable = getKeyStore().create('unwritable', ['scan', 'pro'], undefined, { claimCap: 1_000_000, metered: true });

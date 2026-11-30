@@ -35,10 +35,10 @@ import { buildEuComplianceReport, evaluateComplianceGate } from '@nxtg/faultline
 import { resolveVerifyPolicy, withVerificationTier, type VerifyPolicy } from '../plugins/verify-cap.js';
 import { isExtractionError, type ExtractionError } from '@nxtg/faultline/providers/extraction-error.js';
 import { sendExtractionFailed } from '../lib/extraction-failure.js';
-import { commitClaims, newlyBilled, openReplay, planVerifyCap, recordReplayResult, replayAware, replayResume, replayScanId, reserveClaims } from '../plugins/claim-meter.js';
+import { commitClaims, newlyBilled, openReplay, planVerifyCap, type RequestInputs, recordReplayResult, replayAware, replayResume, replayScanId, reserveClaims } from '../plugins/claim-meter.js';
 import { requestGrounding } from '../lib/grounding.js';
 import type { ReplayRequest } from '../store/replay.js';
-import { isClaimLedgerUnavailable } from '../store/claim-meter.js';
+import { isClaimCommitRefused } from '../store/claim-meter.js';
 
 
 const PROVIDER_ENUM = ['gemini', 'openai', 'claude', 'perplexity', 'mock'] as const;
@@ -156,6 +156,14 @@ function sendRecorded(request: FastifyRequest, reply: FastifyReply, recorded: Re
   return reply.status(200).send(withBilling(delivered, request.replayBilled));
 }
 
+/** A template scan's text and the provider it will run on, for the record lookup. */
+const templateInputs: RequestInputs = (request) => {
+  const template = getTemplateStore().get((request.params as { id?: string }).id ?? '');
+  const body = request.body as ScanTemplateBody | undefined;
+  if (!template || !body) return null;
+  return [{ text: body.text, provider: entitledProvider(request, body.provider ?? template.provider) ?? 'gemini' }];
+};
+
 export async function scanRoutes(fastify: FastifyInstance): Promise<void> {
   fastify.post<{ Body: ScanBody }>(
     '/scan',
@@ -230,7 +238,7 @@ export async function scanRoutes(fastify: FastifyInstance): Promise<void> {
           return reply.status(200).send(withBilling(delivered, request.replayBilled));
         } catch (err) {
           // No usage row, no result: the server answers 503 ledger_unavailable.
-          if (isClaimLedgerUnavailable(err)) throw err;
+          if (isClaimCommitRefused(err)) throw err;
           if (isConsensusUnavailableError(err)) {
             return reply.status(503).send({ error: 'consensus_unavailable', message: CONSENSUS_UNAVAILABLE_MESSAGE });
           }
@@ -371,7 +379,7 @@ export async function scanRoutes(fastify: FastifyInstance): Promise<void> {
         } catch (err) {
           // None is a provider failure: no failover to another paid provider (a committed
           // scan is billed; a second provider would bill it again).
-          if (isInvalidVerdictError(err) || isClaimLedgerUnavailable(err) || committed) throw err;
+          if (isInvalidVerdictError(err) || isClaimCommitRefused(err) || committed) throw err;
           cb.recordFailure(p);
           attempted.push(p);
           lastFailure = err;
@@ -407,7 +415,7 @@ export async function scanRoutes(fastify: FastifyInstance): Promise<void> {
     '/scan/template/:id',
     {
       config: { access: 'owner' },
-      preHandler: [requireApiKey, rateLimitScan, enforceMonthlyCap, enforceProviderSpendCap, reserveClaims(planVerifyCap)],
+      preHandler: [requireApiKey, rateLimitScan, enforceMonthlyCap, enforceProviderSpendCap, reserveClaims(planVerifyCap, templateInputs)],
       schema: {
         tags: ['Scan'],
         summary: 'Scan text using a saved template',
@@ -444,7 +452,7 @@ export async function scanRoutes(fastify: FastifyInstance): Promise<void> {
       commitClaims(request, delivered.scanId, result, effectiveProvider);
       fireWebhookEvent('scan.complete', delivered, requestOwner(request));
 
-      return reply.status(200).send(withBilling(delivered));
+      return reply.status(200).send(withBilling(delivered, request.replayBilled));
     },
   );
 }

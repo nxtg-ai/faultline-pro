@@ -16,7 +16,8 @@ import { isServerKeyId, resolveEntitledTier } from '../plugins/consensus-entitle
 import { recordProviderSpend } from '../store/provider-spend.js';
 import type { Claim, VerificationResult } from '@nxtg/faultline/types.js';
 import { committedClaim, jobRecordScanId, meterCheck, reserveClaimsFor } from '../lib/claim-meter.js';
-import type { ClaimReservation } from '../store/claim-meter.js';
+import { getClaimMeter, type ClaimReservation } from '../store/claim-meter.js';
+import { ownerCaller, routeRequestKey, textSha256 } from '../store/replay.js';
 import { getUsageMeter } from '../store/usage.js';
 import {
   getCostStore,
@@ -281,10 +282,13 @@ export function billableFactClaims(estimate: { factClaims: number; claims?: Clai
  * hook), so no poll, stop or result shows a billable verdict that has no row.
  * Throws ClaimLedgerUnavailableError when the row cannot be written.
  */
-function commitJobVerdict(reservation: ClaimReservation, job: FullScanJob, index: number, verdict: VerificationResult): void {
+function commitJobVerdict(reservation: ClaimReservation, job: FullScanJob, index: number, verdict: VerificationResult, replay?: string): void {
   const claim = committedClaim(job.factIds[index] ?? verdict.claimId, verdict, job.provider);
-  if (claim) reservation.commit(jobRecordScanId(job.jobId), [claim]);
+  if (claim) reservation.commitScans([{ scanId: jobRecordScanId(job.jobId), claims: [claim], ...(replay !== undefined ? { replay } : {}) }]);
 }
+
+/** The route a full scan's claims are billed under, for repeats. */
+const FULL_SCAN_FAMILY = 'POST /scan/full';
 
 // ── Routes ──────────────────────────────────────────────────────────────────
 
@@ -420,7 +424,14 @@ export async function fullScanRoutes(fastify: FastifyInstance): Promise<void> {
       if (quoted && !admitMonthlyScans(request, reply, 1)) return reply;
       // The claim meter reserves the estimate's billable fact claims (an estimate reserves
       // nothing). A coverage re-check is never billed, so it reserves nothing either.
-      const metered = reserveClaimsFor(request.keyId, billableFactClaims(estimate));
+      // A full scan of a text this key ran within 7 days is a repeat (docs/billing-event.md rule 3):
+      // its rows go under the earlier job's scan id, so claims billed there are not billed again,
+      // and it is admitted on the room left (sized after the record lookup).
+      const replay = typeof estimate.text === 'string' && request.keyId !== undefined
+        ? routeRequestKey(ownerCaller(request.keyId), FULL_SCAN_FAMILY, textSha256(estimate.text), estimate.provider)
+        : undefined;
+      const repeat = replay !== undefined && request.keyId !== undefined && getClaimMeter().replayRecord(request.keyId, replay) !== null;
+      const metered = reserveClaimsFor(request.keyId, billableFactClaims(estimate), new Date(), { repeat });
       if (metered.ok === false) return reply.status(metered.statusCode).send(metered.body);
 
       const job = store.startJob(estimate, {
@@ -431,7 +442,7 @@ export async function fullScanRoutes(fastify: FastifyInstance): Promise<void> {
       const reservation = metered.reservation;
       if (reservation) {
         job.metered = true;
-        job.onVerdict = (running, index, verdict) => commitJobVerdict(reservation, running, index, verdict);
+        job.onVerdict = (running, index, verdict) => commitJobVerdict(reservation, running, index, verdict, replay);
         // Every verdict was committed as it landed; what is still held is released.
         job.onTerminal = () => reservation.release();
       }

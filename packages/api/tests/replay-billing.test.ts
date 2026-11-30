@@ -443,3 +443,32 @@ describe.each(['GET', 'POST'] as const)('%s /scan/stream: billed when recorded, 
     expect(billed(key.id).length).toBe(3);
   });
 });
+
+// Every other verifying route: a repeat is verified again but billed nothing new (billing dedup
+// at the meter), and it is admitted on the room left; claims it had not billed must still fit.
+describe('POST /scan/deep: a repeat is re-verified, never billed twice, and never past the cap', () => {
+  const deep = (key: string) => app.inject({ method: 'POST', url: '/scan/deep', headers: { 'x-api-key': key, 'content-type': 'application/json' }, payload: { text: THREE, provider: ENGINE_PROVIDER } });
+
+  it('a repeat at the cap whose new verdicts need room is refused 402 with nothing served and no row', async () => {
+    const key = customer(100);
+    control.failing.add('c2'); // a provider error: c1 and c3 are billed, c2 is not
+    expect((await deep(key.key)).statusCode).toBe(200);
+    expect(billed(key.id).sort()).toEqual(['c1', 'c3']);
+    getKeyStore().update(key.id, { claimCap: 2 });
+    control.failing.clear();
+    // Now c2 gets a billable verdict: one new claim, and no room for it.
+    const refused = await deep(key.key);
+    expect(refused.statusCode).toBe(402);
+    expect(refused.json()).toMatchObject({ error: 'claim_cap_reached', cap: 2, used: 2 });
+    expect(refused.body).not.toContain('"verifications"');
+    expect(billed(key.id).sort()).toEqual(['c1', 'c3']);
+    expect(usage(key.id)).toEqual({ used: 2, reserved: 0 });
+    // With room for it, the repeat bills only c2, and says the others were billed already.
+    getKeyStore().update(key.id, { claimCap: 3 });
+    const ok = await deep(key.key);
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json().billing.billedClaims).toBe(1);
+    expect(billed(key.id).sort()).toEqual(['c1', 'c2', 'c3']);
+  });
+});
+

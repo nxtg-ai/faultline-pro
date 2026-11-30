@@ -8,8 +8,8 @@ import { enforceProviderSpendCap } from '../plugins/provider-spend-cap.js';
 import { scanInRequestMode } from '../lib/grounding.js';
 import { scanWithSpend } from '../lib/scan-spend.js';
 import type { ScanResult } from '@nxtg/faultline/cli/scan.js';
-import { commitClaims, engineVerifyCap, reserveClaims } from '../plugins/claim-meter.js';
-import { isClaimLedgerUnavailable } from '../store/claim-meter.js';
+import { bodyTextInput, commitClaims, engineVerifyCap, reserveClaims } from '../plugins/claim-meter.js';
+import { isClaimCommitRefused } from '../store/claim-meter.js';
 
 // ── EU AI Act Article Reference Data ────────────────────────────────────────
 
@@ -285,7 +285,7 @@ export async function euReportRoutes(fastify: FastifyInstance): Promise<void> {
     '/scan/eu-report',
     {
       config: { access: 'key' },
-      preHandler: [requireApiKey, enforceMonthlyCap, enforceProviderSpendCap, reserveClaims(engineVerifyCap())],
+      preHandler: [requireApiKey, enforceMonthlyCap, enforceProviderSpendCap, reserveClaims(engineVerifyCap(), bodyTextInput)],
       schema: { tags: ['Compliance'], summary: 'Generate EU AI Act compliance PDF report', body: BODY_SCHEMA },
     },
     async (request, reply) => {
@@ -304,7 +304,7 @@ export async function euReportRoutes(fastify: FastifyInstance): Promise<void> {
           .send(pdf);
       } catch (err) {
         // No usage row, no result: the server answers 503 ledger_unavailable (store/claim-meter.ts).
-        if (isClaimLedgerUnavailable(err)) throw err;
+        if (isClaimCommitRefused(err)) throw err;
         const message = err instanceof Error ? err.message : String(err);
         return reply.status(500).send({ error: message });
       }

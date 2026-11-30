@@ -19,7 +19,7 @@ import { isExtractionError } from '@nxtg/faultline/providers/extraction-error.js
 import { extractionFailedBody } from '../lib/extraction-failure.js';
 import { randomUUID } from 'node:crypto';
 import { commitStreamedClaim, newlyBilled, openReplay, planVerifyCap, recordReplayResult, releaseClaims, replayAware, replayResume, reserveClaims } from '../plugins/claim-meter.js';
-import { isClaimLedgerUnavailable } from '../store/claim-meter.js';
+import { isClaimCapReachedAtCommit, isClaimLedgerUnavailable } from '../store/claim-meter.js';
 import { billingFor } from '../lib/billing.js';
 import { getReplayStore } from '../store/replay.js';
 import { scanReplayRequest } from './scan.js';
@@ -111,6 +111,7 @@ const OUT_OF_CREDITS_STREAM_ERROR =
  */
 function streamErrorEvent(err: unknown): Record<string, unknown> {
   if (isClaimLedgerUnavailable(err)) return { type: 'error', error: 'ledger_unavailable', message: LEDGER_UNAVAILABLE_STREAM_ERROR };
+  if (isClaimCapReachedAtCommit(err)) return { type: 'error', ...err.body, message: 'The claim cap cannot cover the claims this scan has not billed yet, so they were not sent.' };
   if (isConsensusUnavailableError(err)) return { type: 'error', error: 'consensus_unavailable', message: CONSENSUS_UNAVAILABLE_MESSAGE };
   if (isExtractionError(err)) {
     const message = err.reason === 'provider_out_of_credits' ? OUT_OF_CREDITS_STREAM_ERROR : EXTRACTION_STREAM_ERROR;

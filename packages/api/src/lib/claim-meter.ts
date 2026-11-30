@@ -23,6 +23,7 @@ import {
   type ClaimReservation,
   type CommittedClaim,
 } from '../store/claim-meter.js';
+import { ownerCaller, routeRequestKey, textSha256 } from '../store/replay.js';
 
 /** The most claims one scan verifies when a route passes no cap to the engine. */
 export const ENGINE_VERIFY_CAP = DEFAULT_VERIFY_CAP;
@@ -115,11 +116,12 @@ export function claimCapReachedBody(refusal: ClaimCapRefusal): ClaimCapReachedBo
  * only to work reserved after the change. Every verifying route, background
  * runner and full-scan job reserves through this function.
  */
-export function reserveClaimsFor(keyId: string | undefined, claims: number, now: Date = new Date()): MeterOutcome {
+export function reserveClaimsFor(keyId: string | undefined, claims: number, now: Date = new Date(), options: { repeat?: boolean } = {}): MeterOutcome {
   const check = meterCheck(keyId, now);
   if (check.kind === 'unmetered') return { ok: true };
   if (check.kind === 'refused') return check.refusal;
-  const outcome = getClaimMeter().reserve(check.key.id, claims, check.key.claimCap, check.key.stripeCustomerId ?? null, now);
+  // A repeat of a recorded request is sized after the record lookup: admitted on the room left.
+  const outcome = getClaimMeter().reserve(check.key.id, claims, check.key.claimCap, check.key.stripeCustomerId ?? null, now, options);
   if (outcome.ok === false) {
     // The usage record cannot be written: refused before any provider call (store/claim-meter.ts, H9).
     if ('error' in outcome) return LEDGER_UNAVAILABLE;
@@ -203,12 +205,20 @@ export async function meteredScan<T>(
   scanId: string,
   provider: string,
   run: () => Promise<T>,
+  repeat?: { family: string; text?: string },
 ): Promise<T> {
-  const outcome = reserveClaimsFor(keyId, maxClaims);
+  // A run of the same text by the same key within 7 days is a repeat (docs/billing-event.md
+  // rule 3): sized after its record is looked up, and billed only for claims with no row yet.
+  const keyOf = (sha: string) => (keyId && repeat ? routeRequestKey(ownerCaller(keyId), repeat.family, sha, provider ?? 'gemini') : undefined);
+  const knownKey = repeat?.text !== undefined ? keyOf(textSha256(repeat.text)) : undefined;
+  const recorded = knownKey !== undefined && keyId !== undefined && getClaimMeter().replayRecord(keyId, knownKey) !== null;
+  const outcome = reserveClaimsFor(keyId, maxClaims, new Date(), { repeat: recorded });
   if (outcome.ok === false) throw new ClaimMeterRefusedError(outcome);
   try {
     const result = await run();
-    outcome.reservation?.commit(scanId, billableClaims(result, provider));
+    const sha = (result as { inputSha256?: unknown } | null)?.inputSha256;
+    const replay = typeof sha === 'string' ? keyOf(sha) : undefined;
+    outcome.reservation?.commitScans([{ scanId, claims: billableClaims(result, provider), ...(replay !== undefined ? { replay } : {}) }]);
     return result;
   } finally {
     outcome.reservation?.release();

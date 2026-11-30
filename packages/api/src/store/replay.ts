@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import type { Claim, VerificationResult } from '@nxtg/faultline/types.js';
 import { abstainScanWithoutSource, abstainWithoutSource } from '@nxtg/faultline/lib/verdict-guard.js';
 import { claimMeterLedgerPath, getClaimMeter, REPLAY_WINDOW_MS } from './claim-meter.js';
+import { requestGrounding } from '../lib/grounding.js';
 
 /**
  * replay.ts — a recorded request, served again unbilled (docs/billing-event.md rule 3).
@@ -87,6 +88,22 @@ export function replayKey(request: ReplayRequest): string {
   return sha256(JSON.stringify(['scan-v1', request.caller, sha256(request.text), request.provider, request.verifyCap,
     canonical(request.pipelineConfig ?? null), request.grounding]));
 }
+
+/**
+ * The same request on a route that does not serve from a record (every verifying
+ * route but POST /scan and the streams): the caller, the route (`family`), the
+ * SHA-256 of the whole input, the provider and the grounding mode. It keys billing
+ * dedup only: a repeat is verified again and billed nothing new (ClaimMeter.commitScans).
+ */
+export function routeRequestKey(caller: string, family: string, inputSha256: string, provider: string): string {
+  return sha256(JSON.stringify(['route-v1', caller, family, inputSha256, provider, requestGrounding()]));
+}
+
+/** The SHA-256 of a text, as the engine fingerprints a scan's input (ScanResult.inputSha256). */
+export const textSha256 = (text: string): string => sha256(text);
+
+/** The caller of a key's own work (cacheCaller for any key but the server key): background runs use it. */
+export const ownerCaller = (keyId: string): string => `${keyId}\u0000${keyId}`;
 
 /** One request's record. */
 export interface ReplayEntry {

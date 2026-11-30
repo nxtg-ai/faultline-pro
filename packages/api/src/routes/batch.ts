@@ -17,7 +17,7 @@ import { admitMonthlyScans } from '../plugins/usage-cap.js';
 import type { Tier } from '../store/ratelimit.js';
 import { getCircuitBreaker } from '../store/circuit-breaker.js';
 import type { Provider } from '../store/circuit-breaker.js';
-import { commitClaimsAll, reserveClaims, type MaxClaims } from '../plugins/claim-meter.js';
+import { commitClaimsAll, reserveClaims, type MaxClaims, type RequestInputs } from '../plugins/claim-meter.js';
 import { ENGINE_VERIFY_CAP } from '../lib/claim-meter.js';
 
 const BODY_SCHEMA = {
@@ -78,6 +78,12 @@ async function scanWithProvider(
 }
 
 /** Every text in the batch may verify up to the engine's cap. */
+/** Every text of a batch, for the record lookup. */
+const batchInputs: RequestInputs = (request) => {
+  const body = request.body as BatchScanBody | undefined;
+  return body?.texts ? body.texts.map((text) => ({ text, provider: body.provider ?? 'gemini' })) : null;
+};
+
 const batchMaxClaims: MaxClaims = (request) => ((request.body as BatchScanBody | undefined)?.texts?.length ?? 1) * ENGINE_VERIFY_CAP;
 /**
  * Monthly-cap admission for a batch: every text is a scan, so the whole batch is
@@ -94,7 +100,7 @@ export async function batchRoutes(fastify: FastifyInstance): Promise<void> {
     '/scan/batch',
     {
       config: { access: 'key' },
-      preHandler: [requireApiKey, enforceMonthlyCapForBatch, enforceProviderSpendCap, reserveClaims(batchMaxClaims)],
+      preHandler: [requireApiKey, enforceMonthlyCapForBatch, enforceProviderSpendCap, reserveClaims(batchMaxClaims, batchInputs)],
       schema: { tags: ['Scan'], summary: 'Batch scan multiple texts (1–10)', body: BODY_SCHEMA },
     },
     async (request, reply) => {
