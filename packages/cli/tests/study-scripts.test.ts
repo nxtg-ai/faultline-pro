@@ -145,11 +145,28 @@ describe('scripts/lib/sentence-map.mjs agrees with the engine', () => {
     expect(all.filter((c) => sm.sentenceIndexesOfClaim(sentences, c.text).includes(i)).map((c) => c.text)).toEqual(['It holds more than 4,000 works on paper.']);
   });
 
-  it('finds the target sentence across quote and whitespace differences, and only an exact one', () => {
+  it('finds the target sentence across quote and whitespace differences; a non-sentence is not found', () => {
     const sentences = ['Their “fuel” spend fell.', 'Costs rose  sharply.'];
     expect(sm.targetSentenceIndex(sentences, 'Their "fuel" spend fell.')).toBe(0);
     expect(sm.targetSentenceIndex(sentences, 'Costs rose sharply.')).toBe(1);
     expect(sm.targetSentenceIndex(sentences, 'Costs rose.')).toBe(-1);
+  });
+
+  // Prereg amendment A1: a case may quote a fragment of its sentence.
+  it('maps a fragment to the one sentence that contains it, and refuses an ambiguous fragment', () => {
+    const sentences = [
+      'The survey of 300 leaders found AI’s share rose from 0.4% to 2.7% in a year; most buyers increased spend.',
+      'Revenue grew 12% in the quarter.',
+      'Costs grew 12% in the quarter.',
+    ];
+    expect(sm.targetSentenceIndex(sentences, "found AI's share rose from 0.4% to 2.7% in a year")).toBe(0);
+    expect(sm.targetSentenceIndex(sentences, 'grew 12% in the quarter')).toBe(-1);
+    expect(sm.targetSentenceIndex(sentences, '')).toBe(-1);
+  });
+
+  it('maps a target the splitter cut in two to the sentence where it starts', () => {
+    const sentences = ['Salesforce said on Nov. 5 that usage grew 21x.', 'In three months it doubled.'];
+    expect(sm.targetSentenceIndex(sentences, 'Salesforce said on Nov. 5 that usage grew 21x. In three months it doubled.')).toBe(0);
   });
 });
 
