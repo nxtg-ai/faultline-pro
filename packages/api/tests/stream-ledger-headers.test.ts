@@ -215,4 +215,38 @@ describe.each(['GET', 'POST'] as const)('%s /scan/stream: success headers and th
     expect(getClaimMeter().usageFor(key.id).used).toBe(1);
     expect(getClaimMeter().reservedFor(key.id)).toBe(0);
   });
+
+  // Rule 2 (docs/billing-event.md): billing never depends on delivery. A verdict recorded after
+  // the client went away is billed; nothing is voided for it.
+  it('a verdict recorded after the client disconnected mid-stream is billed, and nothing stays held', async () => {
+    const key = metered();
+    const openC2 = gate('c2');
+    const s = openStream(method, key.key, TWO);
+    await until(() => s.events.some((e) => e.type === 'claim_verified'), 'c1 to arrive');
+    s.req.destroy();
+    await settle();
+    openC2();
+    await until(() => getClaimMeter().usageFor(key.id).used === 2 && getClaimMeter().reservedFor(key.id) === 0, 'c2 to be recorded and the hold released');
+    expect(getClaimMeter().page(0, 100).records.filter((r) => r.keyId === key.id).map((r) => [r.kind, r.claimId])).toEqual([['usage', 'c1'], ['usage', 'c2']]);
+  });
+
+  it('a client that disconnects while the headers are held: the verdict is still recorded and billed, and the server keeps serving', async () => {
+    const key = metered();
+    control.unverified.add('c1');
+    const openC2 = gate('c2');
+    const s = openStream(method, key.key, TWO);
+    await until(() => control.verifyCalls >= 2, 'both verifies to start');
+    expect(s.head).toBeNull();
+    s.req.destroy();
+    await settle();
+    openC2();
+    await until(() => getClaimMeter().usageFor(key.id).used === 1 && getClaimMeter().reservedFor(key.id) === 0, 'c2 to be recorded and the hold released');
+    // The opened-then-dead reply broke nothing: the next stream on the same server completes.
+    control.unverified.clear();
+    const next = openStream(method, key.key, 'Third checkable fact.');
+    await until(() => next.ended(), 'the next stream to end');
+    expect(next.head?.status).toBe(200);
+    expect(types(next)).toEqual(['start', 'claim_verified', 'complete']);
+    expect(getClaimMeter().usageFor(key.id).used).toBe(2);
+  });
 });
