@@ -968,6 +968,12 @@ export class ClaimMeter {
   getWriteFailures(): number {
     return this.writeFailures;
   }
+
+  /** True when a row with this identifier is recorded (a usage row's `scanId:claimId`). */
+  hasRow(identifier: string): boolean {
+    this.ensureHydrated();
+    return this.byIdentifier.has(identifier);
+  }
 }
 
 let meter: ClaimMeter | null = null;

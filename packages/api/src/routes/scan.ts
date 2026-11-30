@@ -36,6 +36,7 @@ import { resolveVerifyPolicy, withVerificationTier } from '../plugins/verify-cap
 import { isExtractionError, type ExtractionError } from '@nxtg/faultline/providers/extraction-error.js';
 import { sendExtractionFailed } from '../lib/extraction-failure.js';
 import { commitClaims, planVerifyCap, reserveClaims } from '../plugins/claim-meter.js';
+import { cacheHitOr, type CacheLookup } from '../lib/cache-billing.js';
 import { isClaimLedgerUnavailable } from '../store/claim-meter.js';
 
 
@@ -119,12 +120,20 @@ function causeHead(err: Error): string {
   return (cause instanceof Error ? cause.message : String(cause ?? '')).slice(0, 200);
 }
 
+/** POST /scan's cache lookup; a pipelineConfig request is never served from the cache. */
+function scanCacheLookup(request: FastifyRequest): CacheLookup | null {
+  const body = (request.body ?? {}) as Partial<ScanBody>;
+  if (body.pipelineConfig || typeof body.text !== 'string') return null;
+  const provider = body.provider ?? 'gemini';
+  return { text: body.text, cacheProvider: provider, billingProvider: provider, verifyCap: scanVerifyCap(request) };
+}
+
 export async function scanRoutes(fastify: FastifyInstance): Promise<void> {
   fastify.post<{ Body: ScanBody }>(
     '/scan',
     {
       config: { access: 'owner' },
-      preHandler: [requireApiKey, enforceConsensusEntitlement, validateConsensusVoters, rateLimitScan, enforceMonthlyCap, enforceProviderSpendCap, reserveClaims(scanVerifyCap)],
+      preHandler: [requireApiKey, enforceConsensusEntitlement, validateConsensusVoters, rateLimitScan, enforceMonthlyCap, enforceProviderSpendCap, reserveClaims(cacheHitOr(scanCacheLookup, scanVerifyCap))],
       schema: { tags: ['Scan'], summary: 'Scan text for claim verification', body: BODY_SCHEMA },
     },
     async (request, reply) => {
@@ -207,7 +216,8 @@ export async function scanRoutes(fastify: FastifyInstance): Promise<void> {
       }
 
       const caller = cacheCaller(request);
-      const hit = caller === null ? null : getScanCache().get(caller, text, effectiveProvider, verifyCap);
+      // The lookup made when the reservation was sized (lib/cache-billing.ts): one lookup per request.
+      const hit = request.scanCacheHit !== undefined ? request.scanCacheHit : (caller === null ? null : getScanCache().get(caller, text, effectiveProvider, verifyCap));
       const cached = hit?.result;
       if (hit && cached) {
         reply.header('X-Cache', 'HIT');
@@ -228,12 +238,15 @@ export async function scanRoutes(fastify: FastifyInstance): Promise<void> {
           ...cached,
           complianceScore: cachedCompReport.complianceScore,
           compliancePass: cachedCompGate.pass,
-          // Said in the result itself, so a cached verdict never reads as fresh.
-          cache: { hit: true, checkedAt: hit.checkedAt },
+          // Said in the result itself, so a cached verdict never reads as fresh,
+          // with the scan its verdicts are billed under.
+          cache: { hit: true, checkedAt: hit.checkedAt, billedScanId: hit.billedScanId },
         }, verifyPolicy.tier);
         const delivered = issueScanId(cachedEnriched, request.keyId);
-        // A cached verdict delivered to the caller bills like a fresh one.
-        commitClaims(request, delivered.scanId, cached, effectiveProvider);
+        // Not billed again (docs/billing-event.md rule 3): the hit commits under the scan id
+        // the entry is billed under, so a claim already billed adds no row. An entry never
+        // billed (stored while the key was not metered) is billed once, here, before it is served.
+        commitClaims(request, hit.billedScanId, cached, effectiveProvider);
         recordDeliveredScan(request, (delivered as { verifications?: unknown }).verifications);
         fireWebhookEvent('scan.complete', delivered, requestOwner(request));
         return reply.status(200).send(withBilling(delivered));
@@ -288,7 +301,8 @@ export async function scanRoutes(fastify: FastifyInstance): Promise<void> {
           // A row that cannot be written throws: no result is kept or sent (H9).
           const scanId = `scan-${randomUUID()}`;
           committed = commitClaims(request, scanId, result, p) > 0;
-          if (caller !== null) getScanCache().set(caller, text, effectiveProvider, result as unknown as Record<string, unknown>, verifyCap);
+          // The entry keeps this scan id, so a cache hit bills under it (not again).
+          if (caller !== null) getScanCache().set(caller, text, effectiveProvider, result as unknown as Record<string, unknown>, verifyCap, scanId);
           // Only recorded verdicts are published: a claim the scan did not verify (past the
           // verify cap or maxClaims) is not indexed as if it had been checked.
           getClaimIndex().ingest(

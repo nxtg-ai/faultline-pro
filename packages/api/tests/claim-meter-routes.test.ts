@@ -296,7 +296,9 @@ describe('commit counts claims with a verdict; everything else is released', () 
     expect(usage(key.id)).toEqual({ used: 1, reserved: 0 });
   });
 
-  it('a cached verdict bills on every delivery when it keeps the engine retriever, and never without one', async () => {
+  // Changed for the 24-hour cache rule (docs/billing-event.md rule 3): this pinned a bill on
+  // every hit (used 4); a hit now commits under the entry's billed scan id, so once (used 2).
+  it('a cached verdict bills once per cache entry when it keeps the engine retriever, and never without one', async () => {
     process.env.OPENAI_API_KEY = placeholderProviderKey();
     const key = customer(100);
     const text = sentences(2);
@@ -309,7 +311,8 @@ describe('commit counts claims with a verdict; everything else is released', () 
     expect(control.verifyCalls).toBe(2);
     expect(usage(key.id)).toEqual({ used: 0, reserved: 0 });
 
-    // A stored verdict that keeps an engine retriever (a consensus scan's) bills on each hit.
+    // A stored verdict that keeps an engine retriever (a consensus scan's) bills on its
+    // first delivery only: every hit commits under the entry's billed scan id.
     const { scanId: _issued, cache: _cache, ...stored } = miss.json() as { verifications: Record<string, Record<string, unknown>> } & Record<string, unknown>;
     expect(Object.keys(stored.verifications).length).toBe(2);
     const verifications = Object.fromEntries(Object.entries(stored.verifications).map(([id, v]) =>
@@ -321,8 +324,9 @@ describe('commit counts claims with a verdict; everything else is released', () 
     const second = await post('/scan', key.key, { text, provider: 'openai' });
     expect([first.headers['x-cache'], second.headers['x-cache']]).toEqual(['HIT', 'HIT']);
     expect(control.verifyCalls).toBe(2);
-    expect(usage(key.id)).toEqual({ used: 4, reserved: 0 });
+    expect(usage(key.id)).toEqual({ used: 2, reserved: 0 });
     expect(first.json().scanId).not.toBe(second.json().scanId);
+    expect(first.json().cache.billedScanId).toBe(second.json().cache.billedScanId);
   });
 });
 
