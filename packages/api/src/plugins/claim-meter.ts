@@ -1,8 +1,10 @@
 import type { FastifyReply, FastifyRequest, preHandlerAsyncHookHandler } from 'fastify';
-import type { ClaimReservation } from '../store/claim-meter.js';
-import { billableClaims, committedClaim, ENGINE_VERIFY_CAP, recordScanId, reserveClaimsFor, type MeterRefusal } from '../lib/claim-meter.js';
-import type { VerificationResult } from '@nxtg/faultline/types.js';
+import { getClaimMeter, type ClaimReservation } from '../store/claim-meter.js';
+import { billableClaims, committedClaim, ENGINE_VERIFY_CAP, isMeteredKey, recordScanId, reserveClaimsFor, type MeterRefusal } from '../lib/claim-meter.js';
+import type { Claim, VerificationResult } from '@nxtg/faultline/types.js';
 import { resolveVerifyPolicy } from './verify-cap.js';
+import { getReplayStore, replayKey, type ReplayEntry, type ReplayRequest } from '../store/replay.js';
+import { cacheCaller } from '../lib/cache-caller.js';
 
 /**
  * Claim-meter prehandlers, the per-key monthly CLAIM cap.
@@ -32,6 +34,10 @@ declare module 'fastify' {
   interface FastifyRequest {
     /** Claims this request holds against its key's cap. Unset for an unmetered key. */
     claimReservation?: ClaimReservation;
+    /** The record of this request, when it is replayable (openReplay). */
+    replay?: ReplayEntry;
+    /** Claim ids already billed under the record's scan id when this request arrived. */
+    replayBilled?: ReadonlySet<string>;
   }
 }
 
@@ -44,6 +50,69 @@ export const planVerifyCap: MaxClaims = (request) =>
 
 /** `scans` scans at the engine's own cap (routes that call scan() with no cap). */
 export const engineVerifyCap = (scans = 1): MaxClaims => () => scans * ENGINE_VERIFY_CAP;
+
+/**
+ * Prehandler, before reserveClaims: find this request's record (docs/billing-event.md
+ * rule 3, store/replay.ts), so the reservation is sized after it is read (H6 a).
+ * Only a metered key's request has one, and only when its caller is known (the
+ * server key without a user ref could be any of faultline-web's users).
+ */
+export function openReplay(describe: (request: FastifyRequest, caller: string) => ReplayRequest): preHandlerAsyncHookHandler {
+  return async function openReplayHook(request: FastifyRequest): Promise<void> {
+    const keyId = request.keyId;
+    if (!isMeteredKey(keyId)) return;
+    const caller = cacheCaller(request);
+    if (caller === null) return;
+    const entry = getReplayStore().open(keyId, replayKey(describe(request, caller)));
+    request.replay = entry;
+    request.replayBilled = new Set(getClaimMeter().committedClaimIds(keyId, entry.scanId));
+  };
+}
+
+/**
+ * The claims a replayable request may still verify: none when its record is
+ * complete, else `max` less the verdicts already recorded (they are not verified
+ * again). Without a record, `max`.
+ */
+export function replayAware(max: MaxClaims): MaxClaims {
+  return (request) => {
+    const entry = request.replay;
+    if (!entry) return max(request);
+    if (entry.result) return 0;
+    return Math.max(0, max(request) - Object.keys(entry.verifications).length);
+  };
+}
+
+/** ScanOptions for a request whose record holds claims: verify only what is not recorded. */
+export function replayResume(request: FastifyRequest): { resume?: { claims: Claim[]; verifications: Record<string, VerificationResult> } } {
+  const entry = request.replay;
+  return entry?.claims ? { resume: { claims: entry.claims, verifications: { ...entry.verifications } } } : {};
+}
+
+/** The scan id to issue: the record's, so a repeat answers under the scan id it was billed under. */
+export function replayScanId(request: FastifyRequest, fresh: string): string {
+  return request.replay ? `scan-${request.replay.scanId}` : fresh;
+}
+
+/** Keep what this request recorded, once its rows are written (never before). */
+export function recordReplayResult(request: FastifyRequest, result: { claims?: unknown; verifications?: unknown }): void {
+  if (request.replay) getReplayStore().recordResult(request.replay, result);
+}
+
+/**
+ * The verifications this response bills now: a claim billed earlier under the
+ * record's scan id is left out, so a repeat counts no scan of the monthly quota.
+ */
+export function newlyBilled(request: FastifyRequest, verifications: unknown): unknown {
+  const billed = request.replayBilled;
+  if (!billed || billed.size === 0 || !verifications || typeof verifications !== 'object' || Array.isArray(verifications)) return verifications;
+  return Object.fromEntries(Object.entries(verifications as Record<string, unknown>).filter(([claimId]) => !billed.has(claimId)));
+}
+
+/** The replay key for rows written under `scanId` (a bare UUID), when it is this request's record. */
+function replayFor(request: FastifyRequest, scanId: string): string | undefined {
+  return request.replay && request.replay.scanId === scanId ? request.replay.key : undefined;
+}
 
 function refuse(reply: FastifyReply, refusal: MeterRefusal): void {
   reply.status(refusal.statusCode).send(refusal.body);
@@ -90,7 +159,11 @@ export function commitClaims(request: FastifyRequest, issuedScanId: string, resu
 export function commitClaimsAll(request: FastifyRequest, scans: Array<{ scanId: string; result: unknown; provider: string }>): number {
   const reservation = request.claimReservation;
   if (!reservation) return 0;
-  return reservation.commitScans(scans.map((s) => ({ scanId: recordScanId(s.scanId), claims: billableClaims(s.result, s.provider) })));
+  return reservation.commitScans(scans.map((s) => {
+    const scanId = recordScanId(s.scanId);
+    const replay = replayFor(request, scanId);
+    return { scanId, claims: billableClaims(s.result, s.provider), ...(replay !== undefined ? { replay } : {}) };
+  }));
 }
 
 /** Commit one streamed claim verdict before it is sent. Throws ClaimLedgerUnavailableError. */
@@ -103,7 +176,8 @@ export function commitStreamedClaim(
 ): void {
   const reservation = request.claimReservation;
   const claim = committedClaim(claimId, verdict, provider);
-  if (reservation && claim) reservation.commit(scanId, [claim]);
+  const replay = replayFor(request, scanId);
+  if (reservation && claim) reservation.commitScans([{ scanId, claims: [claim], ...(replay !== undefined ? { replay } : {}) }]);
 }
 
 /** Free whatever the request still holds. Safe to call more than once. */

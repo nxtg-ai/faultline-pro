@@ -1,10 +1,10 @@
 import { API_DOI_CHECK, apiEvidenceOptions, apiIndependentEvidenceOptions } from '../lib/evidence.js';
 import { withEngineCommit } from '../lib/scan-access.js';
 import { groundingOption } from '../lib/grounding.js';
-import type { FastifyInstance, FastifyReply } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { requireApiKey } from '../plugins/auth.js';
 import { rateLimitScan } from '../plugins/ratelimit.js';
-import { scan } from '@nxtg/faultline/cli/scan.js';
+import { filterClaimsForVerification, scan } from '@nxtg/faultline/cli/scan.js';
 import type { PipelineConfig } from '@nxtg/faultline/cli/scan.js';
 import { resolveTierFromRequest } from '../store/costs.js';
 import { enforceMonthlyCap } from '../plugins/usage-cap.js';
@@ -18,9 +18,12 @@ import { resolveVerifyPolicy, withVerificationTier } from '../plugins/verify-cap
 import { isExtractionError } from '@nxtg/faultline/providers/extraction-error.js';
 import { extractionFailedBody } from '../lib/extraction-failure.js';
 import { randomUUID } from 'node:crypto';
-import { commitStreamedClaim, planVerifyCap, releaseClaims, reserveClaims } from '../plugins/claim-meter.js';
+import { commitStreamedClaim, newlyBilled, openReplay, planVerifyCap, recordReplayResult, releaseClaims, replayAware, replayResume, reserveClaims } from '../plugins/claim-meter.js';
 import { isClaimLedgerUnavailable } from '../store/claim-meter.js';
-import { billingSummary, claimOrderOf } from '@nxtg/faultline/lib/verdict-guard.js';
+import { billingFor } from '../lib/billing.js';
+import { getReplayStore } from '../store/replay.js';
+import { scanReplayRequest } from './scan.js';
+import type { Claim, VerificationResult } from '@nxtg/faultline/types.js';
 
 type ScanProvider = 'gemini' | 'openai' | 'claude' | 'perplexity' | 'mock';
 
@@ -116,6 +119,140 @@ function streamErrorEvent(err: unknown): Record<string, unknown> {
   return { type: 'error', message: GENERIC_STREAM_ERROR };
 }
 
+interface StreamInput {
+  text: string;
+  provider: ScanProvider;
+  pipelineConfig?: PipelineConfig;
+  label: 'GET' | 'POST';
+}
+
+/**
+ * Run one streamed scan: GET and POST /scan/stream differ only in how they read
+ * the request.
+ *
+ * TRUE SSE: each event is written to the socket as it is produced. Previously
+ * every event was pushed to an array and flushed in ONE .send() at scan end, and
+ * the client saw a ~27s freeze then all events at once (UAT + fw streaming-truth
+ * probe, 2026-07-13). scan()'s onClaimVerified fires per claim; hijack() hands us
+ * the response lifecycle and X-Accel-Buffering:no defeats Fly/proxy buffering so
+ * each write flushes. sseHeaders() carries the CORS + security headers hijack
+ * would otherwise drop (BLG-fp-20260713-A).
+ *
+ * BILLING (docs/billing-event.md). Each verdict's usage row is written before its
+ * event: a verdict whose row cannot be written is never sent, and the stream ends
+ * with ledger_unavailable (H9). Billing never depends on delivery: a verdict
+ * recorded after the client left is billed. A repeat of the same request within 7
+ * days (a reconnect, a retry) re-sends every recorded verdict first, unbilled, and
+ * verifies only the claims that have none; a fully recorded request calls no
+ * provider at all.
+ */
+async function streamScan(request: FastifyRequest, reply: FastifyReply, input: StreamInput): Promise<void> {
+  const { text, provider, pipelineConfig, label } = input;
+  reply.raw.writeHead(200, sseHeaders(reply));
+  reply.hijack();
+  const emit = (data: Record<string, unknown>): void => {
+    reply.raw.write(`data: ${JSON.stringify(data)}\n\n`);
+  };
+
+  let startEmitted = false;
+  const start = (claimCount: number): void => {
+    if (startEmitted) return;
+    emit({ type: 'start', claimCount, provider });
+    startEmitted = true;
+  };
+  const sendVerdict = (claim: Claim, verdict: VerificationResult, index: number): void => {
+    emit({ type: 'claim_verified', index, claim: claim as unknown as Record<string, unknown>, verdict: verdict as unknown as Record<string, unknown> });
+  };
+  const keyId = request.keyId ?? 'unknown';
+  const startTime = Date.now();
+  // Server-side only: the cap comes from the entitled plan, never the request.
+  const verifyPolicy = resolveVerifyPolicy(keyId, request.headers['x-user-tier']);
+  const entry = request.replay;
+  // The stream issues no scanId: its rows go under its record's scan id, or a scan id of their own.
+  const meterScanId = entry?.scanId ?? randomUUID();
+  // Set when a verdict's usage row could not be written: nothing more is sent.
+  let ledgerFailed = false;
+
+  try {
+    // A repeat: the verdicts already recorded, in the positions a first run sends them.
+    if (entry?.claims) {
+      const picked = filterClaimsForVerification(entry.claims, verifyPolicy.cap);
+      const recorded = picked.flatMap((claim, index) => {
+        const verdict = entry.verifications[claim.id];
+        return verdict ? [{ claim, verdict, index }] : [];
+      });
+      if (recorded.length > 0) start(picked.length);
+      for (const r of recorded) sendVerdict(r.claim, r.verdict, r.index);
+    }
+
+    // Spend is recorded inside scanWithSpend, also when the scan throws after a provider call.
+    const spend = { text, provider, pipelineConfig, keyId, startTime, tier: resolveTierFromRequest(keyId, request.headers['x-user-tier']) };
+    const result = entry?.result ?? await scanWithSpend(spend, () => scan(
+      text,
+      provider,
+      /* minConfidence */ undefined,
+      /* ruleNames */ undefined,
+      /* onProgress */ undefined,
+      (claim, verdict, index, total) => {
+        if (ledgerFailed) return;
+        // Billed before it is sent: a verdict whose usage row cannot be written is never
+        // sent, and the throw ends the scan with a ledger_unavailable error event (H9).
+        try {
+          commitStreamedClaim(request, meterScanId, claim.id, verdict, provider);
+        } catch (err) {
+          ledgerFailed = true;
+          throw err;
+        }
+        if (entry) getReplayStore().recordVerdict(entry, claim.id, verdict);
+        start(total);
+        sendVerdict(claim, verdict, index);
+      },
+      pipelineConfig,
+      {
+        verifyCap: verifyPolicy.cap, evidence: apiEvidenceOptions(), doi: API_DOI_CHECK, independentEvidence: apiIndependentEvidenceOptions(), ...groundingOption(),
+        ...replayResume(request),
+        ...(entry ? { onClaimsExtracted: (claims: Claim[]) => getReplayStore().recordClaims(entry, claims) } : {}),
+      },
+    )) as Awaited<ReturnType<typeof scan>>;
+
+    const claimCount = Array.isArray(result.claims) ? result.claims.length : 0;
+    // Fallback: emit start if no claims were verified (0-claim edge case)
+    start(claimCount);
+
+    // A consensus run where no voter took part checked nothing: report failure
+    // (with the shared reason, as POST /scan does) and count no scan. The spend
+    // above is real and stays in the ledger.
+    if (pipelineConfig?.consensus === true && consensusHadNoVoters(result)) {
+      emit({ type: 'error', ...consensusUnavailableBody(result) });
+      return;
+    }
+
+    if (!entry?.result) recordReplayResult(request, result);
+    emit(withEngineCommit({
+      type: 'complete',
+      overallRisk: result.overallRisk,
+      claimCount,
+      verification: withVerificationTier(result, verifyPolicy.tier).verification,
+      billing: billingFor(result, request.replayBilled),
+      ...(entry?.result ? { replayed: true } : {}),
+      ...(result.evidenceCoverage ? { evidenceCoverage: result.evidenceCoverage } : {}),
+    }));
+
+    // Counted toward the monthly quota only when the result bills a verdict now.
+    meterScan(keyId, newlyBilled(request, result.verifications));
+  } catch (err) {
+    // BLG-fp-20260713-A: never leak the raw provider/engine error to the
+    // client: log it for ops, emit a generic client-safe message.
+    console.error(`/scan/stream ${label} failed for key ${keyId}:`, err);
+    start(0);
+    emit(streamErrorEvent(err));
+  } finally {
+    // A hijacked reply: release here rather than rely on the server's onResponse hook.
+    releaseClaims(request);
+    reply.raw.end();
+  }
+}
+
 /**
  * N-134/N-135 — Server-Sent Events scan streaming with progressive per-claim delivery.
  * GET /scan/stream?text=...&provider=mock
@@ -135,7 +272,7 @@ export async function streamRoutes(fastify: FastifyInstance): Promise<void> {
     '/scan/stream',
     {
       config: { access: 'key' },
-      preHandler: [requireApiKey, rateLimitScan, enforceMonthlyCap, enforceProviderSpendCap, reserveClaims(planVerifyCap)],
+      preHandler: [requireApiKey, rateLimitScan, enforceMonthlyCap, enforceProviderSpendCap, openReplay(scanReplayRequest), reserveClaims(replayAware(planVerifyCap))],
       schema: {
         tags: ['Scan'],
         summary: 'Stream scan results via Server-Sent Events (progressive per-claim delivery)',
@@ -161,91 +298,7 @@ export async function streamRoutes(fastify: FastifyInstance): Promise<void> {
         ? (provider as ScanProvider)
         : 'gemini';
 
-      // TRUE SSE — write each event to the socket as produced (see POST handler
-      // note). hijack() + X-Accel-Buffering:no defeat Fastify + proxy buffering.
-      // sseHeaders() carries the CORS + security headers hijack would otherwise
-      // drop (BLG-fp-20260713-A).
-      reply.raw.writeHead(200, sseHeaders(reply));
-      reply.hijack();
-      const emit = (data: Record<string, unknown>): void => {
-        reply.raw.write(`data: ${JSON.stringify(data)}\n\n`);
-      };
-
-      let startEmitted = false;
-      const keyId = (request as unknown as { keyId?: string }).keyId ?? 'unknown';
-      const startTime = Date.now();
-      // Server-side only: the cap comes from the entitled plan, never the request.
-      const verifyPolicy = resolveVerifyPolicy(keyId, request.headers['x-user-tier']);
-      // The stream issues no scanId, so its claim-meter rows get their own.
-      const meterScanId = randomUUID();
-      // Set when a verdict's usage row could not be written: nothing more is sent.
-      let ledgerFailed = false;
-
-      try {
-        // Spend is recorded inside scanWithSpend, also when the scan throws after a provider call.
-        const spend = { text, provider: effectiveProvider, keyId, startTime, tier: resolveTierFromRequest(keyId, request.headers['x-user-tier']) };
-        const result = await scanWithSpend(spend, () => scan(
-          text,
-          effectiveProvider,
-          undefined,
-          undefined,
-          undefined,
-          (claim, verdict, index, total) => {
-            if (ledgerFailed) return;
-            // Billed before it is sent: a verdict whose usage row cannot be written is never
-            // sent, and the throw ends the scan with a ledger_unavailable error event (H9).
-            try {
-              commitStreamedClaim(request, meterScanId, claim.id, verdict, effectiveProvider);
-            } catch (err) {
-              ledgerFailed = true;
-              throw err;
-            }
-            // Emit start on first claim — claimCount known from total param
-            if (!startEmitted) {
-              emit({ type: 'start', claimCount: total, provider: effectiveProvider });
-              startEmitted = true;
-            }
-            emit({
-              type: 'claim_verified',
-              index,
-              claim: claim as unknown as Record<string, unknown>,
-              verdict: verdict as unknown as Record<string, unknown>,
-            });
-          },
-          /* pipelineConfig */ undefined,
-          { verifyCap: verifyPolicy.cap, evidence: apiEvidenceOptions(), doi: API_DOI_CHECK, independentEvidence: apiIndependentEvidenceOptions(), ...groundingOption() },
-        ));
-
-        const claimCount = Array.isArray(result.claims) ? result.claims.length : 0;
-
-        // Fallback: emit start if no claims were verified (0-claim edge case)
-        if (!startEmitted) {
-          emit({ type: 'start', claimCount, provider: effectiveProvider });
-        }
-
-        emit(withEngineCommit({
-          type: 'complete',
-          overallRisk: result.overallRisk,
-          claimCount,
-          verification: withVerificationTier(result, verifyPolicy.tier).verification,
-          billing: billingSummary(result.verifications, claimOrderOf(result)),
-          ...(result.evidenceCoverage ? { evidenceCoverage: result.evidenceCoverage } : {}),
-        }));
-
-        // Counted toward the monthly quota only when the result holds a billable verdict.
-        meterScan(keyId, result.verifications);
-      } catch (err) {
-        // BLG-fp-20260713-A: log raw for ops, emit a generic client-safe message.
-        console.error(`/scan/stream GET failed for key ${keyId}:`, err);
-        if (!startEmitted) {
-          emit({ type: 'start', claimCount: 0, provider: effectiveProvider });
-        }
-        emit(streamErrorEvent(err));
-      } finally {
-        // A hijacked reply: release here rather than rely on the server's onResponse hook.
-        releaseClaims(request);
-        reply.raw.end();
-      }
+      await streamScan(request, reply, { text, provider: effectiveProvider, label: 'GET' });
     },
   );
 
@@ -265,7 +318,7 @@ export async function streamRoutes(fastify: FastifyInstance): Promise<void> {
     '/scan/stream',
     {
       config: { access: 'key' },
-      preHandler: [requireApiKey, enforceConsensusEntitlement, validateConsensusVoters, rateLimitScan, enforceMonthlyCap, enforceProviderSpendCap, reserveClaims(planVerifyCap)],
+      preHandler: [requireApiKey, enforceConsensusEntitlement, validateConsensusVoters, rateLimitScan, enforceMonthlyCap, enforceProviderSpendCap, openReplay(scanReplayRequest), reserveClaims(replayAware(planVerifyCap))],
       schema: {
         tags: ['Scan'],
         summary: 'Stream scan results via SSE (POST — no URL length ceiling)',
@@ -281,101 +334,7 @@ export async function streamRoutes(fastify: FastifyInstance): Promise<void> {
         ? (provider as ScanProvider)
         : 'gemini';
 
-      // TRUE SSE: write each event to the socket as it is produced. Previously
-      // every event was pushed to an array and flushed in ONE .send() at scan
-      // end — the client saw a ~27s freeze then all events at once (Asif eyes-on
-      // UAT + fw streaming-truth probe, 2026-07-13). scan()'s onClaimVerified
-      // already fires per claim; hijack() hands us the response lifecycle and
-      // X-Accel-Buffering:no defeats Fly/proxy buffering so each write flushes.
-      // sseHeaders() carries the CORS + security headers hijack would otherwise
-      // drop (BLG-fp-20260713-A — Wolf cert refute).
-      reply.raw.writeHead(200, sseHeaders(reply));
-      reply.hijack();
-      const emit = (data: Record<string, unknown>): void => {
-        reply.raw.write(`data: ${JSON.stringify(data)}\n\n`);
-      };
-
-      let startEmitted = false;
-      const keyId = (request as unknown as { keyId?: string }).keyId ?? 'unknown';
-      const startTime = Date.now();
-      // Server-side only: the cap comes from the entitled plan, never the request.
-      const verifyPolicy = resolveVerifyPolicy(keyId, request.headers['x-user-tier']);
-      // The stream issues no scanId, so its claim-meter rows get their own.
-      const meterScanId = randomUUID();
-      // Set when a verdict's usage row could not be written: nothing more is sent.
-      let ledgerFailed = false;
-
-      try {
-        // Spend is recorded inside scanWithSpend, also when the scan throws after a provider call.
-        const spend = { text, provider: effectiveProvider, pipelineConfig, keyId, startTime, tier: resolveTierFromRequest(keyId, request.headers['x-user-tier']) };
-        const result = await scanWithSpend(spend, () => scan(
-          text,
-          effectiveProvider,
-          /* minConfidence */ undefined,
-          /* ruleNames */ undefined,
-          /* onProgress */ undefined,
-          (claim, verdict, index, total) => {
-            if (ledgerFailed) return;
-            // Billed before it is sent (see GET /scan/stream).
-            try {
-              commitStreamedClaim(request, meterScanId, claim.id, verdict, effectiveProvider);
-            } catch (err) {
-              ledgerFailed = true;
-              throw err;
-            }
-            if (!startEmitted) {
-              emit({ type: 'start', claimCount: total, provider: effectiveProvider });
-              startEmitted = true;
-            }
-            emit({
-              type: 'claim_verified',
-              index,
-              claim: claim as unknown as Record<string, unknown>,
-              verdict: verdict as unknown as Record<string, unknown>,
-            });
-          },
-          pipelineConfig,
-          { verifyCap: verifyPolicy.cap, evidence: apiEvidenceOptions(), doi: API_DOI_CHECK, independentEvidence: apiIndependentEvidenceOptions(), ...groundingOption() },
-        ));
-
-        const claimCount = Array.isArray(result.claims) ? result.claims.length : 0;
-
-        if (!startEmitted) {
-          emit({ type: 'start', claimCount, provider: effectiveProvider });
-        }
-
-        // A consensus run where no voter took part checked nothing: report failure
-        // (with the shared reason, as POST /scan does) and count no scan. The spend
-        // above is real and stays in the ledger.
-        if (pipelineConfig?.consensus === true && consensusHadNoVoters(result)) {
-          emit({ type: 'error', ...consensusUnavailableBody(result) });
-          return;
-        }
-
-        emit(withEngineCommit({
-          type: 'complete',
-          overallRisk: result.overallRisk,
-          claimCount,
-          verification: withVerificationTier(result, verifyPolicy.tier).verification,
-          billing: billingSummary(result.verifications, claimOrderOf(result)),
-          ...(result.evidenceCoverage ? { evidenceCoverage: result.evidenceCoverage } : {}),
-        }));
-
-        // Counted toward the monthly quota only when the result holds a billable verdict.
-        meterScan(keyId, result.verifications);
-      } catch (err) {
-        // BLG-fp-20260713-A: never leak the raw provider/engine error to the
-        // client — log it for ops, emit a generic client-safe message.
-        console.error(`/scan/stream POST failed for key ${keyId}:`, err);
-        if (!startEmitted) {
-          emit({ type: 'start', claimCount: 0, provider: effectiveProvider });
-        }
-        emit(streamErrorEvent(err));
-      } finally {
-        // A hijacked reply: release here rather than rely on the server's onResponse hook.
-        releaseClaims(request);
-        reply.raw.end();
-      }
+      await streamScan(request, reply, { text, provider: effectiveProvider, pipelineConfig, label: 'POST' });
     },
   );
 }

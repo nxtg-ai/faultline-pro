@@ -130,6 +130,12 @@ afterEach(async () => {
 });
 
 const sentences = (n: number): string => Array.from({ length: n }, (_, i) => `Sentence ${i + 1} states a checkable fact.`).join(' ');
+/**
+ * `sentences(n)` made a distinct request by `tag`. The same key sending the same text is
+ * the same request, served from its record unbilled (docs/billing-event.md rule 3), so
+ * tests that need separate billed scans send different texts.
+ */
+const distinct = (n: number, tag: string | number): string => sentences(n).replace('Sentence 1 ', `Sentence 1 (request ${tag}) `);
 
 /** A metered customer key. */
 function customer(claimCap?: number, stripeCustomerId?: string) {
@@ -294,33 +300,38 @@ describe('commit counts claims with a verdict; everything else is released', () 
     expect(usage(key.id)).toEqual({ used: 1, reserved: 0 });
   });
 
-  it('a cached verdict bills on every delivery when it keeps the engine retriever, and never without one', async () => {
+  // Rewritten for the billing event (docs/billing-event.md rule 3). This test asserted that a
+  // cached verdict bills on every delivery; now a repeat of the same request is served from
+  // its record and billed nothing, and a cached verdict bills once, for the request it answers.
+  it('a cached verdict bills once, for the request it answers; a repeat of that request is served unbilled', async () => {
     process.env.OPENAI_API_KEY = placeholderProviderKey();
     const key = customer(100);
     const text = sentences(2);
-    // Under 'openai' the fixture gets no engine retriever: served and cached (the
-    // cache refuses grounded Gemini results), but not billable, miss or hit.
+    // Under 'openai' the fixture gets no engine retriever: served, not billable.
     const miss = await post('/scan', key.key, { text, provider: 'openai' });
     expect(miss.headers['x-cache']).toBe('MISS');
-    const hit = await post('/scan', key.key, { text, provider: 'openai' });
-    expect(hit.headers['x-cache']).toBe('HIT');
+    const repeat = await post('/scan', key.key, { text, provider: 'openai' });
+    expect(repeat.headers['x-replay']).toBe('HIT');
     expect(control.verifyCalls).toBe(2);
     expect(usage(key.id)).toEqual({ used: 0, reserved: 0 });
 
-    // A stored verdict that keeps an engine retriever (a consensus scan's) bills on each hit.
+    // A stored verdict that keeps an engine retriever (a consensus scan's), for a text this
+    // key never sent: the first request is answered from the cache and billed once.
+    const other = distinct(2, 'cached');
     const { scanId: _issued, cache: _cache, ...stored } = miss.json() as { verifications: Record<string, Record<string, unknown>> } & Record<string, unknown>;
     expect(Object.keys(stored.verifications).length).toBe(2);
     const verifications = Object.fromEntries(Object.entries(stored.verifications).map(([id, v]) =>
       [id, { ...v, provenance: { provider: 'consensus', model: 'm', verifiedAt: '2026-10-01T00:00:00.000Z', retriever: 'openai-web-search' } }]));
     const caller = cacheCaller({ keyId: key.id, headers: {} } as never) as string;
     const cap = resolveVerifyPolicy(key.id, undefined).cap;
-    expect(getScanCache().set(caller, text, 'openai', { ...stored, verifications } as never, cap)).toBe(true);
-    const first = await post('/scan', key.key, { text, provider: 'openai' });
-    const second = await post('/scan', key.key, { text, provider: 'openai' });
-    expect([first.headers['x-cache'], second.headers['x-cache']]).toEqual(['HIT', 'HIT']);
+    expect(getScanCache().set(caller, other, 'openai', { ...stored, verifications } as never, cap)).toBe(true);
+    const first = await post('/scan', key.key, { text: other, provider: 'openai' });
+    const second = await post('/scan', key.key, { text: other, provider: 'openai' });
+    expect([first.headers['x-cache'], second.headers['x-replay']]).toEqual(['HIT', 'HIT']);
     expect(control.verifyCalls).toBe(2);
-    expect(usage(key.id)).toEqual({ used: 4, reserved: 0 });
-    expect(first.json().scanId).not.toBe(second.json().scanId);
+    expect(usage(key.id)).toEqual({ used: 2, reserved: 0 });
+    expect(second.json().scanId).toBe(first.json().scanId);
+    expect(second.json().billing.billedClaims).toBe(0);
   });
 });
 
@@ -372,7 +383,7 @@ describe('concurrency', () => {
     let open!: () => void;
     control.gate = new Promise<void>((resolve) => { open = resolve; });
     // 6 + 3 requests stay under the free tier's 10 per minute burst limit.
-    const pending = Array.from({ length: 6 }, () => post('/scan', key.key, { text: sentences(8), provider: ENGINE_PROVIDER }));
+    const pending = Array.from({ length: 6 }, (_, i) => post('/scan', key.key, { text: distinct(8, i), provider: ENGINE_PROVIDER }));
     await until(() => control.verifyCalls >= 16, 'the admitted requests to start verifying');
     expect(usage(key.id).reserved).toBe(16);
     open();
@@ -382,7 +393,7 @@ describe('concurrency', () => {
     expect(usage(key.id)).toEqual({ used: 16, reserved: 0 });
     expect(ledgerRows().length).toBe(16);
     // More parallel requests, now with 4 remaining: none fits, none commits.
-    const more = await Promise.all(Array.from({ length: 3 }, () => post('/scan', key.key, { text: sentences(1), provider: ENGINE_PROVIDER })));
+    const more = await Promise.all(Array.from({ length: 3 }, (_, i) => post('/scan', key.key, { text: distinct(1, `more-${i}`), provider: ENGINE_PROVIDER })));
     expect(more.every((r) => r.statusCode === 402)).toBe(true);
     expect(usage(key.id).used).toBeLessThanOrEqual(cap);
     const seqs = ledgerRows().map((r) => r.seq);
@@ -839,7 +850,7 @@ describe('switched off, or an unmetered key: behaviour as before the meter', () 
 describe('GET /admin/usage-records', () => {
   async function seed(n: number) {
     const key = customer(1_000, 'cus_Seed1');
-    for (let i = 0; i < n; i++) expect((await post('/scan', key.key, { text: sentences(1), provider: ENGINE_PROVIDER })).statusCode).toBe(200);
+    for (let i = 0; i < n; i++) expect((await post('/scan', key.key, { text: distinct(1, i), provider: ENGINE_PROVIDER })).statusCode).toBe(200);
     return key;
   }
 
@@ -919,7 +930,7 @@ describe('GET /admin/usage-records', () => {
         await new Promise((resolve) => setImmediate(resolve));
       }
     })();
-    await Promise.all(Array.from({ length: 6 }, () => post('/scan/stream', key.key, { text: sentences(4), provider: ENGINE_PROVIDER })));
+    await Promise.all(Array.from({ length: 6 }, (_, i) => post('/scan/stream', key.key, { text: distinct(4, i), provider: ENGINE_PROVIDER })));
     done = true;
     await reader;
     seen.push((await get('/admin/usage-records?limit=1000', SERVER_KEY)).json().records.map((r: UsageRecord) => r.seq));

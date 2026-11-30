@@ -52,6 +52,13 @@ import { currentMonth } from './provider-spend.js';
  * probe row never lifts a fence. Without the fence, the next commit would reuse
  * the refused rows' seqs.
  *
+ * REPLAY (docs/billing-event.md rule 3). A usage row written for a replayable
+ * request also carries `replay`, a hash of the request (store/replay.ts). The
+ * meter keeps, per replay key, the scan id the request was first billed under and
+ * when, for REPLAY_WINDOW_MS: a repeat inside the window is billed under that scan
+ * id, so a claim it already billed gets no second row, also after a restart.
+ * `replay` is not part of the served record.
+ *
  * RESERVATIONS live in memory only. A route reserves the most claims it may
  * verify BEFORE any provider call; `reserve` is one synchronous
  * check-and-increment, so two concurrent requests cannot both pass a cap only
@@ -239,7 +246,22 @@ export function isClaimLedgerUnavailable(err: unknown): err is ClaimLedgerUnavai
 export interface ScanCommit {
   scanId: string;
   claims: CommittedClaim[];
+  /** The replay key of the request these claims answer (store/replay.ts), written on each row. */
+  replay?: string;
 }
+
+/** How long a request's first scan id answers a repeat of it (docs/billing-event.md rule 3). */
+export const REPLAY_WINDOW_MS = 7 * 24 * 3_600_000;
+
+/** The scan id a replayable request was billed under, and when its window opened. */
+export interface ReplayRecord {
+  keyId: string;
+  scanId: string;
+  since: number;
+}
+
+/** A row as written: the record plus the replay key, when it has one. */
+type RowFields = Omit<UsageRecord, 'seq'> & { replay?: string };
 
 /** Fleet totals for one period (admin GET /usage). */
 export interface ClaimMeterTotals {
@@ -356,6 +378,8 @@ function parseRow(value: Record<string, unknown>): UsageRecord | null {
 interface LedgerRead {
   ledgerId: string | null;
   rows: UsageRecord[];
+  /** The replay key of each accepted row that has one, by row identifier. */
+  replays: Map<string, string>;
 }
 
 /**
@@ -400,6 +424,7 @@ function readLedger(path: string): LedgerRead {
   let lastSeq = 0;
   const taken = new Set<string>();
   const rows: UsageRecord[] = [];
+  const replays = new Map<string, string>();
   for (const v of values) {
     if (!counts(v.frame)) continue;
     if (v.kind === 'header') {
@@ -411,8 +436,9 @@ function readLedger(path: string): LedgerRead {
     taken.add(row.identifier);
     lastSeq = row.seq;
     rows.push(row);
+    if (row.kind === 'usage' && isString(v.replay)) replays.set(row.identifier, v.replay);
   }
-  return { ledgerId, rows };
+  return { ledgerId, rows, replays };
 }
 
 /** Log a count of refused claims. Never the ids themselves. */
@@ -436,6 +462,8 @@ export class ClaimMeter {
   private lineBroken = false;
   /** Set after a failed write: `reserve` refuses until a probe write reaches the file. */
   private admissionClosed = false;
+  /** Replay key → the scan id its request was first billed under (see REPLAY). */
+  private replays = new Map<string, ReplayRecord>();
   /** Set when a failed frame could not be cut back: nothing is reserved or committed until it is repaired. */
   private fence: { frame: string; sizeBefore: number | null; lineBroken: boolean } | null = null;
 
@@ -445,15 +473,16 @@ export class ClaimMeter {
     this.hydrated = true;
     const read = readLedger(claimMeterLedgerPath());
     this.ledgerId = read.ledgerId;
-    for (const row of read.rows) this.index(row);
+    for (const row of read.rows) this.index(row, read.replays.get(row.identifier));
   }
 
   /** Count a row into memory. */
-  private index(row: UsageRecord): void {
+  private index(row: UsageRecord, replay?: string): void {
     this.records.push(row);
     this.byIdentifier.set(row.identifier, row);
     this.lastSeq = row.seq;
     if (row.kind === 'usage') {
+      if (replay !== undefined) this.noteReplay(replay, row);
       this.count(row.period, row.keyId, row.verdict, 1);
       const scanKey = usageKey(row.keyId, row.scanId);
       const list = this.usageByScan.get(scanKey) ?? [];
@@ -464,6 +493,19 @@ export class ClaimMeter {
     // A void subtracts from the period of the row it cancels.
     const cancelled = this.byIdentifier.get(row.voids ?? '');
     if (cancelled && cancelled.kind === 'usage') this.count(cancelled.period, cancelled.keyId, cancelled.verdict, -1);
+  }
+
+  /**
+   * Remember the scan id a replayable request was billed under. A row under the
+   * same scan id keeps the window's start; a later scan id for the same request
+   * (a repeat after the window closed) replaces it.
+   */
+  private noteReplay(replay: string, row: UsageRecord): void {
+    const held = this.replays.get(replay);
+    if (held && held.scanId === row.scanId) return;
+    const ts = Date.parse(row.ts);
+    if (held && Number.isFinite(ts) && ts < held.since) return;
+    this.replays.set(replay, { keyId: row.keyId, scanId: row.scanId, since: Number.isFinite(ts) ? ts : 0 });
   }
 
   private count(period: string, keyId: string, verdict: string, delta: number): void {
@@ -542,20 +584,20 @@ export class ClaimMeter {
    * and the file and the reader see rows in seq order. Returns false when the
    * meter is fenced or the write failed: then no row is indexed and no seq is used.
    */
-  private appendRows(fields: Array<Omit<UsageRecord, 'seq'>>, now: Date): boolean {
+  private appendRows(fields: RowFields[], now: Date): boolean {
     if (fields.length === 0) return true;
     if (!this.repairFence()) return false;
     const frame = randomUUID();
     const header = this.pendingHeader(now);
-    const rows: UsageRecord[] = fields.map((f, i) => ({ seq: this.lastSeq + 1 + i, ...f }));
+    const written = fields.map((f, i) => ({ seq: this.lastSeq + 1 + i, ...f }));
     const lines = [
       ...(header ? [JSON.stringify({ ...header, frame })] : []),
-      ...rows.map((r) => JSON.stringify({ ...r, frame })),
-      JSON.stringify({ kind: 'commit', frame, rows: rows.length }),
+      ...written.map((r) => JSON.stringify({ ...r, frame })),
+      JSON.stringify({ kind: 'commit', frame, rows: written.length }),
     ];
     if (!this.writeLines(lines, frame)) return false;
     if (header) this.ledgerId = header.ledgerId;
-    for (const row of rows) this.index(row);
+    for (const { replay, ...row } of written) this.index(row, replay);
     return true;
   }
 
@@ -647,10 +689,10 @@ export class ClaimMeter {
   ): number {
     this.ensureHydrated();
     const period = currentMonth(now);
-    const rows: Array<Omit<UsageRecord, 'seq'>> = [];
+    const rows: RowFields[] = [];
     const seen = new Set<string>();
     let refused = 0;
-    for (const { scanId, claims } of scans) {
+    for (const { scanId, claims, replay } of scans) {
       for (const claim of claims) {
         if (!VERDICTS.has(claim.verdict)) continue;
         if (!UUID_PATTERN.test(scanId) || claim.claimId.length === 0 || claim.claimId.length > MAX_CLAIM_ID_LENGTH) {
@@ -671,6 +713,7 @@ export class ClaimMeter {
           verdict: claim.verdict as VerdictStatus,
           provider: claim.provider,
           identifier,
+          ...(replay !== undefined ? { replay } : {}),
         });
       }
     }
@@ -710,6 +753,23 @@ export class ClaimMeter {
       if (ok) written += 1;
     }
     return written;
+  }
+
+  /**
+   * The scan id a replayable request (`replay`, its key) was billed under by
+   * `keyId`, when its window is still open at `now`; else null.
+   */
+  replayRecord(keyId: string, replay: string, now: Date = new Date()): ReplayRecord | null {
+    this.ensureHydrated();
+    const held = this.replays.get(replay);
+    if (!held || held.keyId !== keyId || now.getTime() - held.since >= REPLAY_WINDOW_MS) return null;
+    return { ...held };
+  }
+
+  /** The claim ids `keyId` has a usage row for under `scanId`. */
+  committedClaimIds(keyId: string, scanId: string): string[] {
+    this.ensureHydrated();
+    return (this.usageByScan.get(usageKey(keyId, scanId)) ?? []).map((id) => this.byIdentifier.get(id)?.claimId ?? '').filter(Boolean);
   }
 
   /** Usage identifiers `keyId` committed under `scanId`. */

@@ -241,16 +241,18 @@ describe('H9: a verdict whose usage row cannot be written is not served', () => 
   it('the cache-hit path of POST /scan is refused too, and serves once the disk recovers', async () => {
     process.env.OPENAI_API_KEY = placeholderProviderKey();
     const key = customer();
-    const text = sentences(2);
     // The cache refuses grounded Gemini results, so plant a billable cached result the way
-    // claim-meter-routes.test.ts does: a verdict that keeps an engine retriever.
-    const miss = await post('/scan', key.key, { text, provider: 'openai' });
+    // claim-meter-routes.test.ts does: a verdict that keeps an engine retriever. It is planted
+    // for a text this key never sent (a repeat of a sent text is served from its record,
+    // docs/billing-event.md rule 3, and bills nothing).
+    const miss = await post('/scan', key.key, { text: sentences(2), provider: 'openai' });
     expect(miss.statusCode).toBe(200);
     const { scanId: _issued, ...stored } = miss.json() as { verifications: Record<string, Record<string, unknown>> } & Record<string, unknown>;
     expect(Object.keys(stored.verifications).length).toBe(2);
     const verifications = Object.fromEntries(Object.entries(stored.verifications).map(([id, v]) =>
       [id, { ...v, provenance: { provider: 'consensus', model: 'm', verifiedAt: '2026-10-01T00:00:00.000Z', retriever: 'openai-web-search' } }]));
     const caller = cacheCaller({ keyId: key.id, headers: {} } as never) as string;
+    const text = `Planted. ${sentences(2)}`;
     expect(getScanCache().set(caller, text, 'openai', { ...stored, verifications } as never, resolveVerifyPolicy(key.id, undefined).cap)).toBe(true);
 
     diskFull();
