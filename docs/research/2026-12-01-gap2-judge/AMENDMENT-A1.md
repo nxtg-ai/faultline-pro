@@ -1,0 +1,5 @@
+# Amendment A1 (2026-12-01, before any measurement call)
+
+**What happened.** `scripts/accuracy-g0.mjs`, named in the procedure, refuses any gold file whose SHA-256 is not the G0 file's (its prereg guard, `GOLD_SHA256`), so it cannot run the fresh set. It refused before sending anything; no judge call has been made in this study.
+
+**Change.** The arms are run by `run.mjs` in this folder instead. It sends the same request to the same route the G0 runner uses (`POST /admin/verify-claims`, provider `gemini`, grounding `parallel`, the measurement key), one run per claim, in batches of 10 claims 30 seconds apart (20 judge calls a minute), and writes one row per claim with the fields `score.py` reads (`id`, `gold`, `status`, `apiError`, `apiErrorReason`, `judgeModel`). Claim ids are the 0-based line numbers of `fresh-gold.jsonl`, the same for both arms. The spend cap of 25 USD is checked from the local spend ledgers after each arm. Nothing else changes: the set, the arms, the bars and the scorer are as frozen.
