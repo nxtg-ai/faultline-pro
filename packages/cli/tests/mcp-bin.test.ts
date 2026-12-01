@@ -298,7 +298,7 @@ describe('faultline-mcp bin — called with a key runs on the hosted API', () =>
       expect(out.claims).toEqual([
         expect.objectContaining({
           claim: 'Water boils at 100 C at sea level.',
-          verdict: 'VERIFIED',
+          verdict: 'SUPPORTED',
           evidence_urls: ['https://www.nist.gov/'],
         }),
       ]);

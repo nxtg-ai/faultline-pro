@@ -9,21 +9,45 @@ import {
 import type { VerificationResult } from '@nxtg/faultline/types.js';
 import { abstainWithoutSource, NO_SOURCE_EXPLANATION } from '@nxtg/faultline/lib/verdict-guard.js';
 
+describe('the MCP verdict word is the API status word', () => {
+  // Validates: emma-soul ruling, MCP verify_claims shows the same status word as the API.
+  it('each API status maps to its MCP verdict: the four words upper-cased, not checkable keeps its reason, apiError stays UNCHECKED', () => {
+    const result = (status: VerificationResult['status'], extra: Partial<VerificationResult> = {}): VerificationResult => ({
+      claimId: 'c1', status, explanation: `judge said ${status}`, sources: [{ title: 't', uri: 'https://evidence.example/a' }], ...extra,
+    });
+    for (const status of ['supported', 'contradicted', 'mixed', 'unverified'] as const) {
+      const entry = toClaimVerdict('A claim.', result(status));
+      expect(entry.verdict).toBe(status.toUpperCase());
+      expect(entry).not.toHaveProperty('unchecked_reason');
+      expect(entry.note).toBe(`judge said ${status}`);
+    }
+    // Not checkable: the API reports it unverified, so the word is UNVERIFIED; the reason and note stay.
+    const nc = toClaimVerdict('A claim.', { ...result('unverified'), notCheckable: true, explanation: 'The sources found do not address this claim.' });
+    expect(nc.verdict).toBe('UNVERIFIED');
+    expect(nc.unchecked_reason).toBe('not_verifiable');
+    expect(nc.note).toBe('The sources found do not address this claim.');
+    // A provider failure is not a verdict: UNCHECKED with its reason, whatever status it carries.
+    const err = toClaimVerdict('A claim.', result('unverified', { apiError: true, apiErrorReason: 'rate_limited' }));
+    expect(err.verdict).toBe('UNCHECKED');
+    expect(err.unchecked_reason).toBe('provider_error');
+  });
+});
+
 describe('toVerdict — engine ClaimStatus mapping', () => {
-  it('maps supported to VERIFIED', () => {
-    expect(toVerdict('supported')).toBe('VERIFIED');
+  it('maps supported to SUPPORTED', () => {
+    expect(toVerdict('supported')).toBe('SUPPORTED');
   });
 
-  it('maps contradicted to REFUTED', () => {
-    expect(toVerdict('contradicted')).toBe('REFUTED');
+  it('maps contradicted to CONTRADICTED', () => {
+    expect(toVerdict('contradicted')).toBe('CONTRADICTED');
   });
 
-  it('keeps mixed distinct rather than rounding it to UNSUPPORTED', () => {
+  it('keeps mixed distinct rather than rounding it to UNVERIFIED', () => {
     expect(toVerdict('mixed')).toBe('MIXED');
   });
 
-  it('maps a genuinely-checked unverified to UNSUPPORTED', () => {
-    expect(toVerdict('unverified', false)).toBe('UNSUPPORTED');
+  it('maps a genuinely-checked unverified to UNVERIFIED', () => {
+    expect(toVerdict('unverified', false)).toBe('UNVERIFIED');
   });
 
   it('maps skipped to UNCHECKED', () => {
@@ -39,9 +63,9 @@ describe('toVerdict — apiError dominance (the false-verdict guard)', () => {
   // This is the core safety property: a provider failure must never render as
   // a verdict about the claim. packages/cli/types.ts is explicit that treating
   // an API failure as an unsupported claim is the failure mode to prevent.
-  it('returns UNCHECKED for an apiError unverified, NOT UNSUPPORTED', () => {
+  it('returns UNCHECKED for an apiError unverified, NOT UNVERIFIED', () => {
     expect(toVerdict('unverified', true)).toBe('UNCHECKED');
-    expect(toVerdict('unverified', true)).not.toBe('UNSUPPORTED');
+    expect(toVerdict('unverified', true)).not.toBe('UNVERIFIED');
   });
 
   it('returns UNCHECKED even when a stale status accompanies the error', () => {
@@ -54,7 +78,7 @@ describe('toVerdict — apiError dominance (the false-verdict guard)', () => {
 
 describe('isRealVerdict', () => {
   it('treats the four checked outcomes as real', () => {
-    for (const v of ['VERIFIED', 'REFUTED', 'UNSUPPORTED', 'MIXED'] as Verdict[]) {
+    for (const v of ['SUPPORTED', 'CONTRADICTED', 'UNVERIFIED', 'MIXED'] as Verdict[]) {
       expect(isRealVerdict(v)).toBe(true);
     }
   });
@@ -156,7 +180,7 @@ describe('an abstained grounded verdict over MCP', () => {
     } as VerificationResult;
     const entry = toClaimVerdict('The Eiffel Tower is in Paris.', abstainWithoutSource(grounded));
     expect(Object.keys(entry).length).toBeGreaterThan(0);
-    expect(entry.verdict).toBe('UNSUPPORTED');
+    expect(entry.verdict).toBe('UNVERIFIED');
     expect(entry.note).toBe(NO_SOURCE_EXPLANATION);
     expect(entry.evidence_urls).toEqual([]);
     const json = JSON.stringify(entry);

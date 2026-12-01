@@ -129,7 +129,7 @@ describe.each(['google', 'parallel'] as const)('the %s grounding mode', (groundi
       billedClaims: 1, unbilledClaims: 1, unbilled: [{ claimId: 'r1', reason: 'unverified' }],
     });
     // Not shown as "not checked": the guard and MCP surfaces see an unverified claim.
-    expect(toClaimVerdict(FAKE, v)).toMatchObject({ verdict: 'UNSUPPORTED' });
+    expect(toClaimVerdict(FAKE, v)).toMatchObject({ verdict: 'UNVERIFIED' });
     expect(toClaimVerdict(FAKE, v).unchecked_reason).toBeUndefined();
   });
 

@@ -204,7 +204,7 @@ Example output:
     Annex III §4: Employment and recruitment AI (affects: c2)
 
 Usage:
-  <agent output> | faultline guard [--fail-on refuted|unsupported] [--json] [--provider gemini]   Check piped text; advisory unless --fail-on
+  <agent output> | faultline guard [--fail-on contradicted|unverified] [--json] [--provider gemini]   Check piped text; advisory unless --fail-on
   faultline scan --demo                                               Run interactive demo (no API key required)
   faultline scan --input <file> [--provider gemini|claude|openai|perplexity|mock] [--min-confidence 0.0-1.0] [--output-format json|markdown|html|sarif] [--sarif] [--rules pii,bias,toxicity] [--fail-on critical|high|medium|low]
   faultline scan --dir <path> [--glob "*.txt"] [--provider gemini] [--output-format sarif] [--fail-on high]
@@ -648,7 +648,7 @@ export async function main(args: string[]): Promise<{ exitCode: number; output: 
       if (failOnRaw !== undefined && !isFailOn(failOnRaw)) {
         return {
           exitCode: 1,
-          output: `Error: --fail-on must be one of ${FAIL_ON_VALUES.join('|')}. Got "${failOnRaw}".`,
+          output: `Error: --fail-on must be one of ${FAIL_ON_VALUES.join('|')} (refuted and unsupported are the old names of contradicted and unverified). Got "${failOnRaw}".`,
         };
       }
       const failOn = failOnRaw as import('./guard.js').FailOn | undefined;
@@ -681,7 +681,7 @@ export async function main(args: string[]): Promise<{ exitCode: number; output: 
           output:
             'Error: guard reads the text to check from stdin, and nothing was piped in.\n\n' +
             '  Example:\n' +
-            '    claude -p "summarise the release" | npx @nxtg/faultline guard --fail-on refuted\n' +
+            '    claude -p "summarise the release" | npx @nxtg/faultline guard --fail-on contradicted\n' +
             '    cat report.md | npx @nxtg/faultline guard --json',
         };
       }

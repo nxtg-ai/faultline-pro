@@ -177,7 +177,7 @@ npx @nxtg/faultline scan --file screenshot.png --provider gemini
 **Check piped agent output:**
 
 ```bash
-claude -p "..." | npx @nxtg/faultline guard --fail-on refuted
+claude -p "..." | npx @nxtg/faultline guard --fail-on contradicted
 ```
 
 **CI gate (no API key required, synthetic verdicts, wiring test only):**
@@ -362,7 +362,7 @@ faultline graph    --input doc.txt --format mermaid    # claim dependency graph
 faultline critique --input doc.txt --provider gemini   # critique + improved prompt
 
 # Agent output
-claude -p "..." | faultline guard --fail-on refuted    # verify piped text, gate on the verdict
+claude -p "..." | faultline guard --fail-on contradicted # verify piped text, gate on the verdict
 
 # Red-team
 faultline scan --templates injection,bias              # template library

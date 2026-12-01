@@ -7,6 +7,7 @@ import {
   readStdin,
   isFailOn,
   FAIL_ON_VALUES,
+  canonicalFailOn,
   type FailOn,
 } from '../cli/guard';
 import type { ScanResult } from '../cli/scan';
@@ -43,14 +44,19 @@ function scanResult(
 }
 
 describe('isFailOn', () => {
-  it('accepts the documented values', () => {
+  it('accepts the documented values; refuted and unsupported are aliases of the API words', () => {
     for (const v of FAIL_ON_VALUES) expect(isFailOn(v)).toBe(true);
+    expect([...FAIL_ON_VALUES]).toEqual(['contradicted', 'unverified', 'refuted', 'unsupported']);
+    expect(canonicalFailOn('refuted')).toBe('contradicted');
+    expect(canonicalFailOn('unsupported')).toBe('unverified');
+    expect(canonicalFailOn('contradicted')).toBe('contradicted');
+    expect(canonicalFailOn('unverified')).toBe('unverified');
   });
 
   it('rejects severity words borrowed from `scan --fail-on`', () => {
     // `scan --fail-on` takes critical|high|medium|low. Silently accepting those
     // here would build a gate that never trips.
-    for (const v of ['critical', 'high', 'medium', 'low', '', 'REFUTED']) {
+    for (const v of ['critical', 'high', 'medium', 'low', '', 'CONTRADICTED']) {
       expect(isFailOn(v)).toBe(false);
     }
   });
@@ -88,7 +94,7 @@ describe('evaluateGuard — --fail-on refuted', () => {
     );
     expect(report.exitCode).toBe(1);
     expect(report.failureReason).toBe('verdict');
-    expect(report.tripped.map((t) => t.verdict)).toEqual(['REFUTED']);
+    expect(report.tripped.map((t) => t.verdict)).toEqual(['CONTRADICTED']);
   });
 
   it('exits 0 on clean text', () => {
@@ -243,7 +249,7 @@ describe('formatGuardJson', () => {
     const parsed = JSON.parse(formatGuardJson(report, 'refuted'));
     expect(parsed.gate_passed).toBe(false);
     expect(parsed.fail_on).toBe('refuted');
-    expect(parsed.claims[0].verdict).toBe('REFUTED');
+    expect(parsed.claims[0].verdict).toBe('CONTRADICTED');
     expect(parsed.claims[0].real_verdict).toBe(true);
   });
 

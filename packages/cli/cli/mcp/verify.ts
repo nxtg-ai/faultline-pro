@@ -15,7 +15,7 @@ import {
   isGrounded,
   type Transport,
 } from '../transport.js';
-import { toClaimVerdict, toRiskScore, isRealVerdict, type ClaimVerdict } from '../verdict.js';
+import { toClaimVerdict, toRiskScore, isRealVerdict, hasVerdict, type ClaimVerdict } from '../verdict.js';
 import { isNotCheckable } from '../../lib/verdict-guard.js';
 import { writeAuditRecord, type AuditWriteResult } from './audit.js';
 
@@ -232,7 +232,8 @@ export async function verifyClaims(
     if (c.coverageRecheck === true || v?.coverageRecheck === true) entry.coverage_recheck = true;
     return entry;
   });
-  const mustShow = (e: ShownClaim): boolean => e.verdict === 'UNCHECKED' || e.coverage_recheck === true;
+  // A claim with no verdict: UNCHECKED, or a not-checkable UNVERIFIED (it has an unchecked_reason).
+  const mustShow = (e: ShownClaim): boolean => e.unchecked_reason !== undefined || e.coverage_recheck === true;
   let verdictsShown = 0;
   const claims = rendered.filter((e) => {
     if (mustShow(e)) return true;
@@ -265,7 +266,7 @@ export async function verifyClaims(
   }).length;
 
   const unsourcedCount = claims.filter(
-    (c) => isRealVerdict(c.verdict) && c.evidence_urls.length === 0,
+    (c) => hasVerdict(c) && c.evidence_urls.length === 0,
   ).length;
 
   const partial: Omit<VerifyClaimsOutput, 'summary'> = {

@@ -18,7 +18,13 @@
  * failure mode this flag exists to prevent." Collapsing them would let a rate
  * limit render as a caught hallucination, which is precisely the false-verdict
  * class this product exists to catch. So UNCHECKED is a distinct value, and
- * MIXED stays distinct from UNSUPPORTED rather than being rounded down.
+ * MIXED stays distinct from UNVERIFIED rather than being rounded down.
+ *
+ * The four verdict words are the API's own status words, upper-cased
+ * (supported → SUPPORTED, contradicted → CONTRADICTED, mixed → MIXED,
+ * unverified → UNVERIFIED), so a reader of the MCP tool, `faultline guard` and
+ * the API sees one word for one status. Before this the words were VERIFIED,
+ * REFUTED and UNSUPPORTED.
  */
 
 import type { ClaimStatus, VerificationResult, Source } from '../types.js';
@@ -27,13 +33,15 @@ import { isNotCheckable } from '../lib/verdict-guard.js';
 /**
  * Verdicts exposed by the guard CLI and the MCP server.
  *
- * VERIFIED / REFUTED / UNSUPPORTED are real verdicts — the claim was checked.
- * MIXED is also a real verdict: evidence supports the claim in part and
- * contradicts it in part.
- * UNCHECKED is NOT a verdict. It means verification did not run, or ran on a
- * claim the extractor declined to verify (opinions, non-factual statements).
+ * SUPPORTED / CONTRADICTED / MIXED / UNVERIFIED are the API's status words,
+ * upper-cased. A claim the judge said the sources do not address (the API
+ * reports it `unverified` with `notCheckable`) reads UNVERIFIED and carries
+ * `unchecked_reason: 'not_verifiable'`: it has the API's word but is no verdict
+ * (hasVerdict is false).
+ * UNCHECKED is NOT a verdict. It means verification did not run (a provider
+ * failure, `skipped`, `loading`, or no verification record).
  */
-export type Verdict = 'VERIFIED' | 'REFUTED' | 'UNSUPPORTED' | 'MIXED' | 'UNCHECKED';
+export type Verdict = 'SUPPORTED' | 'CONTRADICTED' | 'UNVERIFIED' | 'MIXED' | 'UNCHECKED';
 
 /** Why a claim is UNCHECKED. */
 export type UncheckedReason = 'provider_error' | 'provider_out_of_credits' | 'provider_unparseable' | 'output_truncated' | 'not_verifiable';
@@ -49,11 +57,20 @@ export function isProviderUnchecked(reason: UncheckedReason | undefined | null):
 }
 
 /** The subset of verdicts that represent a completed check. */
-export const REAL_VERDICTS: readonly Verdict[] = ['VERIFIED', 'REFUTED', 'UNSUPPORTED', 'MIXED'];
+export const REAL_VERDICTS: readonly Verdict[] = ['SUPPORTED', 'CONTRADICTED', 'UNVERIFIED', 'MIXED'];
 
-/** True when the verdict reflects an actual verification, not a skipped/failed one. */
+/** True when the verdict word is one of the API's four status words (not UNCHECKED). */
 export function isRealVerdict(v: Verdict): boolean {
   return REAL_VERDICTS.includes(v);
+}
+
+/**
+ * True when the claim has a verdict: one of the four words and no
+ * `unchecked_reason`. A not-checkable claim (UNVERIFIED, 'not_verifiable') has
+ * the API's word but no verdict: it is not counted, gated or scored as one.
+ */
+export function hasVerdict(c: Pick<ClaimVerdict, 'verdict' | 'unchecked_reason'>): boolean {
+  return isRealVerdict(c.verdict) && c.unchecked_reason === undefined;
 }
 
 /**
@@ -68,14 +85,14 @@ export function toVerdict(status: ClaimStatus, apiError?: boolean): Verdict {
 
   switch (status) {
     case 'supported':
-      return 'VERIFIED';
+      return 'SUPPORTED';
     case 'contradicted':
-      return 'REFUTED';
+      return 'CONTRADICTED';
     case 'mixed':
       return 'MIXED';
     case 'unverified':
       // Genuinely checked, no supporting evidence found.
-      return 'UNSUPPORTED';
+      return 'UNVERIFIED';
     case 'skipped':
     case 'loading':
       return 'UNCHECKED';
@@ -99,8 +116,9 @@ export interface ClaimVerdict {
    * reply could not be read ('provider_unparseable', ours, not a verdict), its
    * reply was cut off at the output ceiling ('output_truncated'), or the claim
    * was not verifiable ('not_verifiable': no verification record, or the
-   * judge said the sources do not address it, `notCheckable`). Distinct from a
-   * claim checked and found unsupported.
+   * judge said the sources do not address it, `notCheckable`; that claim reads
+   * UNVERIFIED, the API's word, and keeps this reason). Distinct from a claim
+   * checked and found unverified.
    */
   unchecked_reason?: UncheckedReason;
 }
@@ -136,8 +154,10 @@ export function toClaimVerdict(
     };
   }
 
-  // A claim the sources do not address was not checked, and is not a provider failure.
-  const verdict = isNotCheckable(verification) ? 'UNCHECKED' : toVerdict(verification.status, verification.apiError);
+  // A claim the sources do not address: the API reports it unverified, so it reads
+  // UNVERIFIED, and keeps 'not_verifiable' below. It is not a provider failure.
+  const notCheckable = isNotCheckable(verification);
+  const verdict = notCheckable ? 'UNVERIFIED' : toVerdict(verification.status, verification.apiError);
   const sources = Array.isArray(verification.sources) ? verification.sources : [];
   const evidence_urls = sources
     .map((s) => s?.uri)
@@ -153,7 +173,9 @@ export function toClaimVerdict(
   const evidence_url = firstUri(sources);
   if (evidence_url) entry.evidence_url = evidence_url;
 
-  if (verdict === 'UNCHECKED') {
+  if (notCheckable) {
+    entry.unchecked_reason = 'not_verifiable';
+  } else if (verdict === 'UNCHECKED') {
     entry.unchecked_reason = !verification.apiError ? 'not_verifiable' : providerUncheckedReason(verification.apiErrorReason);
   }
 

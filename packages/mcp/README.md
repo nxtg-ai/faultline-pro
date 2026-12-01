@@ -68,13 +68,15 @@ With no provider key and no `FAULTLINE_API_KEY`, and no provider named, `verify_
 
 | verdict | meaning |
 |---|---|
-| `VERIFIED` | supported by sources |
-| `REFUTED` | contradicted by sources |
-| `UNSUPPORTED` | checked, no supporting evidence found |
+| `SUPPORTED` | supported by sources |
+| `CONTRADICTED` | contradicted by sources |
 | `MIXED` | evidence both supports and contradicts |
+| `UNVERIFIED` | checked, no supporting evidence found |
 | `UNCHECKED` | **not a verdict** — verification did not run |
 
-`UNCHECKED` is deliberately not folded into `UNSUPPORTED`. "We never checked" and "we checked and found nothing" are opposite statements, and collapsing them makes a rate-limit or an expired key look like a caught hallucination. `unchecked_reason` says which it was: `provider_error` (the provider call failed), `provider_out_of_credits` (the provider account has no credits left, so a re-run will not help until it has credits again), `provider_unparseable` (the provider's reply could not be read), `output_truncated` (the reply was cut off at its output-token ceiling, see `docs/cost-ceilings.md`), or `not_verifiable` (opinions and non-factual statements are not checkable).
+The four verdict words are the hosted API's status words, upper-cased (`supported`, `contradicted`, `mixed`, `unverified`), so the tool and the API name a claim the same way. Before this change they were `VERIFIED`, `REFUTED` and `UNSUPPORTED`. A claim the judge said the sources do not address (the API's `unverified` with `notCheckable`) reads `UNVERIFIED` with `unchecked_reason: "not_verifiable"` and its note: it has no verdict, so it is not counted for `risk_score`, `unsourced_count` or `max_claims`, and is always returned.
+
+`UNCHECKED` is deliberately not folded into `UNVERIFIED`. "We never checked" and "we checked and found nothing" are opposite statements, and collapsing them makes a rate-limit or an expired key look like a caught hallucination. `unchecked_reason` says which it was: `provider_error` (the provider call failed), `provider_out_of_credits` (the provider account has no credits left, so a re-run will not help until it has credits again), `provider_unparseable` (the provider's reply could not be read), `output_truncated` (the reply was cut off at its output-token ceiling, see `docs/cost-ceilings.md`), or `not_verifiable` (opinions and non-factual statements are not checkable; on an `UNVERIFIED` claim, the sources found do not address it).
 
 **Response fields that matter**
 
@@ -95,7 +97,7 @@ With no provider key and no `FAULTLINE_API_KEY`, and no provider named, `verify_
   "claims": [
     {
       "claim": "The Great Wall of China is visible from the Moon with the naked eye.",
-      "verdict": "REFUTED",
+      "verdict": "CONTRADICTED",
       "evidence_url": "https://...",
       "evidence_urls": ["https://..."],
       "note": "Not visible from the Moon; too narrow against the surrounding terrain."
@@ -105,7 +107,7 @@ With no provider key and no `FAULTLINE_API_KEY`, and no provider named, `verify_
   "degraded": false,
   "unchecked_count": 0,
   "audit_ref": "fl_fb611b5d3870c93a",
-  "summary": "3 claims — 2 VERIFIED, 1 REFUTED · risk HIGH"
+  "summary": "3 claims — 2 SUPPORTED, 1 CONTRADICTED · risk HIGH"
 }
 ```
 

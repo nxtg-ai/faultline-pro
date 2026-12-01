@@ -3,7 +3,7 @@
  * Every export that carries a verdict also carries who checked it and when,
  * what each source said when it was read, and the independent passages,
  * kept apart. The guard's human table prints the engine's verdict word,
- * never "VERIFIED".
+ * never "SUPPORTED".
  */
 import { describe, it, expect } from 'vitest';
 import { evaluateGuard, formatGuardJson, formatGuardReport } from '../cli/guard.js';
@@ -55,14 +55,14 @@ describe('guard', () => {
   it('the table prints the verdict word and who checked it, never VERIFIED', () => {
     const out = formatGuardReport(evaluateGuard(scanOf(verdict('supported'))), undefined);
     expect(out).toMatch(/\[OK\] SUPPORTED/);
-    expect(out).not.toMatch(/VERIFIED/);
+    expect(out).not.toMatch(/(?<!UN)VERIFIED/);
     expect(out).toContain('checked by gemini (gemini-2.5-flash-001) at 2026-10-14T05:00:00.000Z, sources from gemini-grounding');
   });
 
   it('the JSON keeps the gate vocabulary and adds status, provenance, sources with evidence and independent evidence', () => {
     const parsed = JSON.parse(formatGuardJson(evaluateGuard(scanOf(verdict('supported'))), undefined));
     const c = parsed.claims[0];
-    expect(c.verdict).toBe('VERIFIED');
+    expect(c.verdict).toBe('SUPPORTED');
     expect(c.status).toBe('supported');
     expect(c.provenance).toEqual(PROVENANCE);
     expect(c.sources[0].evidence).toEqual({ status: 'not_fetched', reason: 'provider_terms', passage: null });
@@ -107,7 +107,8 @@ describe('item 6 seat findings, pinned', () => {
 
   it('the gate line names the verdict word and the --fail-on word', () => {
     const out = formatGuardReport(evaluateGuard(scanOf(verdict('contradicted')), 'refuted'), 'refuted');
-    expect(out).toMatch(/1 CONTRADICTED \(refuted\)/);
+    // --fail-on refuted is an alias of contradicted; the bracket names the gate word the claim tripped.
+    expect(out).toMatch(/1 CONTRADICTED \(contradicted\)/);
   });
 
   it('a scan with no claims still writes a row as wide as the header', () => {

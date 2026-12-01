@@ -27,8 +27,10 @@ With no provider key and no `FAULTLINE_API_KEY`, `scan` and `guard` say that not
 Check piped agent output and gate on the verdict:
 
 ```bash
-claude -p "..." | faultline guard --fail-on refuted
+claude -p "..." | faultline guard --fail-on contradicted
 ```
+
+`--fail-on contradicted` fails on a `CONTRADICTED` claim; `--fail-on unverified` also fails on `UNVERIFIED` and `MIXED`. The old values `refuted` and `unsupported` still work as aliases of `contradicted` and `unverified`, so existing CI configs do not break. A claim reads with the API's status word, upper-cased (`SUPPORTED`, `CONTRADICTED`, `MIXED`, `UNVERIFIED`); a check that did not run reads `UNCHECKED`, which is not a verdict.
 
 Set `FAULTLINE_API_KEY` to run `scan --input`, `scan --file` and `guard` on the hosted API (`https://faultline-api.fly.dev`) with server-side provider keys; no provider key is needed. The hosted API applies its own rules and threshold, so `--rules` and `--min-confidence` are refused there. The batch modes (`--dir`, `--templates`) run on your own provider key.
 
@@ -196,7 +198,7 @@ The key picks where the check runs:
 - Otherwise it runs in-process on your own provider key. Precedence: `FAULTLINE_PROVIDER`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `PERPLEXITY_API_KEY`. Only Gemini retrieves live sources; the response says `grounded: false` for the others.
 - With neither, and no provider named, `verify_claims` refuses: it returns an MCP tool error, "no key: nothing was verified", and checks nothing. Name `provider: "mock"` or set `FAULTLINE_PROVIDER=mock` for a demo; the `mock` result says `SYNTHETIC` and verifies nothing.
 
-Input: `text` (required), `max_claims` (a limit on claims with a verdict; `UNCHECKED` claims and coverage re-checks are always returned), `provider` (`gemini`, `openai`, `claude`, `perplexity`, `mock`). Each claim comes back `VERIFIED`, `REFUTED`, `UNSUPPORTED`, `MIXED` or `UNCHECKED`. `UNCHECKED` is not a verdict. `degraded: true` means some claims could not be checked. Audit records go to `.faultline/history` (`FAULTLINE_HISTORY_DIR` to move them, `FAULTLINE_MCP_NO_HISTORY=1` to switch them off).
+Input: `text` (required), `max_claims` (a limit on claims with a verdict; `UNCHECKED` claims and coverage re-checks are always returned), `provider` (`gemini`, `openai`, `claude`, `perplexity`, `mock`). Each claim comes back `SUPPORTED`, `CONTRADICTED`, `MIXED`, `UNVERIFIED` (the API's status words, upper-cased; before 2026-12 these were `VERIFIED`, `REFUTED`, `UNSUPPORTED`) or `UNCHECKED`. `UNCHECKED` is not a verdict. A claim the sources do not address reads `UNVERIFIED` with `unchecked_reason: "not_verifiable"` and has no verdict. `degraded: true` means some claims could not be checked. Audit records go to `.faultline/history` (`FAULTLINE_HISTORY_DIR` to move them, `FAULTLINE_MCP_NO_HISTORY=1` to switch them off).
 
 ---
 

@@ -144,8 +144,8 @@ describe.each(['google', 'parallel'] as const)('the %s grounding mode', (groundi
     expect(billingSummary(result.verifications, ['d1', 'w1'])).toEqual({
       billedClaims: 1, unbilledClaims: 1, unbilled: [{ claimId: 'd1', reason: 'not_checkable' }],
     });
-    // Shown as not checked, not as a failure.
-    expect(toClaimVerdict(DOC, doc)).toMatchObject({ verdict: 'UNCHECKED', unchecked_reason: 'not_verifiable', evidence_urls: [] });
+    // Shown with the API's word, UNVERIFIED, and not_verifiable: not a failure, and no verdict.
+    expect(toClaimVerdict(DOC, doc)).toMatchObject({ verdict: 'UNVERIFIED', unchecked_reason: 'not_verifiable', evidence_urls: [] });
     const gate = evaluateGuard(result, 'unsupported');
     expect(gate.exitCode).toBe(0);
     expect(gate.degraded).toBe(false);
@@ -171,7 +171,7 @@ describe.each(['google', 'parallel'] as const)('the %s grounding mode', (groundi
     expect(v.sources.length).toBeGreaterThan(0);
     expect(result.overallRisk).toBe('high');
     expect(isBillableVerdict(v)).toBe(true);
-    expect(toClaimVerdict(WRONG, v).verdict).toBe('REFUTED');
+    expect(toClaimVerdict(WRONG, v).verdict).toBe('CONTRADICTED');
   });
 
   it('a world claim with sources that do not address it becomes not checkable (intended)', async () => {
@@ -296,13 +296,15 @@ describe('what a not-checkable claim does downstream', () => {
     expect(calculateRisk({ a: { ...nc, apiError: true }, b: base({ status: 'supported' }), c: base({ status: 'supported' }) })).toBe('medium');
   });
 
-  it('maps to UNCHECKED / not_verifiable, which is not a provider failure', () => {
+  it('maps to UNVERIFIED / not_verifiable (the API word, no verdict), which is not a provider failure', () => {
     const entry = toClaimVerdict(DOC, nc);
-    expect(entry.verdict).toBe('UNCHECKED');
+    expect(entry.verdict).toBe('UNVERIFIED');
     expect(entry.unchecked_reason).toBe('not_verifiable');
     expect(isProviderUnchecked(entry.unchecked_reason)).toBe(false);
-    // A plain unverified is still UNSUPPORTED.
-    expect(toClaimVerdict(DOC, base({ status: 'unverified', sources: [] })).verdict).toBe('UNSUPPORTED');
+    // A plain unverified is still UNVERIFIED.
+    const plain = toClaimVerdict(DOC, base({ status: 'unverified', sources: [] }));
+    expect(plain.verdict).toBe('UNVERIFIED');
+    expect(plain).not.toHaveProperty('unchecked_reason');
   });
 
   it('is not a failed claim for the critique, and not the weakest link', () => {
