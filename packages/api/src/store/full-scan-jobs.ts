@@ -1,5 +1,5 @@
 import { abstainScanWithoutSource, abstainWithoutSource, billingSummary, claimOrderOf, guardVerdict, isBillableVerdict, type BillingSummary } from '@nxtg/faultline/lib/verdict-guard.js';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { ApiErrorReason, Claim, VerificationResult } from '@nxtg/faultline/types.js';
@@ -11,6 +11,9 @@ import {
 } from '@nxtg/faultline/cli/scan.js';
 import type { ManagedScanCostEvent } from './costs.js';
 import { PROVIDER_BUDGET_EXHAUSTED, providerBudgetRefuses } from '../plugins/provider-spend-cap.js';
+import { registerAcceptedWork } from '../lib/payer-binding.js';
+import { isClaimLedgerUnavailable } from './claim-meter.js';
+import { appendOnFreshLine, fsTruncate, readCompleteLines, repairFragmentTail, type LedgerAppend, type LedgerTruncate } from './jsonl-tail.js';
 
 /**
  * full-scan-jobs.ts — estimates, jobs, the run queue and the terminal-job ledger
@@ -33,6 +36,19 @@ import { PROVIDER_BUDGET_EXHAUSTED, providerBudgetRefuses } from '../plugins/pro
  * result, claim text, input text or source URL is ever written (user content, and
  * Google's grounding terms forbid caching grounded output), and NO user-ref (it
  * lives in memory only while a job is active, to enforce one job per user).
+ *
+ * The ledger also receives SERVED MARKS: when a poll or stop returns a metered
+ * job's committed verdicts to its owner, the claim ids returned are appended
+ * (`kind: 'served'`, job id, key id, claim ids, time) before the response is
+ * sent. A restart keeps them, so a job that reads job_lost, or a finished job
+ * whose result is gone, voids only the claims its owner was never shown.
+ *
+ * TAIL RULE (N1, jsonl-tail.ts, shared with the claim meter). A line counts only
+ * once its newline landed: hydration reads complete lines only, so a mark torn
+ * short of its newline is never read as shown and its claim stays voidable. A
+ * failed append is cut back (or, failing that, the next append spoils the fragment
+ * with '#\n'), and on boot a fragment an earlier process left is cut back before
+ * anything is written, so no later append ever completes a torn mark.
  *
  * Units: a fact claim is SERVED when its verdict is billable (isBillableVerdict:
  * supported, contradicted or mixed, with at least one source, a retriever the
@@ -81,12 +97,14 @@ export type TerminalStatus = 'done' | 'stopped' | 'failed';
  * 'not_attempted', 'provider_budget_exhausted' (the job waited in the queue
  * and the provider spend gate refused it before it started), and 'key_revoked'
  * (the job waited in the queue and its metered key was disabled, expired or
- * deleted before it started).
+ * deleted before it started), and 'ledger_unavailable' (the claim's usage row
+ * could not be written, so its verdict was never recorded or shown, and the job
+ * started no further claim).
  */
-export type UnservedReason = ApiErrorReason | 'no_sourced_verdict' | 'not_attempted' | typeof PROVIDER_BUDGET_EXHAUSTED | 'key_revoked';
+export type UnservedReason = ApiErrorReason | 'no_sourced_verdict' | 'not_attempted' | typeof PROVIDER_BUDGET_EXHAUSTED | 'key_revoked' | 'ledger_unavailable';
 export const UNSERVED_REASONS: readonly UnservedReason[] = [
   'rate_limited', 'provider_out_of_credits', 'provider_unavailable', 'timeout', 'provider_error', 'provider_unparseable', 'output_truncated',
-  'no_sourced_verdict', 'not_attempted', PROVIDER_BUDGET_EXHAUSTED, 'key_revoked',
+  'no_sourced_verdict', 'not_attempted', PROVIDER_BUDGET_EXHAUSTED, 'key_revoked', 'ledger_unavailable',
 ];
 
 export interface UnservedClaim {
@@ -160,10 +178,18 @@ export interface FullScanJob {
    * runs through `finish`, including a job the queue finishes without running.
    */
   onTerminal?: (job: FullScanJob, progress: ClaimProgress[]) => void;
+  /**
+   * Called with each verdict as it lands, after the verdict guard and before the
+   * verdict is stored, so before any GET, stop or result can show it: the claim
+   * meter writes its usage row here. When the row cannot be written it throws
+   * ClaimLedgerUnavailableError: the verdict is not stored, and the job starts
+   * no further claim (`ledgerUnavailable`).
+   */
+  onVerdict?: (job: FullScanJob, index: number, verdict: VerificationResult) => void;
+  /** Set when a verdict's usage row could not be written: that verdict and every later one are never recorded. */
+  ledgerUnavailable?: boolean;
   /** True when the claim meter holds a reservation for this job (a metered key with the meter on). */
   metered?: boolean;
-  /** When a GET first returned this job's verdicts to its owner (see FullScanLedgerRow.resultServedAt). Metered jobs only. */
-  resultServedAt?: string;
 }
 
 /** One terminal job on disk. Counts and ids only (see the header). */
@@ -184,11 +210,23 @@ export interface FullScanLedgerRow {
   reasons: Partial<Record<UnservedReason, number>>;
   unserved: UnservedClaim[];
   /**
-   * When a GET first returned this job's verdicts to its owner. Written as a
-   * second copy of the terminal row (the ledger is append-only; the last row for
-   * a job wins on reload). A served result is never voided by the claim meter.
+   * Rows written before served marks (FullScanServedRow) only: when a GET first
+   * returned this job's verdicts to its owner. Such a job is never voided. No
+   * row is written with it now; served claims are recorded as served marks.
    */
   resultServedAt?: string;
+}
+
+/**
+ * A served mark: these committed claims of a metered job were returned to its
+ * owner by a poll or stop. Appended before that response is sent. Claim ids only.
+ */
+export interface FullScanServedRow {
+  kind: 'served';
+  jobId: string;
+  keyId: string;
+  claimIds: string[];
+  servedAt: string;
 }
 
 /** A started job as a replayed POST /scan/full answers it (in memory or reloaded from the ledger). */
@@ -214,7 +252,11 @@ export interface FullScanJobView {
   progress: ClaimProgress[];
   unserved: UnservedClaim[];
   units: UnitAccounting;
-  /** False for a job reloaded from the ledger after a restart (and for a failed job): no result to serve. */
+  /**
+   * False for a job reloaded from the ledger after a restart, for a failed job, and
+   * for a job stopped because a usage row could not be written (it keeps no result;
+   * any verdicts it recorded before that are still in `progress`): no result to serve.
+   */
   resultAvailable: boolean;
   /**
    * Present with `result` when it has verifications: how many of its claims
@@ -316,7 +358,8 @@ function claimProgress(job: FullScanJob): ClaimProgress[] {
     const verdict = recorded === undefined ? undefined : abstainWithoutSource(recorded);
     if (job.status === 'failed') return failedClaim(claimId, verdict, job.refusedReason);
     if (verdict === undefined) {
-      return isTerminal(job.status) ? { claimId, status: 'unserved', reason: 'not_attempted' } : { claimId, status: 'pending' };
+      if (!isTerminal(job.status)) return { claimId, status: 'pending' };
+      return { claimId, status: 'unserved', reason: job.ledgerUnavailable === true ? 'ledger_unavailable' : 'not_attempted' };
     }
     if (verdict.apiError === true) return { claimId, status: 'unserved', reason: reasonOf(verdict), verdict };
     if (!isBillableVerdict(verdict)) return { claimId, status: 'unserved', reason: 'no_sourced_verdict', verdict };
@@ -347,11 +390,28 @@ export function describeJob(job: FullScanJob): FullScanJobView {
     progress,
     unserved,
     units: unitAccounting(job.charged, served),
-    resultAvailable: job.status !== 'failed',
+    // A job stopped by an unwritable usage row keeps no result (runFullScanJob).
+    resultAvailable: job.status !== 'failed' && job.ledgerUnavailable !== true,
     durable: job.durable === true,
     ...(withResult ? { result } : {}),
     ...(verifications && typeof verifications === 'object' ? { billing: billingSummary(verifications, claimOrderOf(result)) } : {}),
   };
+}
+
+/**
+ * True when a job recorded no verdict at all because a usage row could not be
+ * written (its first append failed): it has nothing to serve, so poll and stop
+ * answer 503 ledger_unavailable. A job that recorded verdicts before the failure
+ * still serves them.
+ */
+export function recordedNothing(job: FullScanJob): boolean {
+  return job.ledgerUnavailable === true && job.verdicts.every((v) => v === undefined);
+}
+
+/** The same for a job reloaded from the ledger: every fact claim unserved for ledger_unavailable. */
+export function rowRecordedNothing(row: FullScanLedgerRow): boolean {
+  return row.factClaims > 0 && row.servedClaims === 0 && row.unserved.length === row.factClaims
+    && row.unserved.every((u) => u.reason === 'ledger_unavailable');
 }
 
 /** The GET view of a job reloaded from the ledger: no result, no per-claim verdicts. */
@@ -393,13 +453,24 @@ export function ledgerRowFor(job: FullScanJob & { status: TerminalStatus; finish
     verdicts: tally(servedVerdicts, (p) => p.verdict!.status),
     reasons: tally(view.unserved, (u) => u.reason) as Partial<Record<UnservedReason, number>>,
     unserved: view.unserved,
-    ...(job.resultServedAt !== undefined ? { resultServedAt: job.resultServedAt } : {}),
   };
+}
+
+function parseServedRow(line: string): FullScanServedRow | null {
+  try {
+    const row = JSON.parse(line) as Partial<FullScanServedRow>;
+    const valid = row.kind === 'served' && typeof row.jobId === 'string' && typeof row.keyId === 'string'
+      && Array.isArray(row.claimIds) && row.claimIds.every((id) => typeof id === 'string');
+    return valid ? (row as FullScanServedRow) : null;
+  } catch {
+    return null;
+  }
 }
 
 function parseLedgerRow(line: string): FullScanLedgerRow | null {
   try {
-    const row = JSON.parse(line) as Partial<FullScanLedgerRow>;
+    const row = JSON.parse(line) as Partial<FullScanLedgerRow> & { kind?: unknown };
+    if (row.kind !== undefined) return null;
     const valid = typeof row.jobId === 'string' && typeof row.keyId === 'string'
       && (row.status === 'done' || row.status === 'stopped' || row.status === 'failed')
       && typeof row.finishedAt === 'string' && Array.isArray(row.unserved)
@@ -474,7 +545,6 @@ class FullScanRunQueue {
 }
 
 /** How the ledger is appended. Tests swap it to model a nearly full disk. */
-type LedgerAppend = (path: string, data: string) => void;
 const fsAppend: LedgerAppend = (path, data) => appendFileSync(path, data);
 let appendLedger: LedgerAppend = fsAppend;
 
@@ -485,6 +555,14 @@ let appendLedger: LedgerAppend = fsAppend;
  */
 export function setFullScanLedgerAppendForTests(fn: LedgerAppend | null): void {
   appendLedger = fn ?? fsAppend;
+}
+
+/** How the ledger is cut back after a failed append. Tests swap it to model a truncate that fails. */
+let truncateLedger: LedgerTruncate = fsTruncate;
+
+/** Tests only: replace the ledger truncate (null restores the filesystem one). */
+export function setFullScanLedgerTruncateForTests(fn: LedgerTruncate | null): void {
+  truncateLedger = fn ?? fsTruncate;
 }
 
 /** Size of the probe row that must reach the disk before admission reopens. */
@@ -527,7 +605,11 @@ class FullScanJobStore {
   private activeByUser = new Map<string, string>();
   /** Terminal rows from the ledger (last REFUND_WINDOW_DAYS) plus this process's. */
   private ledgerRows = new Map<string, FullScanLedgerRow>();
+  /** (keyId, jobId) → claim ids whose verdicts were returned to the owner (served marks on disk). */
+  private served = new Map<string, Set<string>>();
   private writeFailures = 0;
+  /** Set when a failed append could not be cut back: the next append spoils the fragment first (jsonl-tail.ts). */
+  private lineBroken = false;
   private lastPrune = 0;
   private pruneTimer: ReturnType<typeof setInterval> | null = null;
   private readonly queue = new FullScanRunQueue(
@@ -604,6 +686,14 @@ class FullScanJobStore {
     return { jobId, estimateId: row.estimateId, units: row.units.charged, factClaims: row.factClaims };
   }
 
+  /** True when `keyId` has a full-scan job that is queued or running. */
+  hasOpenJobFor(keyId: string): boolean {
+    for (const job of this.jobs.values()) {
+      if (job.keyId === keyId && (job.status === 'queued' || job.status === 'running')) return true;
+    }
+    return false;
+  }
+
   activeJobFor(keyId: string, userRef: string): FullScanJob | undefined {
     const jobId = this.activeByUser.get(scopeKey(keyId, userRef));
     return jobId === undefined ? undefined : this.jobs.get(jobId);
@@ -659,12 +749,22 @@ class FullScanJobStore {
 
   /** Record a verdict as it lands (index = position among the job's fact claims). */
   recordVerdict(job: FullScanJob, index: number, verdict: VerificationResult): void {
-    if (isTerminal(job.status)) return;
+    if (isTerminal(job.status) || job.ledgerUnavailable === true) return;
     // Shape first, on the verdict as given: a malformed verdict (any source entry without a
     // string uri included) is stored as an unserved provider error (refunded), never as given.
     // Only a well-formed verdict then has unopenable sources dropped, and a definite verdict
     // left with none is stored as unverified.
-    job.verdicts[index] = abstainWithoutSource(guardVerdict(verdict, job.factIds[index] ?? verdict?.claimId ?? ''));
+    const guarded = abstainWithoutSource(guardVerdict(verdict, job.factIds[index] ?? verdict?.claimId ?? ''));
+    // Recorded before it is stored: a verdict whose usage row cannot be written is never shown.
+    try {
+      job.onVerdict?.(job, index, guarded);
+    } catch (err) {
+      if (!isClaimLedgerUnavailable(err)) throw err;
+      job.ledgerUnavailable = true;
+      job.controller.abort();
+      return;
+    }
+    job.verdicts[index] = guarded;
   }
 
   /**
@@ -702,19 +802,30 @@ class FullScanJobStore {
   }
 
   /**
-   * Record that the owner was shown a metered job's verdicts, once. While the job is
-   * active the mark is held in memory and goes on its terminal row; after that
-   * a copy of the terminal row carrying the mark is appended.
+   * Record, durably, that these committed claims of a metered job are being
+   * returned to its owner. Call before the response is sent: only claim ids not
+   * already marked are appended, as one served mark. Returns false when the mark
+   * could not be written (the caller must not return the verdicts). Only a
+   * metered job can be voided, so another job needs no mark and returns true.
    */
-  markResultServed(job: FullScanJob, now: Date = new Date()): void {
-    // Only a metered job can be voided, so only it needs the mark: other jobs' ledger rows stay as they were.
-    if (job.metered !== true || job.resultServedAt !== undefined) return;
-    job.resultServedAt = now.toISOString();
-    if (!isTerminal(job.status)) return;
-    const row = this.ledgerRows.get(job.jobId);
-    if (!row) return;
-    const served = { ...row, resultServedAt: job.resultServedAt };
-    this.persist(served);
+  markClaimsServed(job: FullScanJob, claimIds: string[], now: Date = new Date()): boolean {
+    if (job.metered !== true) return true;
+    const key = scopeKey(job.keyId, job.jobId);
+    const marked = this.served.get(key) ?? new Set<string>();
+    const fresh = [...new Set(claimIds)].filter((id) => !marked.has(id));
+    if (fresh.length === 0) return true;
+    const row: FullScanServedRow = { kind: 'served', jobId: job.jobId, keyId: job.keyId, claimIds: fresh, servedAt: now.toISOString() };
+    // The shared tail rule (jsonl-tail.ts): a failed attempt is cut back or spoiled, never
+    // completed by a later append, so a mark counts only when its own newline landed.
+    if (!this.append(JSON.stringify(row) + '\n')) return false;
+    for (const id of fresh) marked.add(id);
+    this.served.set(key, marked);
+    return true;
+  }
+
+  /** The claim ids of `keyId`'s job `jobId` that a poll or stop returned to the owner (from served marks). */
+  servedClaimIds(jobId: string, keyId: string): ReadonlySet<string> {
+    return this.served.get(scopeKey(keyId, jobId)) ?? new Set<string>();
   }
 
   /**
@@ -745,16 +856,13 @@ class FullScanJobStore {
    */
   private persist(row: FullScanLedgerRow): boolean {
     this.ledgerRows.set(row.jobId, row);
-    const path = fullScanLedgerPath();
+    return this.append(JSON.stringify(row) + '\n');
+  }
+
+  /** Append one line, retrying once. A failure is counted and opens the breaker. */
+  private append(line: string): boolean {
     for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const dir = dirname(path);
-        if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-        appendLedger(path, JSON.stringify(row) + '\n');
-        return true;
-      } catch {
-        // retry once, then count it
-      }
+      if (this.appendOnce(line)) return true;
     }
     this.writeFailures += 1;
     this.breakerOpen = true;
@@ -762,28 +870,57 @@ class FullScanJobStore {
   }
 
   /**
+   * One append under the shared tail rule (jsonl-tail.ts): after a broken line the
+   * fragment is spoiled first; a failed append is cut back, or leaves the ledger
+   * line broken. True when every byte reached the file.
+   */
+  private appendOnce(data: string): boolean {
+    const path = fullScanLedgerPath();
+    try {
+      const dir = dirname(path);
+      if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+    } catch {
+      return false;
+    }
+    const result = appendOnFreshLine(path, data, this.lineBroken, appendLedger, truncateLedger);
+    this.lineBroken = result.lineBroken;
+    return result.ok;
+  }
+
+  /**
    * Reload terminal rows from the last REFUND_WINDOW_DAYS. GET answers only those
    * under JOB_RETENTION_MS (older ids read as job_expired); the rest feed the
-   * refund-rate report. Unparseable rows are skipped.
+   * refund-rate report. Unparseable rows are skipped. Only newline-terminated lines
+   * are read (N1): a fragment a failed append left is never a row or a served mark.
+   * Then, before anything is written, that fragment is cut back to the last
+   * complete line, or the ledger starts line broken (jsonl-tail.ts).
    */
   private hydrate(now: number): void {
     const path = fullScanLedgerPath();
-    let raw: string;
-    try {
-      // A regular file only: a device such as /dev/full reads forever.
-      if (!existsSync(path) || !statSync(path).isFile()) return;
-      raw = readFileSync(path, 'utf8');
-    } catch {
-      return;
-    }
     const horizon = now - REFUND_WINDOW_DAYS * 86_400_000;
-    for (const line of raw.split('\n')) {
+    for (const line of readCompleteLines(path)) {
       if (line.trim() === '') continue;
+      const mark = parseServedRow(line);
+      if (mark) {
+        this.hydrateServed(mark, now);
+        continue;
+      }
       const row = parseLedgerRow(line);
       if (!row || Date.parse(row.finishedAt) < horizon) continue;
       this.ledgerRows.set(row.jobId, row);
       this.indexReplay(row, now);
     }
+    this.lineBroken = repairFragmentTail(path, truncateLedger);
+  }
+
+  /** Keep a reloaded served mark while its job id is answerable. */
+  private hydrateServed(mark: FullScanServedRow, now: number): void {
+    const createdAt = jobIdCreatedAt(mark.jobId, now);
+    if (createdAt === null || now - createdAt > JOB_RETENTION_MS) return;
+    const key = scopeKey(mark.keyId, mark.jobId);
+    const marked = this.served.get(key) ?? new Set<string>();
+    for (const id of mark.claimIds) marked.add(id);
+    this.served.set(key, marked);
   }
 
   /** Map a reloaded row's (key, Idempotency-Key) to its job while the job id is answerable. */
@@ -810,18 +947,9 @@ class FullScanJobStore {
    *   probe row has no job id, so hydrate skips it.
    */
   ledgerWritable(): boolean {
-    const path = fullScanLedgerPath();
     const payload = this.breakerOpen ? probeRow() : '\n';
-    try {
-      const dir = dirname(path);
-      if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-      appendLedger(path, payload);
-      this.breakerOpen = false;
-      return true;
-    } catch {
-      this.breakerOpen = true;
-      return false;
-    }
+    this.breakerOpen = !this.appendOnce(payload);
+    return !this.breakerOpen;
   }
 
   /** True while new jobs are refused after a failed ledger write. */
@@ -872,6 +1000,10 @@ class FullScanJobStore {
     for (const [key, jobId] of [...this.idempotency]) {
       const createdAt = jobIdCreatedAt(jobId, now);
       if (createdAt === null || now - createdAt > JOB_RETENTION_MS) this.idempotency.delete(key);
+    }
+    for (const key of [...this.served.keys()]) {
+      const createdAt = jobIdCreatedAt(key.slice(key.lastIndexOf('\u0000') + 1), now);
+      if (createdAt === null || now - createdAt > JOB_RETENTION_MS) this.served.delete(key);
     }
     const horizon = now - REFUND_WINDOW_DAYS * 86_400_000;
     for (const row of [...this.ledgerRows.values()]) {
@@ -924,3 +1056,6 @@ export function resetFullScanJobStore(): void {
 }
 
 export type { FullScanJobStore };
+
+// A full-scan job queued or running is accepted work (lib/payer-binding.ts).
+registerAcceptedWork('full-scan-jobs', (keyId) => getFullScanJobStore().hasOpenJobFor(keyId));

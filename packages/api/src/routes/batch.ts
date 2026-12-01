@@ -17,7 +17,7 @@ import { admitMonthlyScans } from '../plugins/usage-cap.js';
 import type { Tier } from '../store/ratelimit.js';
 import { getCircuitBreaker } from '../store/circuit-breaker.js';
 import type { Provider } from '../store/circuit-breaker.js';
-import { commitClaims, reserveClaims, type MaxClaims } from '../plugins/claim-meter.js';
+import { commitClaimsAll, reserveClaims, type MaxClaims } from '../plugins/claim-meter.js';
 import { ENGINE_VERIFY_CAP } from '../lib/claim-meter.js';
 
 const BODY_SCHEMA = {
@@ -144,16 +144,23 @@ export async function batchRoutes(fastify: FastifyInstance): Promise<void> {
       const results: Array<ScanResult | null> = [];
       const errors: Array<{ index: number; error: string; reason?: string }> = [];
 
+      // Every delivered text is billed in one write before anything is sent: every
+      // text's rows or none, and none means 503 ledger_unavailable (H9).
+      const issued = new Map<number, ScanResult & { scanId: string }>();
+      settled.forEach((outcome, i) => {
+        if (outcome.status === 'fulfilled') issued.set(i, issueScanId(outcome.value, request.keyId));
+      });
+      commitClaimsAll(request, [...issued].map(([, result]) => ({ scanId: result.scanId, result, provider: provider ?? 'gemini' })));
+
       for (let i = 0; i < settled.length; i++) {
         const outcome = settled[i];
-        if (outcome.status === 'fulfilled') {
-          const result = issueScanId(outcome.value, request.keyId);
-          commitClaims(request, result.scanId, outcome.value, provider ?? 'gemini');
+        const result = issued.get(i);
+        if (outcome.status === 'fulfilled' && result) {
           results.push(result);
           getAnalyticsStore().record(keyId, result.overallRisk as RiskLevel);
           meterScan(keyId, result.verifications);
           fireWebhookEvent('scan.complete', result, requestOwner(request));
-        } else {
+        } else if (outcome.status === 'rejected') {
           results.push(null);
           const message =
             outcome.reason instanceof Error

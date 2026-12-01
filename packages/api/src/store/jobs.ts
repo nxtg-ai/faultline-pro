@@ -8,6 +8,7 @@ import { fetchOutbound } from '../lib/outbound-url.js';
 import { ENGINE_VERIFY_CAP, meteredScan } from '../lib/claim-meter.js';
 import { PROVIDER_BUDGET_EXHAUSTED, providerBudgetRefuses } from '../plugins/provider-spend-cap.js';
 import type { ManagedScanCostEvent } from './costs.js';
+import { registerAcceptedWork } from '../lib/payer-binding.js';
 
 // ─── Types ─────────────────────────────────────────────────────────────────
 
@@ -253,3 +254,6 @@ export function getJobScheduler(): JobScheduler {
 export function resetJobScheduler(): void {
   schedulerInstance = new JobScheduler();
 }
+
+// A job runs again on its interval, so any job a key owns is accepted work (lib/payer-binding.ts).
+registerAcceptedWork('jobs', (keyId) => getJobStore().listOwnedBy(keyId).length > 0);

@@ -61,7 +61,7 @@ With no provider key and no `FAULTLINE_API_KEY`, and no provider named, `verify_
 | field | type | notes |
 |---|---|---|
 | `text` | string | required — the text whose claims should be checked |
-| `max_claims` | int | optional — return at most N claims with a verdict, most-important first. A claim that could not be checked (`UNCHECKED`) and a coverage re-check (`coverage_recheck: true`, checked and never billed) are always returned on top, so a capped reply never hides what went unchecked |
+| `max_claims` | int | optional — verify at most N claims, most-important first: only those are checked and billed (hosted, it is sent as `POST /scan` `maxClaims`; locally, it is the engine's verify cap), and each gets a verdict in the reply, so you pay for what you are shown. A retry of the same call is a new verification and is billed again, unless its result is in the hosted 24-hour scan cache for your key, which never holds a Gemini-grounded result ([billing event](../../docs/billing-event.md)). Claims past the limit come back `UNCHECKED`. A claim that could not be checked (`UNCHECKED`) and a coverage re-check (`coverage_recheck: true`, checked and never billed) are always returned on top, so a capped reply never hides what went unchecked |
 | `provider` | enum | optional — `gemini` \| `openai` \| `claude` \| `perplexity` \| `mock` |
 
 **Verdicts**

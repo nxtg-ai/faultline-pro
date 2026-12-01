@@ -1,8 +1,11 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { isBillableVerdict, MAX_CLAIM_ID_LENGTH, VERDICT_STATUSES, type VerdictStatus } from '@nxtg/faultline/lib/verdict-guard.js';
 import { currentMonth } from './provider-spend.js';
+import {
+  appendOnFreshLine, cutBack as cutBackTo, fsTruncate, readCompleteLines, readRegularFile, scanLines, type LedgerTruncate,
+} from './jsonl-tail.js';
 
 /**
  * claim-meter.ts — the append-only usage record and the per-key monthly claim cap.
@@ -24,15 +27,49 @@ import { currentMonth } from './provider-spend.js';
  * SEQ. Every row gets the next integer, starting at 1. Assigning the seq,
  * writing the line and indexing the row happen in one synchronous section
  * (`appendRow`), so no other commit can run in between: rows reach the file and
- * the reader in seq order, and the reader never sees a gap. A row whose write
- * fails is not given a seq (it counts against the cap in this process only and
- * shows on admin GET /usage as a write failure).
+ * the reader in seq order, and the reader never sees a gap.
+ *
+ * NO VERDICT WITHOUT ITS ROW (H9). A commit's rows are written in one append and
+ * indexed only when it succeeds. When it fails (a full volume, say), the bytes it
+ * landed are cut back, no row is counted, no seq is used, and the commit throws
+ * ClaimLedgerUnavailableError: the route does not serve the verdicts, the server
+ * answers 503 ledger_unavailable, and the request's hold is released. So a
+ * verdict is never served without a durable row, and the cap is never debited
+ * without one. The failure shows on admin GET /usage as `ledgerWriteFailures`.
+ * After a failure, `reserve` refuses new metered work (503 ledger_unavailable,
+ * before any provider call) until a probe write reaches the file: the full-scan
+ * admission pattern.
+ *
+ * FRAMES (H9 b). Each append is one frame: its lines (the header, if new, and the
+ * rows) carry `frame`, a fresh id, and the append ends with a commit marker
+ * `{"kind":"commit","frame":…,"rows":n}`. On read, a framed line counts only
+ * when its frame's marker landed and counts every row of the frame, and no
+ * `{"kind":"abort","frame":…}` line refuses it. Lines written before frames
+ * existed carry no `frame` and are read as before. So bytes a failed append
+ * left behind are never read as rows, even when they could not be cut back.
+ *
+ * FENCE. When a failed append cannot be cut back, the meter is fenced: every
+ * reservation and every commit is refused (503 ledger_unavailable) until the
+ * tail is repaired, by a cut-back that works or by an abort line for the refused
+ * frame, and the file then reads back exactly as memory holds it (reconciled). A
+ * probe row never lifts a fence. Without the fence, the next commit would reuse
+ * the refused rows' seqs.
+ *
+ * BOOT TAIL (N1). A line counts only once its newline landed, so a commit marker
+ * written without its newline never accepts its frame. On boot, before anything
+ * is served or written, a partial tail (an unterminated fragment, or the lines of
+ * a frame whose marker never landed) is cut back to the last complete line, or
+ * failing that each open frame is aborted on a fresh line; if neither write
+ * lands, the meter starts fenced. So no append is ever joined to a fragment.
  *
  * RESERVATIONS live in memory only. A route reserves the most claims it may
  * verify BEFORE any provider call; `reserve` is one synchronous
  * check-and-increment, so two concurrent requests cannot both pass a cap only
  * one fits. After the run the route commits the claims with a billable verdict and
  * releases the rest. A crash loses only reservations, which frees capacity.
+ * The reservation records the key's Stripe customer as it is when the claims are
+ * reserved, and its rows carry that customer even if the key is rebound,
+ * cleared or deleted before they are committed.
  *
  * No claim text, evidence or key material is ever written.
  */
@@ -132,21 +169,27 @@ export interface ClaimCapRefusal {
   resetsAt: string;
 }
 
-export type ReserveOutcome = { ok: true; reservation: ClaimReservation } | ClaimCapRefusal;
+export type ReserveOutcome = { ok: true; reservation: ClaimReservation } | ClaimCapRefusal | LedgerUnavailableRefusal;
 
 /**
  * Claims held for one request or job. `commit` turns held claims into usage
  * rows; `release` frees whatever is still held. Both are safe to call more than
- * once, and a commit after release still records the verdicts it was given
- * (they were delivered).
+ * once, and a commit after release still records the verdicts it was given.
+ * A commit whose rows cannot be written throws ClaimLedgerUnavailableError and
+ * frees nothing (the request's release does).
+ *
+ * The payer is the key's Stripe customer when the reservation was made, and
+ * every row this reservation commits carries it. Rebinding, clearing or
+ * deleting the key while the work runs changes nothing for this reservation:
+ * the new binding applies to work reserved after it.
  */
 export class ClaimReservation {
   constructor(
     private readonly meter: ClaimMeter,
     readonly keyId: string,
     private holding: number,
-    /** The key's Stripe customer, read when a row is committed (never at reservation). */
-    private readonly customerAtCommit: () => string | null,
+    /** The key's Stripe customer when the claims were reserved: the payer of every row committed here. */
+    readonly stripeCustomerId: string | null,
   ) {}
 
   /** Claims still held. */
@@ -154,9 +197,14 @@ export class ClaimReservation {
     return this.holding;
   }
 
-  /** Record the given claims under `scanId`. Returns how many rows were new. */
+  /** Record the given claims under `scanId`. Returns how many rows were new. Throws ClaimLedgerUnavailableError. */
   commit(scanId: string, claims: CommittedClaim[], now: Date = new Date()): number {
-    const added = this.meter.commitUsage(this.keyId, scanId, claims, this.customerAtCommit(), now);
+    return this.commitScans([{ scanId, claims }], now);
+  }
+
+  /** Record several scans' claims in one write: all of them or none. Throws ClaimLedgerUnavailableError. */
+  commitScans(scans: ScanCommit[], now: Date = new Date()): number {
+    const added = this.meter.commitScans(this.keyId, scans, this.stripeCustomerId, now);
     this.free(Math.min(this.holding, added));
     return added;
   }
@@ -171,6 +219,36 @@ export class ClaimReservation {
     this.holding -= n;
     this.meter.unreserve(this.keyId, n);
   }
+}
+
+/** A reservation refused because the usage record cannot be written. */
+export interface LedgerUnavailableRefusal {
+  ok: false;
+  error: 'ledger_unavailable';
+}
+
+/**
+ * Thrown by a commit whose rows did not reach the file. Nothing was counted. The
+ * caller must not serve those verdicts, and the server answers 503 ledger_unavailable.
+ */
+export class ClaimLedgerUnavailableError extends Error {
+  readonly statusCode = 503;
+  readonly code = 'ledger_unavailable';
+
+  constructor() {
+    super('ledger_unavailable');
+    this.name = 'ClaimLedgerUnavailableError';
+  }
+}
+
+export function isClaimLedgerUnavailable(err: unknown): err is ClaimLedgerUnavailableError {
+  return err instanceof ClaimLedgerUnavailableError;
+}
+
+/** One scan's claims in a commit. */
+export interface ScanCommit {
+  scanId: string;
+  claims: CommittedClaim[];
 }
 
 /** Fleet totals for one period (admin GET /usage). */
@@ -200,7 +278,7 @@ export interface UsageRecordPage {
   hasMore: boolean;
 }
 
-/** How a line is appended. Tests swap it to model a failing disk. */
+/** How lines are appended. Tests swap it to model a failing disk. */
 type LineAppend = (path: string, data: string) => void;
 const fsAppend: LineAppend = (path, data) => {
   const dir = dirname(path);
@@ -216,18 +294,82 @@ export function setClaimMeterAppendForTests(fn: LineAppend | null): void {
 
 const usageKey = (period: string, keyId: string): string => `${period}\u0000${keyId}`;
 
-function readLines(path: string): string[] {
+/** A probe row's size: about one usage row, so a nearly full disk does not reopen admission. */
+const LEDGER_PROBE_BYTES = 400;
+
+/** A probe row, the full-scan ledger's shape with `kind: "probe"`. It has no seq, so hydration skips it. */
+function probeRow(): string {
+  const head = JSON.stringify({ kind: 'probe', probe: 'ledger-writable', ts: new Date().toISOString(), pad: '' });
+  return head.replace('"pad":""', `"pad":"${'0'.repeat(Math.max(0, LEDGER_PROBE_BYTES - head.length))}"`);
+}
+
+/** How the ledger is cut back. Tests swap it to model a truncate that fails. */
+let truncateLedger: LedgerTruncate = fsTruncate;
+
+/** Tests only: replace the ledger truncate (null restores the filesystem one). */
+export function setClaimMeterTruncateForTests(fn: LedgerTruncate | null): void {
+  truncateLedger = fn ?? fsTruncate;
+}
+
+/** Cut the ledger back to `size` after a failed append (the shared tail rule, jsonl-tail.ts). */
+const cutBack = (path: string, size: number | null): boolean => cutBackTo(path, size, truncateLedger);
+
+/** The end of the file a restart may append after, and the frames left open past it. */
+interface LedgerTail {
+  /** Byte offset just after the last line that is not part of an unfinished write. */
+  boundary: number;
+  /** Frames with lines past the boundary: never committed, so they are refused. */
+  frames: string[];
+  /** True when the file does not end with a newline. */
+  fragment: boolean;
+}
+
+const FRAME_IN_TEXT = /"frame":"([^"\\]+)"/;
+
+function parseObject(text: string): Record<string, unknown> | null {
   try {
-    // A regular file only: a device such as /dev/full reads forever.
-    if (!existsSync(path) || !statSync(path).isFile()) return [];
-    return readFileSync(path, 'utf8').split('\n');
+    const v = JSON.parse(text) as unknown;
+    return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
   } catch {
-    return [];
+    return null;
   }
+}
+
+/**
+ * Find a partial tail at the end of the file: an unterminated fragment, and the
+ * newline-terminated lines of frames whose commit or abort marker never landed
+ * with its newline. Null when the file ends on a complete line and leaves no
+ * frame open. Only the end is inspected: an unfinished frame in the middle of the
+ * file is already never read as rows, and the rows after it are kept.
+ */
+function inspectTail(path: string): LedgerTail | null {
+  const buf = readRegularFile(path);
+  if (buf === null) return null;
+  const scan = scanLines(buf);
+  const lines = scan.lines.map((line) => ({ ...line, value: parseObject(line.text) }));
+  const start = scan.end;
+  const fragmentText = scan.fragment;
+  const closed = new Set<string>();
+  for (const { value: v } of lines) if (v && isString(v.frame) && (v.kind === 'commit' || v.kind === 'abort')) closed.add(v.frame);
+  const frames = new Set<string>();
+  const fragmentFrame = fragmentText === null ? undefined : FRAME_IN_TEXT.exec(fragmentText)?.[1];
+  if (fragmentFrame !== undefined) frames.add(fragmentFrame);
+  let boundary = start;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const { value: v, text } = lines[i];
+    const unfinished = v !== null && isString(v.frame) && !closed.has(v.frame) && (v.kind === 'header' || v.kind === 'usage' || v.kind === 'void');
+    // A blank line, or one that is no JSON at all (a fragment a later write ended), is never a row.
+    if (!unfinished && v !== null && text.trim() !== '') break;
+    if (unfinished) frames.add(v.frame as string);
+    boundary = lines[i].start;
+  }
+  if (fragmentText === null && frames.size === 0) return null;
+  return { boundary, frames: [...frames], fragment: fragmentText !== null };
 }
 
 const isString = (v: unknown): v is string => typeof v === 'string';
 
+/** A usage or void row, with the contract fields only (a line's `frame` is not part of the record). */
 function parseRow(value: Record<string, unknown>): UsageRecord | null {
   const { seq, ts, period, kind, keyId, stripeCustomerId, scanId, claimId, verdict, provider, identifier, voids } = value;
   if (!Number.isSafeInteger(seq) || (seq as number) < 1) return null;
@@ -236,7 +378,74 @@ function parseRow(value: Record<string, unknown>): UsageRecord | null {
   if (!isString(verdict) || !VERDICTS.has(verdict)) return null;
   if (stripeCustomerId !== null && !isString(stripeCustomerId)) return null;
   if (kind === 'void' && !isString(voids)) return null;
-  return value as unknown as UsageRecord;
+  return {
+    seq, ts, period, kind, keyId, stripeCustomerId, scanId, claimId, verdict, provider, identifier,
+    ...(kind === 'void' ? { voids } : {}),
+  } as UsageRecord;
+}
+
+/** What the file holds, read the one way hydration and reconciliation both use. */
+interface LedgerRead {
+  ledgerId: string | null;
+  rows: UsageRecord[];
+}
+
+/**
+ * Read the ledger. A framed line counts only when its frame's commit marker
+ * landed, counts every row line of the frame, and no abort line refuses it; an
+ * unframed line (written before frames existed) counts as before. Rows are then
+ * taken in file order, skipping one whose seq does not advance or whose
+ * identifier was already taken, so seq stays monotonic. The first header counts.
+ */
+function readLedger(path: string): LedgerRead {
+  const values: Array<Record<string, unknown>> = [];
+  // Newline-terminated lines only (N1, jsonl-tail.ts): a commit marker counts once its newline landed.
+  for (const line of readCompleteLines(path)) {
+    const trimmed = line.trim();
+    if (trimmed === '') continue;
+    try {
+      const value = JSON.parse(trimmed) as unknown;
+      if (value && typeof value === 'object' && !Array.isArray(value)) values.push(value as Record<string, unknown>);
+    } catch {
+      // A partial or corrupt line is never a row.
+    }
+  }
+  const rowsInFrame = new Map<string, number>();
+  const committed = new Map<string, number>();
+  const aborted = new Set<string>();
+  for (const v of values) {
+    if (!isString(v.frame)) continue;
+    if (v.kind === 'commit') {
+      if (!committed.has(v.frame) && Number.isSafeInteger(v.rows)) committed.set(v.frame, v.rows as number);
+    } else if (v.kind === 'abort') {
+      aborted.add(v.frame);
+    } else if (v.kind === 'usage' || v.kind === 'void') {
+      rowsInFrame.set(v.frame, (rowsInFrame.get(v.frame) ?? 0) + 1);
+    }
+  }
+  const counts = (frame: unknown): boolean => {
+    if (frame === undefined) return true;
+    if (!isString(frame) || aborted.has(frame)) return false;
+    const marked = committed.get(frame);
+    return marked !== undefined && marked === rowsInFrame.get(frame);
+  };
+  let ledgerId: string | null = null;
+  let lastSeq = 0;
+  const taken = new Set<string>();
+  const rows: UsageRecord[] = [];
+  for (const v of values) {
+    if (!counts(v.frame)) continue;
+    if (v.kind === 'header') {
+      if (ledgerId === null && isString(v.ledgerId)) ledgerId = v.ledgerId;
+      continue;
+    }
+    const row = parseRow(v);
+    if (!row || row.seq <= lastSeq || taken.has(row.identifier)) continue;
+    taken.add(row.identifier);
+    lastSeq = row.seq;
+    rows.push(row);
+  }
+  return { ledgerId, rows };
 }
 
 /** Log a count of refused claims. Never the ids themselves. */
@@ -250,42 +459,50 @@ export class ClaimMeter {
   /** Usage identifiers per (keyId, scanId), for voids. */
   private usageByScan = new Map<string, string[]>();
   private usage = new Map<string, ClaimUsage>();
-  /** Identifiers that counted in memory but could not be written. */
-  private unwritten = new Set<string>();
   private reserved = new Map<string, number>();
   private ledgerId: string | null = null;
   private lastSeq = 0;
   private hydrated = false;
   private writeFailures = 0;
   private refused = 0;
-  /** Set after a failed write, so the next line starts on a fresh line. */
+  /** Set after a failed write that could not be cut back, so the next line starts on a fresh line. */
   private lineBroken = false;
+  /** Set after a failed write: `reserve` refuses until a probe write reaches the file. */
+  private admissionClosed = false;
+  /** Set when a failed frame could not be cut back: nothing is reserved or committed until it is repaired. */
+  private fence: { frames: string[]; sizeBefore: number | null; lineBroken: boolean } | null = null;
 
   /**
-   * Read the file once per process, before the first read or write. Rows are
-   * taken in file order (a void always follows its usage row), and a row whose
-   * seq does not exceed the last one taken is skipped, so seq stays monotonic.
+   * Read the file once per process, before the first read or write (readLedger's
+   * rules), then repair a partial tail an earlier failed write left (repairBootTail).
    */
   private ensureHydrated(): void {
     if (this.hydrated) return;
     this.hydrated = true;
-    for (const line of readLines(claimMeterLedgerPath())) {
-      const trimmed = line.trim();
-      if (trimmed === '') continue;
-      let value: Record<string, unknown>;
-      try {
-        value = JSON.parse(trimmed) as Record<string, unknown>;
-      } catch {
-        continue;
-      }
-      if (value.kind === 'header') {
-        if (this.ledgerId === null && isString(value.ledgerId)) this.ledgerId = value.ledgerId;
-        continue;
-      }
-      const row = parseRow(value);
-      if (!row || row.seq <= this.lastSeq || this.byIdentifier.has(row.identifier)) continue;
-      this.index(row);
-    }
+    const read = readLedger(claimMeterLedgerPath());
+    this.ledgerId = read.ledgerId;
+    for (const row of read.rows) this.index(row);
+    this.repairBootTail();
+  }
+
+  /**
+   * BOOT TAIL (N1). A write that failed in an earlier process can leave an
+   * unterminated fragment, or a frame whose commit marker never landed with its
+   * newline, at the end of the file. Before anything is served or written, the
+   * tail is cut back to the last complete line; failing that, each open frame gets
+   * an abort line, written on a fresh line. If neither reaches the file, the meter
+   * starts fenced: nothing is reserved or committed until a repair works, so no
+   * append is ever joined to the fragment.
+   */
+  private repairBootTail(): void {
+    const path = claimMeterLedgerPath();
+    const tail = inspectTail(path);
+    if (tail === null) return;
+    if (cutBack(path, tail.boundary)) return;
+    this.lineBroken = tail.fragment;
+    if (this.writeLines(tail.frames.map((frame) => JSON.stringify({ kind: 'abort', frame }))) && this.reconciles()) return;
+    this.fence = { frames: tail.frames, sizeBefore: tail.boundary, lineBroken: false };
+    this.admissionClosed = true;
   }
 
   /** Count a row into memory. */
@@ -314,39 +531,121 @@ export class ClaimMeter {
     this.usage.set(key, usage);
   }
 
-  /** Write one line. False when it did not reach the file. */
-  private writeLine(line: string): boolean {
-    try {
-      appendToLedger(claimMeterLedgerPath(), (this.lineBroken ? '\n' : '') + line + '\n');
-      this.lineBroken = false;
-      return true;
-    } catch {
-      this.lineBroken = true;
-      this.writeFailures += 1;
-      return false;
+  /**
+   * Write lines in one append. False when they did not reach the file: the bytes
+   * a failed append landed are cut back, so no partial row is left for a restart
+   * to read. A failure counts in `ledgerWriteFailures` and closes admission. When
+   * the lines are a frame and the cut-back fails too, the meter is fenced and the
+   * frame is marked aborted at once (abortFencedNow).
+   *
+   * An append that reports an error may still have landed in full (an error
+   * reported after the bytes reached the file). The tail is read back first: when
+   * every byte of this append is on disk, newline-terminated commit marker
+   * included, a restart would count it, so it IS a commit and true is returned.
+   * Answering 503 for it would refuse a request that a restart then bills.
+   */
+  private writeLines(lines: string[], frame?: string): boolean {
+    const lineBroken = this.lineBroken;
+    // The shared tail rule (jsonl-tail.ts): after a broken line, '#' spoils whatever
+    // fragment it ends (no longer JSON), so a write that lands only this prefix never
+    // completes a refused marker (N1); a failed append is cut back, or leaves the ledger line broken.
+    const result = appendOnFreshLine(claimMeterLedgerPath(), lines.map((l) => l + '\n').join(''), lineBroken, appendToLedger, truncateLedger);
+    this.lineBroken = result.lineBroken;
+    if (result.ok) return true;
+    this.writeFailures += 1;
+    this.admissionClosed = true;
+    if (!result.cutBack && frame !== undefined && this.fence === null) {
+      this.fence = { frames: [frame], sizeBefore: result.sizeBefore, lineBroken };
+      this.abortFencedNow();
     }
+    return false;
   }
 
-  /** Write the header when the ledger has none yet. False when it could not be written. */
-  private ensureHeader(now: Date): boolean {
-    if (this.ledgerId !== null) return true;
-    const header: LedgerHeader = { kind: 'header', ledgerId: randomUUID(), version: USAGE_RECORD_VERSION, createdAt: now.toISOString() };
-    if (!this.writeLine(JSON.stringify(header))) return false;
-    this.ledgerId = header.ledgerId;
+  /**
+   * A refused frame could not be cut back: write its abort line now, so that a
+   * restart before the next write reads the fragment as refused, not only when
+   * the next reserve or commit repairs the fence. Admission stays closed (a probe
+   * reopens it). If the abort does not land either, the fence stays and boot
+   * repair (repairBootTail) handles the tail.
+   */
+  private abortFencedNow(): void {
+    const fence = this.fence;
+    if (fence === null) return;
+    if (this.writeLines(fence.frames.map((f) => JSON.stringify({ kind: 'abort', frame: f }))) && this.reconciles()) this.fence = null;
+  }
+
+  /**
+   * Repair a fenced tail: cut the refused frame back, or failing that append an
+   * abort line for it; then the file must read back exactly as memory holds it.
+   * Only then is the fence lifted (and admission reopened: the repair was a write
+   * that reached the file). False while the fence stays.
+   */
+  private repairFence(): boolean {
+    const fence = this.fence;
+    if (fence === null) return true;
+    const path = claimMeterLedgerPath();
+    let repaired = false;
+    if (cutBack(path, fence.sizeBefore)) {
+      this.lineBroken = fence.lineBroken;
+      repaired = true;
+    } else {
+      repaired = this.writeLines(fence.frames.map((frame) => JSON.stringify({ kind: 'abort', frame })));
+    }
+    if (!repaired || !this.reconciles()) return false;
+    this.fence = null;
+    this.admissionClosed = false;
+    return true;
+  }
+
+  /** True when the file, read the way a restart reads it, holds exactly the rows memory holds. */
+  private reconciles(): boolean {
+    const read = readLedger(claimMeterLedgerPath());
+    const last = read.rows[read.rows.length - 1];
+    return read.ledgerId === this.ledgerId && read.rows.length === this.records.length && (last?.seq ?? 0) === this.lastSeq;
+  }
+
+  /** The header line, when the ledger has none yet (its id is kept only once written). */
+  private pendingHeader(now: Date): LedgerHeader | null {
+    if (this.ledgerId !== null) return null;
+    return { kind: 'header', ledgerId: randomUUID(), version: USAGE_RECORD_VERSION, createdAt: now.toISOString() };
+  }
+
+  /**
+   * THE CRITICAL SECTION. Assign the next seqs, write the rows (and the header,
+   * if none yet) as one frame in one append and index them, with no await
+   * anywhere in between: no other commit can interleave, so seq is never reused
+   * and the file and the reader see rows in seq order. Returns false when the
+   * meter is fenced or the write failed: then no row is indexed and no seq is used.
+   */
+  private appendRows(fields: Array<Omit<UsageRecord, 'seq'>>, now: Date): boolean {
+    if (fields.length === 0) return true;
+    if (!this.repairFence()) return false;
+    const frame = randomUUID();
+    const header = this.pendingHeader(now);
+    const rows: UsageRecord[] = fields.map((f, i) => ({ seq: this.lastSeq + 1 + i, ...f }));
+    const lines = [
+      ...(header ? [JSON.stringify({ ...header, frame })] : []),
+      ...rows.map((r) => JSON.stringify({ ...r, frame })),
+      JSON.stringify({ kind: 'commit', frame, rows: rows.length }),
+    ];
+    if (!this.writeLines(lines, frame)) return false;
+    if (header) this.ledgerId = header.ledgerId;
+    for (const row of rows) this.index(row);
     return true;
   }
 
   /**
-   * THE CRITICAL SECTION. Assign the next seq, write the row and index it, with
-   * no await anywhere in between: no other commit can interleave, so seq is
-   * never reused and the file and the reader see rows in seq order. Returns
-   * false when the row could not be written (it then holds no seq).
+   * May metered work start? A fenced meter only after its tail is repaired.
+   * Otherwise true unless a write failed and no probe has reached the file
+   * since. While closed, each call appends a probe row (`kind: "probe"`, no seq,
+   * skipped on read and never served) padded to about the size of a row; only a
+   * probe that lands reopens admission.
    */
-  private appendRow(fields: Omit<UsageRecord, 'seq'>, now: Date): boolean {
-    if (!this.ensureHeader(now)) return false;
-    const row: UsageRecord = { seq: this.lastSeq + 1, ...fields };
-    if (!this.writeLine(JSON.stringify(row))) return false;
-    this.index(row);
+  private ledgerWritable(): boolean {
+    if (this.fence !== null) return this.repairFence();
+    if (!this.admissionClosed) return true;
+    if (!this.writeLines([probeRow()])) return false;
+    this.admissionClosed = false;
     return true;
   }
 
@@ -366,16 +665,18 @@ export class ClaimMeter {
    * Hold `claims` for `keyId` against `cap` in the current period, or refuse.
    * Synchronous on purpose: the check and the increment cannot interleave with
    * another request. Refused when used + reserved + claims > cap; a request
-   * larger than what remains is refused whole.
+   * larger than what remains is refused whole. `stripeCustomerId` is the
+   * key's customer now; the reservation keeps it as the payer of its rows.
    */
   reserve(
     keyId: string,
     claims: number,
     cap: number,
-    customerAtCommit: () => string | null,
+    stripeCustomerId: string | null,
     now: Date = new Date(),
   ): ReserveOutcome {
     this.ensureHydrated();
+    if (!this.ledgerWritable()) return { ok: false, error: 'ledger_unavailable' };
     const period = currentMonth(now);
     const used = this.usage.get(usageKey(period, keyId))?.used ?? 0;
     const reserved = this.reservedFor(keyId);
@@ -384,7 +685,7 @@ export class ClaimMeter {
       return { ok: false, cap, used, remaining: Math.max(0, cap - used - reserved), period, resetsAt: periodResetsAt(now) };
     }
     this.reserved.set(keyId, reserved + want);
-    return { ok: true, reservation: new ClaimReservation(this, keyId, want, customerAtCommit) };
+    return { ok: true, reservation: new ClaimReservation(this, keyId, want, stripeCustomerId) };
   }
 
   /** Give back held claims (called by ClaimReservation). */
@@ -394,14 +695,7 @@ export class ClaimMeter {
     else this.reserved.delete(keyId);
   }
 
-  /**
-   * Record usage rows for one scan. Skipped: a duplicate identifier (already
-   * recorded, or repeated in `claims`), a non-verdict status, and a claim whose
-   * claimId is longer than MAX_CLAIM_ID_LENGTH or whose scanId is not a UUID
-   * (counted and logged as a count). A failed write never fails the scan: the
-   * claim still counts against the cap in this process. Returns how many claims
-   * counted.
-   */
+  /** Record usage rows for one scan (`commitScans` with one scan). Throws ClaimLedgerUnavailableError. */
   commitUsage(
     keyId: string,
     scanId: string,
@@ -409,56 +703,75 @@ export class ClaimMeter {
     stripeCustomerId: string | null,
     now: Date = new Date(),
   ): number {
+    return this.commitScans(keyId, [{ scanId, claims }], stripeCustomerId, now);
+  }
+
+  /**
+   * Record usage rows for one or more scans, in one write: all of them or none.
+   * Skipped: a duplicate identifier (already recorded, or repeated), a non-verdict
+   * status, and a claim whose claimId is longer than MAX_CLAIM_ID_LENGTH or whose
+   * scanId is not a UUID (counted and logged as a count). Returns how many rows
+   * were written. When the write fails nothing is counted against the cap and
+   * ClaimLedgerUnavailableError is thrown: the caller must not serve the verdicts.
+   */
+  commitScans(
+    keyId: string,
+    scans: ScanCommit[],
+    stripeCustomerId: string | null,
+    now: Date = new Date(),
+  ): number {
     this.ensureHydrated();
     const period = currentMonth(now);
-    let added = 0;
+    const rows: Array<Omit<UsageRecord, 'seq'>> = [];
+    const seen = new Set<string>();
     let refused = 0;
-    for (const claim of claims) {
-      if (!VERDICTS.has(claim.verdict)) continue;
-      if (!UUID_PATTERN.test(scanId) || claim.claimId.length === 0 || claim.claimId.length > MAX_CLAIM_ID_LENGTH) {
-        refused += 1;
-        continue;
+    for (const { scanId, claims } of scans) {
+      for (const claim of claims) {
+        if (!VERDICTS.has(claim.verdict)) continue;
+        if (!UUID_PATTERN.test(scanId) || claim.claimId.length === 0 || claim.claimId.length > MAX_CLAIM_ID_LENGTH) {
+          refused += 1;
+          continue;
+        }
+        const identifier = claimIdentifier(scanId, claim.claimId);
+        if (this.byIdentifier.has(identifier) || seen.has(identifier)) continue;
+        seen.add(identifier);
+        rows.push({
+          ts: now.toISOString(),
+          period,
+          kind: 'usage',
+          keyId,
+          stripeCustomerId,
+          scanId,
+          claimId: claim.claimId,
+          verdict: claim.verdict as VerdictStatus,
+          provider: claim.provider,
+          identifier,
+        });
       }
-      const identifier = claimIdentifier(scanId, claim.claimId);
-      if (this.byIdentifier.has(identifier) || this.unwritten.has(identifier)) continue;
-      const written = this.appendRow({
-        ts: now.toISOString(),
-        period,
-        kind: 'usage',
-        keyId,
-        stripeCustomerId,
-        scanId,
-        claimId: claim.claimId,
-        verdict: claim.verdict as VerdictStatus,
-        provider: claim.provider,
-        identifier,
-      }, now);
-      if (!written) {
-        this.unwritten.add(identifier);
-        this.count(period, keyId, claim.verdict, 1);
-      }
-      added += 1;
     }
     if (refused > 0) {
       this.refused += refused;
       warnRefused(refused);
     }
-    return added;
+    if (!this.appendRows(rows, now)) throw new ClaimLedgerUnavailableError();
+    return rows.length;
   }
 
   /**
    * Cancel every usage row `keyId` committed under `scanId`, once: a void
-   * identifier already recorded is skipped. Each void row copies the usage
-   * row's customer, claim, verdict and provider. Returns how many voids were written.
+   * identifier already recorded is skipped, and so is a row whose claimId is in
+   * `keep` (a claim whose verdict was served is never voided). Each void row
+   * copies the usage row's customer, claim, verdict and provider. Returns how
+   * many voids were written.
    */
-  voidScan(keyId: string, scanId: string, now: Date = new Date()): number {
+  voidScan(keyId: string, scanId: string, now: Date = new Date(), keep: ReadonlySet<string> = new Set()): number {
     this.ensureHydrated();
     let written = 0;
     for (const usageId of this.usageByScan.get(usageKey(keyId, scanId)) ?? []) {
       const usage = this.byIdentifier.get(usageId);
       const identifier = voidIdentifier(usageId);
-      if (!usage || this.byIdentifier.has(identifier)) continue;
-      const ok = this.appendRow({
+      if (!usage || this.byIdentifier.has(identifier) || keep.has(usage.claimId)) continue;
+      const ok = this.appendRows([{
         ts: now.toISOString(),
         period: currentMonth(now),
         kind: 'void',
@@ -470,10 +783,16 @@ export class ClaimMeter {
         provider: usage.provider,
         identifier,
         voids: usageId,
-      }, now);
+      }], now);
       if (ok) written += 1;
     }
     return written;
+  }
+
+  /** True when the record holds any row (usage or void, any period) for `keyId`. */
+  hasRowsFor(keyId: string): boolean {
+    this.ensureHydrated();
+    return this.records.some((row) => row.keyId === keyId);
   }
 
   /** Usage identifiers `keyId` committed under `scanId`. */
@@ -556,6 +875,12 @@ export class ClaimMeter {
   /** Rows this process could not write. 0 = healthy. */
   getWriteFailures(): number {
     return this.writeFailures;
+  }
+
+  /** True when a row with this identifier is recorded (a usage row's `scanId:claimId`). */
+  hasRow(identifier: string): boolean {
+    this.ensureHydrated();
+    return this.byIdentifier.has(identifier);
   }
 }
 

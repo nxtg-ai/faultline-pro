@@ -1,3 +1,4 @@
+import { payerChangeRefused, PAYER_CHANGE_REQUIRES_NEW_KEY } from '../lib/payer-binding.js';
 import { mayIssueKey, CUSTOMER_KEYS_CLOSED, CLAIM_CAP_OUT_OF_RANGE, DEFAULT_CLAIM_CAP, claimCapInBounds, isAdminPermissions, issuedKeyBilling } from '../lib/key-issuance.js';
 import { getAuditLogger } from '../store/audit.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
@@ -608,6 +609,11 @@ export async function keysRoutes(fastify: FastifyInstance): Promise<void> {
       const store = getKeyStore();
       const current = store.validateById(request.params.id);
       if (!current) return reply.status(404).send({ error: 'Key not found.' });
+      // A key's payer is set once: a new payer means a new key (docs/billing-event.md
+      // rule 5). Checked before anything changes, so a refused patch applies nothing.
+      if (payerChangeRefused(current, request.body.stripeCustomerId)) {
+        return reply.status(409).send(PAYER_CHANGE_REQUIRES_NEW_KEY);
+      }
       // Check the key as it will be after the patch, not only the fields supplied.
       const patch: PatchKeyBody = { ...request.body };
       const permissions = patch.permissions ?? current.permissions;

@@ -6,7 +6,7 @@ import { rateLimitScan } from '../plugins/ratelimit.js';
 import { enforceMonthlyCap } from '../plugins/usage-cap.js';
 import { meterScan } from '../lib/scan-quota.js';
 import { scanInRequestMode } from '../lib/grounding.js';
-import { commitClaims, engineVerifyCap, reserveClaims } from '../plugins/claim-meter.js';
+import { commitClaimsAll, engineVerifyCap, reserveClaims } from '../plugins/claim-meter.js';
 import { scanWithSpend } from '../lib/scan-spend.js';
 
 type Provider = 'gemini' | 'openai' | 'claude' | 'perplexity' | 'mock';
@@ -82,9 +82,12 @@ export async function diffRoutes(fastify: FastifyInstance): Promise<void> {
         scanWithSpend({ text: before, provider: effectiveProvider, keyId }, () => scanInRequestMode(before, effectiveProvider)),
         scanWithSpend({ text: after, provider: effectiveProvider, keyId }, () => scanInRequestMode(after, effectiveProvider)),
       ]) as unknown as [ScanResult, ScanResult];
-      // Both scans' verdicts reach the caller (claims and changed verdicts).
-      commitClaims(request, randomUUID(), scanBefore, effectiveProvider);
-      commitClaims(request, randomUUID(), scanAfter, effectiveProvider);
+      // Both scans' verdicts reach the caller (claims and changed verdicts), so both
+      // are billed in one write: both rows sets or neither (503 ledger_unavailable).
+      commitClaimsAll(request, [
+        { scanId: randomUUID(), result: scanBefore, provider: effectiveProvider },
+        { scanId: randomUUID(), result: scanAfter, provider: effectiveProvider },
+      ]);
 
       const beforeByText = new Map(scanBefore.claims.map(c => [normalize(c.text), c]));
       const afterByText  = new Map(scanAfter.claims.map(c => [normalize(c.text), c]));

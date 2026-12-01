@@ -15,7 +15,9 @@ import { resolveVerifyPolicy } from './verify-cap.js';
  * `reserveClaims(max)` holds the most claims the route may verify BEFORE the
  * handler runs, so a refused request calls no provider. The handler commits the
  * claims with a billable verdict (`commitClaims`; the engine's isBillableVerdict
- * decides, so `unverified` never bills) once the caller has them; the
+ * decides, so `unverified` never bills) BEFORE the caller has them: a commit
+ * whose rows cannot be written throws ClaimLedgerUnavailableError, the route
+ * serves nothing and the server answers 503 ledger_unavailable; the
  * server's onResponse hook releases whatever is still held, so every error path
  * frees its reservation. Streaming routes, which hijack the reply, release in
  * their own `finally` as well. With the meter off, or for an unmetered key,
@@ -75,24 +77,38 @@ export function requireClaimHeadroom(max: MaxClaims): preHandlerAsyncHookHandler
   };
 }
 
-/** Commit the billable claims of a delivered scan result under the scan id the API issued. */
+/**
+ * Commit the billable claims of a scan result under the scan id the API issued,
+ * before the result is served. Throws ClaimLedgerUnavailableError when the rows
+ * cannot be written: the route must then not serve the result.
+ */
 export function commitClaims(request: FastifyRequest, issuedScanId: string, result: unknown, provider: string): number {
-  const reservation = request.claimReservation;
-  if (!reservation) return 0;
-  return reservation.commit(recordScanId(issuedScanId), billableClaims(result, provider));
+  return commitClaimsAll(request, [{ scanId: issuedScanId, result, provider }]);
 }
 
-/** Commit one streamed claim verdict as it is delivered. */
+/** Several scan results of one response, in one write: every row or none (batch, diff). */
+export function commitClaimsAll(request: FastifyRequest, scans: Array<{ scanId: string; result: unknown; provider: string }>): number {
+  const reservation = request.claimReservation;
+  if (!reservation) return 0;
+  return reservation.commitScans(scans.map((s) => ({ scanId: recordScanId(s.scanId), claims: billableClaims(s.result, s.provider) })));
+}
+
+/**
+ * Commit one streamed claim verdict before it is sent. True when it is a billable
+ * verdict on a metered request and its row is now written. Throws ClaimLedgerUnavailableError.
+ */
 export function commitStreamedClaim(
   request: FastifyRequest,
   scanId: string,
   claimId: string,
   verdict: Partial<VerificationResult> | undefined,
   provider: string,
-): void {
+): boolean {
   const reservation = request.claimReservation;
   const claim = committedClaim(claimId, verdict, provider);
-  if (reservation && claim) reservation.commit(scanId, [claim]);
+  if (!reservation || !claim) return false;
+  reservation.commit(scanId, [claim]);
+  return true;
 }
 
 /** Free whatever the request still holds. Safe to call more than once. */

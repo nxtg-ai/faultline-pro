@@ -22,6 +22,7 @@ import { ENGINE_VERIFY_CAP, meteredScan } from '../lib/claim-meter.js';
 import { scanWithSpend } from '../lib/scan-spend.js';
 import { PROVIDER_BUDGET_EXHAUSTED, providerBudgetRefuses } from '../plugins/provider-spend-cap.js';
 import type { ManagedScanCostEvent } from './costs.js';
+import { registerAcceptedWork } from '../lib/payer-binding.js';
 
 export type QueueItemStatus = 'pending' | 'processing' | 'completed' | 'failed' | 'cancelled';
 export type QueuePriority = 0 | 1 | 2;
@@ -110,6 +111,14 @@ class ScanQueue {
     if (spendCapTier) this.tiers.set(item.id, spendCapTier);
     this.pendingIds.push(item.id);
     return item;
+  }
+
+  /** True when `keyId` has an item waiting or running (every item, not a capped listing). */
+  hasOpenItemFor(keyId: string): boolean {
+    for (const item of this.items.values()) {
+      if (item.keyId === keyId && (item.status === 'pending' || item.status === 'processing')) return true;
+    }
+    return false;
   }
 
   cancel(id: string): boolean {
@@ -251,3 +260,6 @@ export function resetScanQueue(): void {
   if (instance) instance.reset();
   instance = new ScanQueue();
 }
+
+// A key with an item waiting or running has accepted work (lib/payer-binding.ts).
+registerAcceptedWork('scan-queue', (keyId) => getScanQueue().hasOpenItemFor(keyId));

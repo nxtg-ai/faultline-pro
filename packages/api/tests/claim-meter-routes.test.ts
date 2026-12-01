@@ -7,7 +7,7 @@
 // calls, return chosen verdicts, fail extraction, or hold verifies in flight.
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
-import { mkdtempSync, readFileSync, rmSync, existsSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
@@ -15,7 +15,7 @@ import type { Claim, VerificationResult } from '@nxtg/faultline/types.js';
 import { ENGINE_PROVIDER, ONE_SOURCE, placeholderProviderKey } from './helpers/engine-stand-in.js';
 import { buildServer } from '../src/server.js';
 import { getKeyStore, resetKeyStore, type KeyScope } from '../src/store/keys.js';
-import { getClaimMeter, resetClaimMeter, type UsageRecord } from '../src/store/claim-meter.js';
+import { getClaimMeter, resetClaimMeter, setClaimMeterAppendForTests, type UsageRecord } from '../src/store/claim-meter.js';
 import { jobRecordScanId } from '../src/lib/claim-meter.js';
 import { resetRateLimiter } from '../src/store/ratelimit.js';
 import { resetUsageMeter } from '../src/store/usage.js';
@@ -24,11 +24,12 @@ import { cacheCaller } from '../src/lib/cache-caller.js';
 import { resolveVerifyPolicy } from '../src/plugins/verify-cap.js';
 import { resetProviderSpendLedger } from '../src/store/provider-spend.js';
 import { resetCircuitBreaker } from '../src/store/circuit-breaker.js';
-import { describeJob, getFullScanJobStore, resetFullScanJobStore, setFullScanLedgerAppendForTests } from '../src/store/full-scan-jobs.js';
+import { describeJob, getFullScanJobStore, resetFullScanJobStore, setFullScanLedgerAppendForTests, setFullScanLedgerTruncateForTests, type FullScanJob } from '../src/store/full-scan-jobs.js';
 import { resetFullScanEstimateLimiter } from '../src/routes/full-scan.js';
 import { getJobScheduler, getJobStore, resetJobStore, resetJobScheduler } from '../src/store/jobs.js';
 import { getScanQueue, resetScanQueue } from '../src/store/scan-queue.js';
 import { getScheduleRunner, getScheduleStore, resetScheduleRunner, resetScheduleStore } from '../src/store/schedules.js';
+import { getBulkJobStore, resetBulkJobStore } from '../src/store/bulk-jobs.js';
 // These tests cover the cache, billing and ledger on a named non-Gemini provider,
 // which only an Enterprise plan may name. Provider entitlement is tested in
 // provider-entitlement.test.ts, so it is a pass-through here.
@@ -48,6 +49,8 @@ const control = {
   verdicts: {} as Record<string, Verdict>,
   /** While set, every verify waits on it. */
   gate: null as Promise<void> | null,
+  /** Per claim id: that claim's verify waits on its gate. */
+  claimGates: {} as Record<string, Promise<void>>,
   /** While set, extraction rewrites "hours" as "days", so each sentence gets a coverage re-check. */
   rewriteHours: false,
 };
@@ -66,6 +69,7 @@ vi.mock('@nxtg/faultline/providers/registry.js', async (importOriginal) => {
     verifyClaim: async (claim: Claim): Promise<VerificationResult> => {
       control.verifyCalls += 1;
       if (control.gate) await control.gate;
+      if (control.claimGates[claim.id]) await control.claimGates[claim.id];
       return { claimId: claim.id, status: 'supported', explanation: 'ok', sources: ONE_SOURCE, ...control.verdicts[claim.id] } as VerificationResult;
     },
     generateCritiqueAndPrompt: async () => ({ critique: '', improvedPrompt: '' }),
@@ -95,7 +99,7 @@ beforeEach(async () => {
   process.env.FAULTLINE_PROVIDER_SPEND_LEDGER = join(dir, 'provider-spend.jsonl');
   process.env.FAULTLINE_FULL_JOBS_LEDGER = join(dir, 'full-scan-jobs.jsonl');
   process.env.FAULTLINE_GROUNDING_LEDGER = join(dir, 'grounding.jsonl');
-  Object.assign(control, { extractCalls: 0, verifyCalls: 0, extractFails: false, verdicts: {}, gate: null });
+  Object.assign(control, { extractCalls: 0, verifyCalls: 0, extractFails: false, verdicts: {}, gate: null, claimGates: {} });
   resetClaimMeter();
   resetKeyStore();
   resetRateLimiter();
@@ -113,6 +117,7 @@ afterEach(async () => {
   control.gate = null;
   control.rewriteHours = false;
   setFullScanLedgerAppendForTests(null);
+  setFullScanLedgerTruncateForTests(null);
   await app.close();
   resetFullScanJobStore();
   resetJobStore();
@@ -120,6 +125,7 @@ afterEach(async () => {
   resetScanQueue();
   resetScheduleStore();
   resetScheduleRunner();
+  resetBulkJobStore();
   for (const k of ENV_KEYS) {
     if (saved[k] === undefined) delete process.env[k];
     else process.env[k] = saved[k];
@@ -160,7 +166,8 @@ function ledgerRows(): UsageRecord[] {
   if (!existsSync(ledgerPath())) return [];
   return readFileSync(ledgerPath(), 'utf8').split('\n').filter(Boolean)
     .map((l) => JSON.parse(l) as Record<string, unknown>)
-    .filter((l) => l.kind !== 'header') as unknown as UsageRecord[];
+    // Rows only: each append also writes its frame's commit marker (H9 b).
+    .filter((l) => l.kind === 'usage' || l.kind === 'void') as unknown as UsageRecord[];
 }
 
 /** The 402 body for a cap with nothing used, this month. */
@@ -293,7 +300,9 @@ describe('commit counts claims with a verdict; everything else is released', () 
     expect(usage(key.id)).toEqual({ used: 1, reserved: 0 });
   });
 
-  it('a cached verdict bills on every delivery when it keeps the engine retriever, and never without one', async () => {
+  // Changed for the 24-hour cache rule (docs/billing-event.md rule 3): this pinned a bill on
+  // every hit (used 4); a hit now commits under the entry's billed scan id, so once (used 2).
+  it('a cached verdict bills once per cache entry when it keeps the engine retriever, and never without one', async () => {
     process.env.OPENAI_API_KEY = placeholderProviderKey();
     const key = customer(100);
     const text = sentences(2);
@@ -306,7 +315,8 @@ describe('commit counts claims with a verdict; everything else is released', () 
     expect(control.verifyCalls).toBe(2);
     expect(usage(key.id)).toEqual({ used: 0, reserved: 0 });
 
-    // A stored verdict that keeps an engine retriever (a consensus scan's) bills on each hit.
+    // A stored verdict that keeps an engine retriever (a consensus scan's) bills on its
+    // first delivery only: every hit commits under the entry's billed scan id.
     const { scanId: _issued, cache: _cache, ...stored } = miss.json() as { verifications: Record<string, Record<string, unknown>> } & Record<string, unknown>;
     expect(Object.keys(stored.verifications).length).toBe(2);
     const verifications = Object.fromEntries(Object.entries(stored.verifications).map(([id, v]) =>
@@ -318,8 +328,9 @@ describe('commit counts claims with a verdict; everything else is released', () 
     const second = await post('/scan', key.key, { text, provider: 'openai' });
     expect([first.headers['x-cache'], second.headers['x-cache']]).toEqual(['HIT', 'HIT']);
     expect(control.verifyCalls).toBe(2);
-    expect(usage(key.id)).toEqual({ used: 4, reserved: 0 });
+    expect(usage(key.id)).toEqual({ used: 2, reserved: 0 });
     expect(first.json().scanId).not.toBe(second.json().scanId);
+    expect(first.json().cache.billedScanId).toBe(second.json().cache.billedScanId);
   });
 });
 
@@ -660,7 +671,7 @@ describe('GET /usage', () => {
 });
 
 describe('key billing fields', () => {
-  it('POST /keys sets claimCap and stripeCustomerId; PATCH changes and clears them', async () => {
+  it('POST /keys sets claimCap and stripeCustomerId; PATCH changes and clears the cap, never the payer', async () => {
     // Unmetered, so its cap may be cleared (a metered non-admin key must keep one).
     const created = await post('/keys', SERVER_KEY, { name: 'cust', permissions: ['scan'], metered: false, claimCap: 500, stripeCustomerId: 'cus_Test123' });
     expect(created.statusCode).toBe(201);
@@ -671,10 +682,16 @@ describe('key billing fields', () => {
     expect(patched.statusCode).toBe(200);
     expect(patched.json()).toMatchObject({ claimCap: 100, stripeCustomerId: 'cus_Test123' });
 
-    const cleared = await app.inject({ method: 'PATCH', url: `/keys/${id}`, headers: { 'x-api-key': SERVER_KEY, 'content-type': 'application/json' }, payload: { claimCap: null, stripeCustomerId: null } });
+    // Clearing the payer is a payer change: refused whole, so the cap in the same patch is not cleared either.
+    const refused = await app.inject({ method: 'PATCH', url: `/keys/${id}`, headers: { 'x-api-key': SERVER_KEY, 'content-type': 'application/json' }, payload: { claimCap: null, stripeCustomerId: null } });
+    expect(refused.statusCode).toBe(409);
+    expect(refused.json()).toEqual({ error: 'payer_change_requires_new_key' });
+    expect(getKeyStore().validateById(id)).toMatchObject({ claimCap: 100, stripeCustomerId: 'cus_Test123' });
+
+    const cleared = await app.inject({ method: 'PATCH', url: `/keys/${id}`, headers: { 'x-api-key': SERVER_KEY, 'content-type': 'application/json' }, payload: { claimCap: null } });
     expect(cleared.statusCode).toBe(200);
     expect(cleared.json().claimCap).toBeUndefined();
-    expect(cleared.json().stripeCustomerId).toBeUndefined();
+    expect(cleared.json().stripeCustomerId).toBe('cus_Test123');
   });
 
   it('rejects a negative cap and a malformed customer id', async () => {
@@ -1016,16 +1033,283 @@ describe('key binding fields and scopes', () => {
   });
 });
 
-describe('stripeCustomerId is copied at commit time', () => {
-  it('rebinding a key after a commit does not change the earlier row', async () => {
+describe('stripeCustomerId is copied when the scan is admitted', () => {
+  it('a PATCH to another payer after a commit is refused; every later scan still bills the key\'s one payer', async () => {
     const key = customer(100, 'cus_Before1');
     expect((await post('/scan', key.key, { text: sentences(1), provider: ENGINE_PROVIDER })).statusCode).toBe(200);
     const patched = await app.inject({ method: 'PATCH', url: `/keys/${key.id}`, headers: { 'x-api-key': SERVER_KEY, 'content-type': 'application/json' }, payload: { stripeCustomerId: 'cus_After1' } });
-    expect(patched.statusCode).toBe(200);
+    expect(patched.statusCode).toBe(409);
+    expect(patched.json()).toEqual({ error: 'payer_change_requires_new_key' });
     expect((await post('/scan', key.key, { text: sentences(2), provider: ENGINE_PROVIDER })).statusCode).toBe(200);
     const records = (await get('/admin/usage-records', SERVER_KEY)).json().records as UsageRecord[];
     expect(records.length).toBe(3);
-    expect(records.map((r) => r.stripeCustomerId)).toEqual(['cus_Before1', 'cus_After1', 'cus_After1']);
+    expect(records.map((r) => r.stripeCustomerId)).toEqual(['cus_Before1', 'cus_Before1', 'cus_Before1']);
+  });
+});
+
+describe("a key's payer is set once (billing-event rule 5)", () => {
+  // docs/billing-event.md rule 5: a new payer means a new key. A key's payer is
+  // set once; an in-place change is refused, and work already accepted on a key
+  // is billed to that key's payer.
+  const patchKey = (id: string, payload: object) =>
+    app.inject({ method: 'PATCH', url: `/keys/${id}`, headers: { 'x-api-key': SERVER_KEY, 'content-type': 'application/json' }, payload });
+
+  it('a queued scan accepted for payer A, then a PATCH to payer B before it runs: the PATCH is refused and the row bills A', async () => {
+    const key = customer(100, 'cus_QueueA');
+    const enq = await post('/queue/scans', key.key, { text: sentences(1), provider: ENGINE_PROVIDER });
+    expect(enq.statusCode).toBe(202);
+    expect(control.verifyCalls).toBe(0);
+    const patched = await patchKey(key.id, { stripeCustomerId: 'cus_QueueB' });
+    expect(patched.statusCode).toBe(409);
+    expect(patched.json()).toEqual({ error: 'payer_change_requires_new_key' });
+    expect(getKeyStore().validateById(key.id)?.stripeCustomerId).toBe('cus_QueueA');
+    getScanQueue().tick();
+    await until(() => usage(key.id).used === 1 && usage(key.id).reserved === 0, 'the queued scan to bill');
+    const rows = ledgerRows();
+    expect(rows.length).toBe(1);
+    expect(rows[0]).toMatchObject({ keyId: key.id, stripeCustomerId: 'cus_QueueA' });
+  });
+
+  it('a scheduled job accepted for payer A, then a PATCH to payer B before it runs: refused, and the run bills A', async () => {
+    const key = customer(100, 'cus_JobA');
+    const created = await post('/jobs', key.key, { text: sentences(2), provider: ENGINE_PROVIDER, schedule: 'hourly' });
+    expect(created.statusCode).toBe(201);
+    const patched = await patchKey(key.id, { stripeCustomerId: 'cus_JobB' });
+    expect(patched.statusCode).toBe(409);
+    expect(patched.json()).toEqual({ error: 'payer_change_requires_new_key' });
+    await getJobScheduler().triggerJob(created.json().id);
+    const rows = ledgerRows();
+    expect(rows.length).toBe(2);
+    expect(rows.every((r) => r.stripeCustomerId === 'cus_JobA')).toBe(true);
+  });
+
+  it('clearing a payer is refused; repeating it, or null on a key with none, changes nothing and is allowed', async () => {
+    const paid = customer(100, 'cus_Kept1');
+    const cleared = await patchKey(paid.id, { stripeCustomerId: null });
+    expect(cleared.statusCode).toBe(409);
+    expect(cleared.json()).toEqual({ error: 'payer_change_requires_new_key' });
+    expect(getKeyStore().validateById(paid.id)?.stripeCustomerId).toBe('cus_Kept1');
+    const same = await patchKey(paid.id, { stripeCustomerId: 'cus_Kept1' });
+    expect(same.statusCode).toBe(200);
+    expect(same.json().stripeCustomerId).toBe('cus_Kept1');
+    const none = customer(100);
+    const nulled = await patchKey(none.id, { stripeCustomerId: null });
+    expect(nulled.statusCode).toBe(200);
+    expect(getKeyStore().validateById(none.id)?.stripeCustomerId).toBeUndefined();
+  });
+
+  it('a refused payer change applies none of the patch: name and cap stay as they were', async () => {
+    const key = customer(100, 'cus_Whole1');
+    const res = await patchKey(key.id, { name: 'renamed', claimCap: 500, stripeCustomerId: 'cus_Whole2' });
+    expect(res.statusCode).toBe(409);
+    expect(getKeyStore().validateById(key.id)).toMatchObject({ name: 'customer', claimCap: 100, stripeCustomerId: 'cus_Whole1' });
+  });
+
+  it('a key with no payer and no accepted work may be given one, once', async () => {
+    const key = customer(100);
+    const set = await patchKey(key.id, { stripeCustomerId: 'cus_First1' });
+    expect(set.statusCode).toBe(200);
+    expect(set.json().stripeCustomerId).toBe('cus_First1');
+    expect((await post('/scan', key.key, { text: sentences(1), provider: ENGINE_PROVIDER })).statusCode).toBe(200);
+    expect(ledgerRows().map((r) => r.stripeCustomerId)).toEqual(['cus_First1']);
+    expect((await patchKey(key.id, { stripeCustomerId: 'cus_Second1' })).statusCode).toBe(409);
+  });
+
+  it('a key with no payer and a usage row is refused a payer: its earlier rows have none', async () => {
+    const key = customer(100);
+    expect((await post('/scan', key.key, { text: sentences(1), provider: ENGINE_PROVIDER })).statusCode).toBe(200);
+    expect(ledgerRows().length).toBe(1);
+    const res = await patchKey(key.id, { stripeCustomerId: 'cus_Late1' });
+    expect(res.statusCode).toBe(409);
+    expect(res.json()).toEqual({ error: 'payer_change_requires_new_key' });
+    expect(getKeyStore().validateById(key.id)?.stripeCustomerId).toBeUndefined();
+  });
+
+  it('a key with no payer and a usage row in an earlier month is refused a payer', async () => {
+    const key = customer(100);
+    getClaimMeter().commitUsage(key.id, randomUUID(), [{ claimId: 'c1', verdict: 'supported', provider: ENGINE_PROVIDER }], null, new Date('2026-01-15T00:00:00Z'));
+    expect(getClaimMeter().usageFor(key.id).used).toBe(0);
+    expect((await patchKey(key.id, { stripeCustomerId: 'cus_Late2' })).statusCode).toBe(409);
+  });
+
+  it('a key with no payer and work accepted but not yet billed is refused a payer, on every kind of accepted work', async () => {
+    const cases: Array<{ name: string; accept: (key: { key: string; id: string }) => Promise<() => Promise<void>> }> = [
+      { name: 'a queued scan', accept: async (key) => {
+        expect((await post('/queue/scans', key.key, { text: sentences(1), provider: ENGINE_PROVIDER })).statusCode).toBe(202);
+        return async () => {};
+      } },
+      { name: 'a scheduled job', accept: async (key) => {
+        expect((await post('/jobs', key.key, { text: sentences(1), provider: ENGINE_PROVIDER, schedule: 'hourly' })).statusCode).toBe(201);
+        return async () => {};
+      } },
+      { name: 'a paused schedule', accept: async (key) => {
+        const created = await post('/schedules', key.key, { text: sentences(1), provider: ENGINE_PROVIDER, cron: '0 0 * * 0', name: 'n' });
+        expect(created.statusCode).toBe(201);
+        getScheduleStore().update(created.json().id, { status: 'paused' });
+        return async () => {};
+      } },
+      { name: 'a pending bulk upload', accept: async (key) => {
+        getBulkJobStore().create(1, key.id);
+        return async () => {};
+      } },
+      { name: 'a scan in flight', accept: async (key) => {
+        let open!: () => void;
+        control.gate = new Promise<void>((resolve) => { open = resolve; });
+        const pending = post('/scan', key.key, { text: sentences(1), provider: ENGINE_PROVIDER });
+        await until(() => control.verifyCalls >= 1, 'the provider call');
+        return async () => { open(); control.gate = null; expect((await pending).statusCode).toBe(200); };
+      } },
+      { name: 'a queued full-scan job', accept: async (key) => {
+        let open!: () => void;
+        control.gate = new Promise<void>((resolve) => { open = resolve; });
+        const est = await post('/scan/full/estimate', key.key, { text: sentences(1), provider: ENGINE_PROVIDER });
+        expect(est.statusCode).toBe(200);
+        const start = await post('/scan/full', key.key, { estimateId: est.json().estimateId }, { 'idempotency-key': `idem-payer-once-${key.id}` });
+        expect(start.statusCode).toBe(202);
+        return async () => {
+          open(); control.gate = null;
+          await until(() => usage(key.id).reserved === 0, 'the job to finish');
+        };
+      } },
+    ];
+    for (const { name, accept } of cases) {
+      const key = customer(100);
+      const finish = await accept(key);
+      const res = await patchKey(key.id, { stripeCustomerId: 'cus_Late3' });
+      expect(res.statusCode, name).toBe(409);
+      expect(res.json(), name).toEqual({ error: 'payer_change_requires_new_key' });
+      expect(getKeyStore().validateById(key.id)?.stripeCustomerId, name).toBeUndefined();
+      await finish();
+    }
+  });
+
+  it('an unmetered key (no reservation) with a queued full-scan job is refused a payer too', async () => {
+    const key = getKeyStore().create('plain', ['scan'], undefined, { claimCap: 100, metered: false });
+    let open!: () => void;
+    control.gate = new Promise<void>((resolve) => { open = resolve; });
+    const est = await post('/scan/full/estimate', key.key, { text: sentences(1), provider: ENGINE_PROVIDER });
+    expect(est.statusCode).toBe(200);
+    const start = await post('/scan/full', key.key, { estimateId: est.json().estimateId }, { 'idempotency-key': 'idem-unmetered-payer' });
+    expect(start.statusCode).toBe(202);
+    expect(usage(key.id).reserved).toBe(0);
+    const res = await patchKey(key.id, { stripeCustomerId: 'cus_Late4' });
+    expect(res.statusCode).toBe(409);
+    expect(getKeyStore().validateById(key.id)?.stripeCustomerId).toBeUndefined();
+    open(); control.gate = null;
+    await until(() => getFullScanJobStore().hasOpenJobFor(key.id) === false, 'the job to finish');
+    expect((await patchKey(key.id, { stripeCustomerId: 'cus_Late4' })).statusCode).toBe(200);
+  });
+});
+
+describe('the payer is the one bound when the scan was admitted', () => {
+  // A key bound to cus_PayerA is admitted and its provider call is held in flight.
+  // PATCH /keys/:id refuses the change (409 payer_change_requires_new_key). The
+  // binding is then changed in the keystore itself, past the API, and every row
+  // of the admitted scan must still carry cus_PayerA: the reservation holds the
+  // payer, so even a write that skips the API rule never re-bills admitted work.
+  const patchCustomer = (id: string, stripeCustomerId: string | null) =>
+    app.inject({ method: 'PATCH', url: `/keys/${id}`, headers: { 'x-api-key': SERVER_KEY, 'content-type': 'application/json' }, payload: { stripeCustomerId } });
+  /** The API refuses the change; the keystore is then rebound directly. */
+  async function rebind(id: string, to: string | null): Promise<void> {
+    const res = await patchCustomer(id, to);
+    expect(res.statusCode).toBe(409);
+    expect(res.json()).toEqual({ error: 'payer_change_requires_new_key' });
+    expect(getKeyStore().validateById(id)?.stripeCustomerId).toBe('cus_PayerA');
+    getKeyStore().update(id, { stripeCustomerId: to });
+  }
+
+  /** Hold every verify; returns the opener. */
+  function holdVerifies(): () => void {
+    let open!: () => void;
+    control.gate = new Promise<void>((resolve) => { open = resolve; });
+    return open;
+  }
+
+  const rebinds: Array<{ name: string; to: string | null }> = [
+    { name: 'rebound to another customer', to: 'cus_PayerB' },
+    { name: 'cleared', to: null },
+  ];
+
+  for (const { name, to } of rebinds) {
+    it(`POST /scan: the binding ${name} while the provider call is in flight; the rows still carry the admitted payer`, async () => {
+      const key = customer(100, 'cus_PayerA');
+      const open = holdVerifies();
+      const pending = post('/scan', key.key, { text: sentences(2), provider: ENGINE_PROVIDER });
+      await until(() => control.verifyCalls >= 1, 'the provider call');
+      await rebind(key.id, to);
+      expect(getKeyStore().validateById(key.id)?.stripeCustomerId).toBe(to ?? undefined);
+      open();
+      expect((await pending).statusCode).toBe(200);
+      const rows = ledgerRows();
+      expect(rows.length).toBe(2);
+      expect(rows.map((r) => r.stripeCustomerId)).toEqual(['cus_PayerA', 'cus_PayerA']);
+      expect((await get('/admin/usage-records', SERVER_KEY)).json().records.map((r: UsageRecord) => r.stripeCustomerId)).toEqual(['cus_PayerA', 'cus_PayerA']);
+    });
+
+    it(`POST /scan/stream: the binding ${name} mid-stream; every streamed row carries the admitted payer`, async () => {
+      const key = customer(100, 'cus_PayerA');
+      const open = holdVerifies();
+      const pending = post('/scan/stream', key.key, { text: sentences(3), provider: ENGINE_PROVIDER });
+      await until(() => control.verifyCalls >= 1, 'the provider call');
+      await rebind(key.id, to);
+      open();
+      expect((await pending).statusCode).toBe(200);
+      const rows = ledgerRows();
+      expect(rows.length).toBe(3);
+      expect(rows.every((r) => r.stripeCustomerId === 'cus_PayerA')).toBe(true);
+    });
+
+    it(`POST /scan/full: the binding ${name} while the job runs; the job's rows carry the payer bound at start`, async () => {
+      const key = customer(100, 'cus_PayerA');
+      const est = await post('/scan/full/estimate', key.key, { text: sentences(3), provider: ENGINE_PROVIDER });
+      expect(est.statusCode).toBe(200);
+      const open = holdVerifies();
+      const start = await post('/scan/full', key.key, { estimateId: est.json().estimateId }, { 'idempotency-key': `idem-payer-${to ?? 'none'}` });
+      expect(start.statusCode).toBe(202);
+      await until(() => control.verifyCalls >= 1, 'the job to start verifying');
+      await rebind(key.id, to);
+      open();
+      await until(() => usage(key.id).used === 3 && usage(key.id).reserved === 0, 'the job to commit');
+      const rows = ledgerRows();
+      expect(rows.length).toBe(3);
+      expect(rows.every((r) => r.stripeCustomerId === 'cus_PayerA')).toBe(true);
+    });
+  }
+
+  it('a key deleted while its scan is in flight: the delivered rows still carry the admitted payer', async () => {
+    const key = customer(100, 'cus_PayerA');
+    const open = holdVerifies();
+    const pending = post('/scan', key.key, { text: sentences(1), provider: ENGINE_PROVIDER });
+    await until(() => control.verifyCalls >= 1, 'the provider call');
+    expect(getKeyStore().delete(key.id)).toBe(true);
+    open();
+    expect((await pending).statusCode).toBe(200);
+    const rows = ledgerRows();
+    expect(rows.length).toBe(1);
+    expect(rows[0]).toMatchObject({ keyId: key.id, stripeCustomerId: 'cus_PayerA' });
+  });
+
+  it('a binding change applies only to scans admitted after it', async () => {
+    const key = customer(100, 'cus_PayerA');
+    const open = holdVerifies();
+    const before = post('/scan', key.key, { text: sentences(1), provider: ENGINE_PROVIDER });
+    await until(() => control.verifyCalls >= 1, 'the first scan in flight');
+    await rebind(key.id, 'cus_PayerB');
+    // Admitted after the rebind, and held in flight beside the first.
+    const after = post('/scan', key.key, { text: sentences(2), provider: ENGINE_PROVIDER });
+    await until(() => control.verifyCalls >= 2, 'the second scan in flight');
+    open();
+    const [a, b] = await Promise.all([before, after]);
+    expect([a.statusCode, b.statusCode]).toEqual([200, 200]);
+    const rows = ledgerRows();
+    expect(rows.length).toBe(3);
+    const byScan = new Map<string, Set<string | null>>();
+    for (const r of rows) byScan.set(r.scanId, (byScan.get(r.scanId) ?? new Set()).add(r.stripeCustomerId));
+    const payers = [...byScan.values()].map((s) => [...s]);
+    // One scan of one claim billed to A, one scan of two claims billed to B.
+    expect(rows.filter((r) => r.stripeCustomerId === 'cus_PayerA').length).toBe(1);
+    expect(rows.filter((r) => r.stripeCustomerId === 'cus_PayerB').length).toBe(2);
+    expect(payers.every((p) => p.length === 1)).toBe(true);
   });
 });
 
@@ -1111,6 +1395,310 @@ describe('voids: a full-scan result its owner can never see', () => {
     expect(lost.json()).toEqual({ error: 'job_lost' });
     expect(voidRows().length).toBe(2);
     expect(usage(key.id).used).toBe(0);
+  });
+
+  // H1: served marks. A poll that returns a committed verdict to its owner records that
+  // claim as served in the job ledger, durably, before the response is sent. A restart
+  // then voids only the claims the owner was never shown.
+  describe('served marks (H1)', () => {
+    /** A gate per claim: its verify waits until the gate is opened. */
+    function gate(claimId: string): () => void {
+      let open!: () => void;
+      control.claimGates[claimId] = new Promise<void>((resolve) => { open = resolve; });
+      return open;
+    }
+
+    async function startJob(key: { key: string; id: string }, n: number, idem: string): Promise<string> {
+      const est = await post('/scan/full/estimate', key.key, { text: sentences(n), provider: ENGINE_PROVIDER });
+      expect(est.statusCode).toBe(200);
+      const res = await post('/scan/full', key.key, { estimateId: est.json().estimateId }, { 'idempotency-key': idem });
+      expect(res.statusCode).toBe(202);
+      return res.json().jobId as string;
+    }
+
+    const shown = (body: { progress?: Array<{ claimId: string; verdict?: unknown }> }) =>
+      (body.progress ?? []).filter((p) => p.verdict !== undefined).map((p) => p.claimId);
+    const voidedClaims = () => voidRows().map((r) => r.claimId).sort();
+    /** The job object of the process before a restart. */
+    function runningJob(jobId: string, keyId: string): FullScanJob {
+      const found = getFullScanJobStore().lookup(jobId, keyId);
+      if (found.kind !== 'job') throw new Error(`job ${jobId} is not in memory`);
+      return found.job;
+    }
+    /** The old process's job, held in flight, finishes once the test has asserted: wait for it, so it writes nothing into a later test. */
+    async function settle(job: FullScanJob, ...opens: Array<() => void>): Promise<void> {
+      for (const open of opens) open();
+      await until(() => job.status === 'done' || job.status === 'stopped' || job.status === 'failed', 'the old process\'s job to finish');
+    }
+
+    it('claim A served in progress, claim B\'s append fails part-way, restart before the terminal row: job_lost voids nothing served', async () => {
+      const key = customer(100);
+      const openB = gate('c2');
+      const openC = gate('c3');
+      const jobId = await startJob(key, 3, 'idem-served-0001');
+      await until(() => usage(key.id).used === 1, 'claim A to commit');
+      const seen = await get(`/scan/full/${jobId}`, key.key);
+      expect(seen.statusCode).toBe(200);
+      expect(seen.json().status).toBe('running');
+      expect(shown(seen.json())).toEqual(['c1']);
+      // Claim B's append writes a prefix and throws: the job stops recording and aborts.
+      setClaimMeterAppendForTests((path, data) => {
+        appendFileSync(path, data.slice(0, Math.floor(data.length / 2)));
+        throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+      });
+      openB();
+      await until(() => {
+        const found = getFullScanJobStore().lookup(jobId, key.id);
+        return found.kind === 'job' && found.job.ledgerUnavailable === true;
+      }, 'claim B\'s append to fail');
+      setClaimMeterAppendForTests(null);
+      const job = runningJob(jobId, key.id);
+      // Claim C is still in flight, so the job has no terminal row: the restart loses it.
+      restart();
+      const lost = await get(`/scan/full/${jobId}`, key.key);
+      expect([lost.statusCode, lost.json()]).toEqual([404, { error: 'job_lost' }]);
+      expect(ledgerRows().filter((r) => r.kind === 'usage').map((r) => r.claimId)).toEqual(['c1']);
+      expect(voidRows()).toEqual([]);
+      expect(usage(key.id).used).toBe(1);
+      // A second read, and another restart, void nothing either.
+      restart();
+      await get(`/scan/full/${jobId}`, key.key);
+      expect(voidRows()).toEqual([]);
+      expect(usage(key.id).used).toBe(1);
+      await settle(job, openC);
+    });
+
+    it('job_lost voids only the committed claims the owner was never shown', async () => {
+      const key = customer(100);
+      const openB = gate('c2');
+      const openC = gate('c3');
+      const jobId = await startJob(key, 3, 'idem-served-0002');
+      await until(() => usage(key.id).used === 1, 'claim A to commit');
+      expect(shown((await get(`/scan/full/${jobId}`, key.key)).json())).toEqual(['c1']);
+      // Claim B commits, but no poll shows it before the restart.
+      openB();
+      await until(() => usage(key.id).used === 2, 'claim B to commit');
+      const job = runningJob(jobId, key.id);
+      restart();
+      const lost = await get(`/scan/full/${jobId}`, key.key);
+      expect(lost.json()).toEqual({ error: 'job_lost' });
+      expect(voidedClaims()).toEqual(['c2']);
+      expect(usage(key.id).used).toBe(1);
+      await settle(job, openC);
+    });
+
+    it('a finished job read after a restart voids only the claims no poll showed', async () => {
+      const key = customer(100);
+      const openB = gate('c2');
+      const jobId = await startJob(key, 3, 'idem-served-0003');
+      await until(() => usage(key.id).used === 2, 'claims A and C to commit');
+      // Claims A and C are shown while B is still in flight.
+      expect(shown((await get(`/scan/full/${jobId}`, key.key)).json()).sort()).toEqual(['c1', 'c3']);
+      openB();
+      await until(() => getFullScanJobStore().lookup(jobId, key.id).kind === 'job'
+        && (getFullScanJobStore().lookup(jobId, key.id) as { job: { status: string } }).job.status === 'done', 'the job to finish');
+      expect(usage(key.id).used).toBe(3);
+      restart();
+      const after = await get(`/scan/full/${jobId}`, key.key);
+      expect(after.statusCode).toBe(200);
+      expect(after.json().resultAvailable).toBe(false);
+      expect(voidedClaims()).toEqual(['c2']);
+      expect(usage(key.id).used).toBe(2);
+    });
+
+    it('a mark whose first append lands part-way and is retried is read back after a restart: the served claim is not voided', async () => {
+      const key = customer(100);
+      const openB = gate('c2');
+      const jobId = await startJob(key, 2, 'idem-served-0005');
+      await until(() => usage(key.id).used === 1, 'claim A to commit');
+      // The first append writes 20 bytes and throws; the retry lands in full.
+      setFullScanLedgerAppendForTests((path, data) => {
+        appendFileSync(path, data.slice(0, 20));
+        setFullScanLedgerAppendForTests(null);
+        throw new Error('EIO part-way');
+      });
+      const seen = await get(`/scan/full/${jobId}`, key.key);
+      expect(seen.statusCode).toBe(200);
+      expect(shown(seen.json())).toEqual(['c1']);
+      const job = runningJob(jobId, key.id);
+      restart();
+      const lost = await get(`/scan/full/${jobId}`, key.key);
+      expect(lost.json()).toEqual({ error: 'job_lost' });
+      expect(voidRows()).toEqual([]);
+      expect(usage(key.id).used).toBe(1);
+      await settle(job, openB);
+    });
+
+    /** The append lands every byte but the trailing newline, then reports an error. */
+    function tornAppend(path: string, data: string): never {
+      appendFileSync(path, data.slice(0, -1));
+      throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+    }
+    /** The defect's sequence: the first attempt lands the whole mark but its newline and throws; the retry writes nothing. */
+    function tornOnceThenFull(path: string, data: string): never {
+      setFullScanLedgerAppendForTests(() => { throw new Error('disk full'); });
+      tornAppend(path, data);
+    }
+    const fullScanLedger = () => process.env.FAULTLINE_FULL_JOBS_LEDGER as string;
+
+    it('a mark torn one byte short of its newline is never read back as shown: the restart voids the claim (N1 tail rule)', async () => {
+      const key = customer(100);
+      const openB = gate('c2');
+      const jobId = await startJob(key, 2, 'idem-served-0006');
+      await until(() => usage(key.id).used === 1, 'claim A to commit');
+      setFullScanLedgerAppendForTests(tornOnceThenFull);
+      const refused = await get(`/scan/full/${jobId}`, key.key);
+      expect([refused.statusCode, refused.json()]).toEqual([503, { error: 'ledger_unavailable' }]);
+      expect(refused.body).not.toContain('"verdict"');
+      setFullScanLedgerAppendForTests(null);
+      // The torn bytes were cut back: the ledger ends on a complete line and holds no mark.
+      const ledger = readFileSync(fullScanLedger(), 'utf8');
+      expect(ledger.endsWith('\n')).toBe(true);
+      expect(ledger).not.toContain('"kind":"served"');
+      const job = runningJob(jobId, key.id);
+      restart();
+      const lost = await get(`/scan/full/${jobId}`, key.key);
+      expect(lost.json()).toEqual({ error: 'job_lost' });
+      expect(voidedClaims()).toEqual(['c1']);
+      expect(usage(key.id).used).toBe(0);
+      await settle(job, openB);
+    });
+
+    it('a later append after a torn mark does not complete it: the claim stays voidable, in-process and across a restart', async () => {
+      const key = customer(100);
+      const openB = gate('c2'); // claim c2 of every job below waits on it
+      const jobId = await startJob(key, 2, 'idem-served-0007');
+      await until(() => usage(key.id).used === 1, 'claim A to commit');
+      // Both attempts tear one byte short of the newline.
+      setFullScanLedgerAppendForTests(tornAppend);
+      expect((await get(`/scan/full/${jobId}`, key.key)).statusCode).toBe(503);
+      setFullScanLedgerAppendForTests(null);
+      // Each torn attempt was cut back before the next: neither copy of the mark is on disk.
+      expect(readFileSync(fullScanLedger(), 'utf8')).not.toContain('"kind":"served"');
+      const job = runningJob(jobId, key.id);
+      // In-process: another key's claims are shown, so its mark is appended after the torn one.
+      const second = customer(100);
+      const secondId = await startJob(second, 3, 'idem-served-0008');
+      await until(() => usage(second.id).used === 2, 'the second job\'s claims c1 and c3 to commit');
+      const secondSeen = await get(`/scan/full/${secondId}`, second.key);
+      expect(secondSeen.statusCode).toBe(200);
+      expect(shown(secondSeen.json()).sort()).toEqual(['c1', 'c3']);
+      const secondJob = runningJob(secondId, second.id);
+      restart();
+      // Across a restart: a third key's mark is appended to the reloaded file.
+      const third = customer(100);
+      const thirdId = await startJob(third, 2, 'idem-served-0009');
+      await until(() => usage(third.id).used === 1, 'the third job\'s claim c1 to commit');
+      const thirdSeen = await get(`/scan/full/${thirdId}`, third.key);
+      expect(thirdSeen.statusCode).toBe(200);
+      expect(shown(thirdSeen.json())).toEqual(['c1']);
+      const thirdJob = runningJob(thirdId, third.id);
+      restart();
+      expect((await get(`/scan/full/${jobId}`, key.key)).json()).toEqual({ error: 'job_lost' });
+      expect(voidRows().map((r) => [r.keyId, r.claimId])).toEqual([[key.id, 'c1']]);
+      expect(usage(key.id).used).toBe(0);
+      // The marks appended after the torn one still read back: those jobs void nothing.
+      expect((await get(`/scan/full/${secondId}`, second.key)).json()).toEqual({ error: 'job_lost' });
+      expect((await get(`/scan/full/${thirdId}`, third.key)).json()).toEqual({ error: 'job_lost' });
+      expect(voidRows().length).toBe(1);
+      expect([usage(second.id).used, usage(third.id).used]).toEqual([2, 1]);
+      await settle(job, openB);
+      await settle(secondJob);
+      await settle(thirdJob);
+    });
+
+    it('a torn mark that cannot be cut back is spoiled, never completed: in-process, on boot and after the restart', async () => {
+      const key = customer(100);
+      const openB = gate('c2'); // claim c2 of every job below waits on it
+      const jobId = await startJob(key, 2, 'idem-served-0010');
+      const second = customer(100);
+      const secondId = await startJob(second, 2, 'idem-served-0011');
+      await until(() => usage(key.id).used === 1 && usage(second.id).used === 1, 'both jobs\' claim c1 to commit');
+      setFullScanLedgerTruncateForTests(() => { throw Object.assign(new Error('read-only file system'), { code: 'EROFS' }); });
+      setFullScanLedgerAppendForTests(tornOnceThenFull);
+      expect((await get(`/scan/full/${jobId}`, key.key)).statusCode).toBe(503);
+      setFullScanLedgerAppendForTests(null);
+      // The torn bytes are still on disk: the file ends mid-line.
+      expect(readFileSync(fullScanLedger(), 'utf8').endsWith('\n')).toBe(false);
+      const job = runningJob(jobId, key.id);
+      // In-process: the second job's mark is the very next append after the fragment it cannot cut back.
+      expect(shown((await get(`/scan/full/${secondId}`, second.key)).json())).toEqual(['c1']);
+      const secondJob = runningJob(secondId, second.id);
+      restart();
+      expect((await get(`/scan/full/${jobId}`, key.key)).json()).toEqual({ error: 'job_lost' });
+      expect(voidRows().map((r) => [r.keyId, r.claimId])).toEqual([[key.id, 'c1']]);
+      expect((await get(`/scan/full/${secondId}`, second.key)).json()).toEqual({ error: 'job_lost' });
+      expect(voidRows().length).toBe(1);
+      // On boot: a fragment the restart cannot cut back is spoiled by the next append.
+      const third = customer(100);
+      const thirdId = await startJob(third, 2, 'idem-served-0012');
+      await until(() => usage(third.id).used === 1, 'the third job\'s claim c1 to commit');
+      setFullScanLedgerAppendForTests(tornOnceThenFull);
+      expect((await get(`/scan/full/${thirdId}`, third.key)).statusCode).toBe(503);
+      setFullScanLedgerAppendForTests(null);
+      expect(readFileSync(fullScanLedger(), 'utf8').endsWith('\n')).toBe(false);
+      const thirdJob = runningJob(thirdId, third.id);
+      // The restart cannot cut the fragment back; the next append (the fourth job's admission newline) must not end it.
+      restart();
+      const fourth = customer(100);
+      const fourthId = await startJob(fourth, 2, 'idem-served-0013');
+      await until(() => usage(fourth.id).used === 1, 'the fourth job\'s claim c1 to commit');
+      expect(shown((await get(`/scan/full/${fourthId}`, fourth.key)).json())).toEqual(['c1']);
+      const fourthJob = runningJob(fourthId, fourth.id);
+      setFullScanLedgerTruncateForTests(null);
+      restart();
+      expect((await get(`/scan/full/${thirdId}`, third.key)).json()).toEqual({ error: 'job_lost' });
+      expect((await get(`/scan/full/${fourthId}`, fourth.key)).json()).toEqual({ error: 'job_lost' });
+      expect(voidRows().map((r) => [r.keyId, r.claimId])).toEqual([[key.id, 'c1'], [third.id, 'c1']]);
+      expect([usage(key.id).used, usage(second.id).used, usage(third.id).used, usage(fourth.id).used]).toEqual([0, 1, 0, 1]);
+      await settle(job, openB);
+      await settle(secondJob);
+      await settle(thirdJob);
+      await settle(fourthJob);
+    });
+
+    it('on boot a fragment an earlier process left is cut back to the last complete line', async () => {
+      const key = customer(100);
+      const openB = gate('c2');
+      const jobId = await startJob(key, 2, 'idem-served-0014');
+      await until(() => usage(key.id).used === 1, 'claim A to commit');
+      setFullScanLedgerTruncateForTests(() => { throw new Error('EIO'); });
+      setFullScanLedgerAppendForTests(tornOnceThenFull);
+      expect((await get(`/scan/full/${jobId}`, key.key)).statusCode).toBe(503);
+      setFullScanLedgerAppendForTests(null);
+      setFullScanLedgerTruncateForTests(null);
+      const torn = readFileSync(fullScanLedger(), 'utf8');
+      expect(torn.endsWith('\n')).toBe(false);
+      const job = runningJob(jobId, key.id);
+      restart();
+      // The restart's first read builds the store: the fragment is gone before anything is written.
+      expect((await get(`/scan/full/${jobId}`, key.key)).json()).toEqual({ error: 'job_lost' });
+      expect(readFileSync(fullScanLedger(), 'utf8')).toBe(torn.slice(0, torn.lastIndexOf('\n') + 1));
+      expect(voidRows().map((r) => [r.keyId, r.claimId])).toEqual([[key.id, 'c1']]);
+      await settle(job, openB);
+    });
+
+    it('a mark that cannot be written fails closed: 503 ledger_unavailable, no verdict returned, and the claim stays voidable', async () => {
+      const key = customer(100);
+      const openB = gate('c2');
+      const jobId = await startJob(key, 2, 'idem-served-0004');
+      await until(() => usage(key.id).used === 1, 'claim A to commit');
+      setFullScanLedgerAppendForTests(() => { throw new Error('disk full'); });
+      const refused = await get(`/scan/full/${jobId}`, key.key);
+      expect([refused.statusCode, refused.json()]).toEqual([503, { error: 'ledger_unavailable' }]);
+      expect(refused.body).not.toContain('"verdict"');
+      const stopRefused = await post(`/scan/full/${jobId}/stop`, key.key, {});
+      expect([stopRefused.statusCode, stopRefused.json()]).toEqual([503, { error: 'ledger_unavailable' }]);
+      setFullScanLedgerAppendForTests(null);
+      const job = runningJob(jobId, key.id);
+      // Claim B is still in flight, so the stopped job has no terminal row: the restart loses it.
+      restart();
+      const lost = await get(`/scan/full/${jobId}`, key.key);
+      expect(lost.json()).toEqual({ error: 'job_lost' });
+      expect(voidedClaims()).toEqual(['c1']);
+      expect(usage(key.id).used).toBe(0);
+      await settle(job, openB);
+    });
   });
 
   it('with the meter off, polling an unserved job after a restart appends nothing and changes no counts', async () => {
