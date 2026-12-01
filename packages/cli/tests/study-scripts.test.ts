@@ -183,6 +183,20 @@ describe('context-fields-study.mjs', () => {
     supported_only_from_hosts: ['councils.example'],
   };
 
+  it('sourceRefs: host, title and the first 300 characters of the excerpts (else the snippet), for the right-subject check', () => {
+    const long = 'x'.repeat(400);
+    const refs = st.sourceRefs([
+      { uri: 'https://Example.org/a', title: 'Annual report', excerpts: ['First part.', long] },
+      { uri: 'https://news.example/b', title: 'Story', snippet: 'A snippet only.' },
+      { uri: 'not a url', title: 7 },
+    ]);
+    expect(refs).toHaveLength(3);
+    expect(refs[0]).toEqual({ host: 'example.org', title: 'Annual report', excerpt: ('First part. ' + long).slice(0, 300) });
+    expect(refs[1]).toEqual({ host: 'news.example', title: 'Story', excerpt: 'A snippet only.' });
+    expect(refs[2]).toEqual({ host: null, title: '', excerpt: '' });
+    expect(st.sourceRefs(undefined)).toEqual([]);
+  });
+
   it('runs the real engine on the mock provider: one row per run, the mapped claim judged, paced per model call', async () => {
     const saved = process.env.GEMINI_API_KEY;
     process.env.GEMINI_API_KEY = 'unused-for-mock';

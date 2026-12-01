@@ -109,6 +109,15 @@ const hostOf = (uri) => {
   try { return new URL(uri).hostname.toLowerCase(); } catch { return null; }
 };
 
+/** Each source's host, title and first 300 characters of its excerpts (or snippet), for the right-subject check. */
+export function sourceRefs(sources) {
+  return (Array.isArray(sources) ? sources : []).map((s) => {
+    const excerpts = Array.isArray(s?.excerpts) ? s.excerpts.filter((e) => typeof e === 'string').join(' ') : '';
+    const text = excerpts || (typeof s?.snippet === 'string' ? s.snippet : '');
+    return { host: hostOf(s?.uri), title: typeof s?.title === 'string' ? s.title : '', excerpt: text.slice(0, 300) };
+  });
+}
+
 /**
  * Register the extraction wrapper: the chosen provider, with the count of
  * claims the model returned (before the coverage step) recorded per call.
@@ -215,6 +224,9 @@ export async function runCase(engine, caseRow, runIndex, { arm, grounding = 'par
       apiError: v.apiError === true,
       apiErrorReason: v.apiError === true ? (v.apiErrorReason ?? 'provider_error') : null,
       sourceHosts: (Array.isArray(v.sources) ? v.sources : []).map((s) => hostOf(s?.uri)).filter(Boolean),
+      // The major test's right-subject check reads each source's title and a short
+      // excerpt (STUDY_SOURCE_REFS=1). Off by default, so earlier studies' rows are unchanged.
+      ...(process.env.STUDY_SOURCE_REFS === '1' ? { sourceRefs: sourceRefs(v.sources) } : {}),
       judgeModel: v.provenance?.model ?? null,
       judgeFallback: v.provenance?.judgeFallback === true,
     });
