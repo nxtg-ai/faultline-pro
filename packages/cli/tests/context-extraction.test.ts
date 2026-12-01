@@ -136,6 +136,34 @@ describe('reference words and first-person words (code, not the model)', () => {
   });
 });
 
+// Live smoke, gold row G03: "we" inside a cjr.org URL made the coverage re-check claim first person.
+describe('a word inside a URL is not the writer\'s word', () => {
+  const G03 = "Columbia's Tow Center put [2,600 queries to eight AI search tools](https://www.cjr.org/tow_center/we-compared-eight-ai-search-engines-theyre-all-bad-at-citing-news.php) and found that they cited the wrong source.";
+
+  it('the G03 sentence is not first person (the "we" is in the link target)', () => {
+    expect(hasFirstPersonWord(G03)).toBe(false);
+  });
+
+  it('our, my, us, their, this in a markdown target, a bare URL or a www. host match neither check', () => {
+    for (const t of [
+      'Sales rose 5% [per the filing](https://example.org/our-results/my-data/us/their-report/this-year).',
+      'Sales rose 5% (https://example.org/our-results/my-data/us/their-report/this-year).',
+      'Sales rose 5% per www.our-my-us-their-this.example/report.',
+      'Sales rose 5%](https://example.org/our/my/us/their/this).',
+    ]) {
+      expect(hasFirstPersonWord(t)).toBe(false);
+      expect(hasReferenceWord(t)).toBe(false);
+    }
+  });
+
+  it('the same words in the link TEXT still match', () => {
+    expect(hasFirstPersonWord('Sales rose 5% [in our filing](https://example.org/report).')).toBe(true);
+    expect(hasFirstPersonWord('Sales rose 5% [for us](https://example.org/report).')).toBe(true);
+    expect(hasReferenceWord('Sales rose 5% [in their filing](https://example.org/report).')).toBe(true);
+    expect(hasReferenceWord('Sales rose 5% [this year](https://example.org/report).')).toBe(true);
+  });
+});
+
 describe('the own-link test', () => {
   it('a markdown link or a bare URL', () => {
     expect(holdsOwnLink('Fares rose 4%, per [the review](https://evidence.example/fares).')).toBe(true);

@@ -47,11 +47,21 @@ function wholeWords(words: readonly string[]): RegExp {
 const REFERENCE_PATTERN = wholeWords(REFERENCE_WORDS);
 const FIRST_PERSON_PATTERN = wholeWords(FIRST_PERSON_WORDS);
 
-/** True when `text` holds a word or phrase of REFERENCE_WORDS as whole words, in any case. */
+/** True when `text` holds a word or phrase of REFERENCE_WORDS as whole words, in any case, outside URLs (withoutUrls). */
 export function hasReferenceWord(text: string): boolean {
   if (typeof text !== 'string') return false;
   REFERENCE_PATTERN.lastIndex = 0;
-  return REFERENCE_PATTERN.test(text);
+  return REFERENCE_PATTERN.test(withoutUrls(text));
+}
+
+/**
+ * `text` with every URL taken out before a word check (hasReferenceWord,
+ * hasFirstPersonWord): a markdown link reads as its link text, a leftover link
+ * target "](...)" and each bare http(s):// or www. URL become a space. A word
+ * inside a URL ("/we-compared-eight-ai-search-engines") is not the writer's word.
+ */
+export function withoutUrls(text: string): string {
+  return text.replace(MARKDOWN_LINK, '$1').replace(LINK_TARGET, ' ').replace(BARE_URL, ' ');
 }
 
 /**
@@ -76,7 +86,7 @@ const NUMERAL_I_AFTER: ReadonlySet<string> = new Set([
 
 /**
  * True when `text` has a first-person word (FIRST_PERSON_WORDS, whole words,
- * any case) outside quotation marks. Not counted: "US" and "ME" written in
+ * any case) outside quotation marks and outside URLs (withoutUrls). Not counted: "US" and "ME" written in
  * capitals (the country, the state), a one-letter "i" right before or after a
  * period (an initial or abbreviation: "Polosukhin, I.", "A.I.", "i.e."), and a
  * capital "I" that is a numeral, after a word such as Phase, Type or War, or
@@ -84,7 +94,7 @@ const NUMERAL_I_AFTER: ReadonlySet<string> = new Set([
  */
 export function hasFirstPersonWord(text: string): boolean {
   if (typeof text !== 'string') return false;
-  let unquoted = text;
+  let unquoted = withoutUrls(text);
   for (const span of QUOTED_SPANS) unquoted = unquoted.replace(span, ' ');
   FIRST_PERSON_PATTERN.lastIndex = 0;
   for (const m of unquoted.matchAll(FIRST_PERSON_PATTERN)) {
@@ -158,6 +168,8 @@ export function ownLinkJudgeLine(claim: Pick<Claim, 'ownLink'>, indent: string):
 /** A markdown link ([text](url)) or a bare http(s) or www. URL. */
 const MARKDOWN_LINK = /\[([^\]\n]*)\]\(\s*[^)\s]+[^)\n]*\)/g;
 const BARE_URL = /(?<![\p{L}\p{N}_])(?:https?:\/\/|www\.)[^\s<>()]+/giu;
+/** A markdown link target with no link text before it: "](...)". */
+const LINK_TARGET = /\]\(\s*[^)\s]*[^)\n]*\)/g;
 
 /** True when `sentence` holds a markdown link or a bare URL. */
 export function holdsOwnLink(sentence: string): boolean {
