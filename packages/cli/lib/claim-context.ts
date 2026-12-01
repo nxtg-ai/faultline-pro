@@ -23,7 +23,7 @@ export type ContextField = (typeof CONTEXT_FIELDS)[number];
  * provider so the field means the same thing whichever model extracts.
  */
 export const CONTEXT_EXTRACTION_RULE = `- context: optional. Include it only when the claim depends on words elsewhere in the same paragraph for what it means. An object with any of these fields, each copied word for word from the paragraph:
-  - subject: who or what the claim is about, when the claim refers to it only by a pronoun or a short reference
+  - subject: who or what the claim is about, when the claim refers to it only by a pronoun or a short reference. This includes first person (I, we, our, us, my): copy the name of the person or organization the paragraph says is speaking
   - scope: the group, place or condition the claim is limited to
   - time: the time frame the claim applies to
   - baseline: what a comparison or change in the claim is measured against

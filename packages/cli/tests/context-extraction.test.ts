@@ -145,3 +145,12 @@ describe('a scan keeps only the context fields its paragraph holds', () => {
     for (const c of judged) expect(c).not.toHaveProperty('context');
   });
 });
+
+// 24 Nov mock session, gold row G01: a first-person claim ("agents in our fleet") had no subject set,
+// so the judge used another author's post. The rule names first person and asks for the named speaker.
+describe('context rule: first person', () => {
+  it('asks extraction to set the subject for first-person claims from the speaker the paragraph names', () => {
+    expect(CONTEXT_EXTRACTION_RULE).toMatch(/first person \(I, we, our, us, my\)/);
+    expect(CONTEXT_EXTRACTION_RULE).toContain('copy the name of the person or organization the paragraph says is speaking');
+  });
+});
