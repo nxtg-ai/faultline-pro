@@ -11,6 +11,12 @@
  *
  * Also: the Parallel search cache keys a search with context terms apart from
  * the claim text alone, and keys a search without them exactly as on main.
+ *
+ * tests/fixtures/main-scan-requests.json holds every request a whole scan sent
+ * on origin/main (extraction, searches, judges), captured from main's own engine
+ * code by scripts/lib/request-capture.mjs captureScanRequests. A paragraph whose
+ * claims have no reference word must send exactly those requests and no context
+ * call; the own-link line appears only for a claim whose sentence links its source.
  */
 // Validates: context-fields pre-registration, items 4, 5 and 6 (docs/research/2026-11-25-context-fields/PREREG.md)
 import { describe, it, expect, beforeAll, afterEach } from 'vitest';
@@ -20,11 +26,15 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import fixture from './fixtures/main-verify-requests.json';
+import scanFixture from './fixtures/main-scan-requests.json';
 
 // Module-level model constants are read at import: set them before the engine loads.
 process.env.FAULTLINE_GEMINI_MODEL = fixture.geminiModel;
 delete process.env.FAULTLINE_GEMINI_FALLBACK_MODEL;
 delete process.env.FAULTLINE_PARALLEL_MODE;
+delete process.env.FAULTLINE_GEMINI_EXTRACTION_MODEL;
+delete process.env.FAULTLINE_GEMINI_EXTRACTION_FALLBACK_MODEL;
+delete process.env.FAULTLINE_GROUNDING;
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 
@@ -157,5 +167,117 @@ describe('the Parallel search cache key is the full search query', () => {
     const withContext = await retrieveThenVerify({ id: 'c1', text, type: 'fact', importance: 3, context: { subject: 'the city transport board' } }, judge as never, 'gemini', r);
     expect(withContext.apiError).toBe(true);
     expect(existsSync(r.cacheFile(text, 'the city transport board'))).toBe(false);
+  });
+});
+
+// ── Gated context ────────────────────────────────────────────────────────────
+// tests/fixtures/main-scan-requests.json holds every request a whole scan sends on
+// origin/main (5aecfad), captured through scripts/lib/request-capture.mjs
+// captureScanRequests from main's own engine code with a transport that sends nothing.
+
+const OWN_LINK_LINE = '\n\n    This sentence cites its own source. If that source gives a different number for the same thing, the claim is contradicted, not mixed.';
+const CONTEXT_BLOCK = /\n\n {4}CONTEXT RULE:[\s\S]*?neither supports nor contradicts the claim\./;
+const NORTHWIND_P1 = 'Northwind Rail reported a record winter season across the coastal routes. Their ticket revenue rose 9% against the previous winter.';
+
+describe('a whole scan: extraction is main\'s; the context call runs only for reference words', () => {
+  it('the fixture was captured from main, on the same model, with no context call', () => {
+    expect(scanFixture.capturedFrom).toMatch(/^origin\/main [0-9a-f]{7}$/);
+    expect(scanFixture.geminiModel).toBe(fixture.geminiModel);
+    expect(scanFixture.cases.map((c) => c.name)).toEqual(['no-reference-word', 'reference-word-and-own-link']);
+    for (const c of scanFixture.cases) {
+      expect(c.extraction).toHaveLength(1);
+      expect(c.context).toEqual([]);
+      expect(c.judge.length).toBeGreaterThan(0);
+      expect(c.search).toHaveLength(c.judge.length);
+    }
+  });
+
+  it('claims with no reference word: the extraction, search and judge requests are main\'s, and no context call is made', async () => {
+    const c = scanFixture.cases[0];
+    const got = await capture.captureScanRequests(engine, c.text, c.extractionReply);
+    expect(got.extraction).toEqual(c.extraction);
+    expect(got.context).toEqual([]);
+    expect(got.search).toEqual(c.search);
+    expect(got.judge).toEqual(c.judge);
+    // The extraction request asks for no context at all.
+    expect(got.extraction[0]).not.toMatch(/context|subject:|\\"subject\\"/i);
+  });
+
+  it('a paragraph with a reference word: extraction is still main\'s; one context call for that paragraph and that claim only', async () => {
+    const c = scanFixture.cases[1];
+    const contextReply = JSON.stringify([{ id: 'c2', subject: 'Northwind Rail', baseline: 'the previous winter', time: 'in the 2025 season' }]);
+    const got = await capture.captureScanRequests(engine, c.text, c.extractionReply, { contextReply });
+    expect(got.extraction).toEqual(c.extraction);
+
+    expect(got.context).toHaveLength(1);
+    const asked = promptOf(got.context[0]);
+    expect(asked).toContain(JSON.stringify(NORTHWIND_P1));
+    expect(asked).toContain('{"id":"c2","text":"Their ticket revenue rose 9% against the previous winter."}');
+    expect(asked).not.toContain('"id":"c1"');
+    expect(asked).not.toContain('Average fares');
+
+    // Searches: every claim but c2 sends main's; c2's adds the checked subject and not the invented time.
+    const isC2 = (s: string) => s.includes('Their ticket revenue');
+    expect(got.search.filter((s) => !isC2(s))).toEqual(c.search.filter((s) => !isC2(s)));
+    const c2 = got.search.filter(isC2);
+    expect(c2).toHaveLength(1);
+    expect(bodyOf(c2[0]).objective).toContain('(context from the text it was taken from: Northwind Rail)');
+    expect(c2[0]).not.toContain('2025 season');
+
+    // Judges: with the context block and the own-link line taken out, each is main's.
+    const prompts = got.judge.map(promptOf);
+    expect(prompts.map((p) => p.replace(CONTEXT_BLOCK, '').replace(OWN_LINK_LINE, '')).sort()).toEqual(c.judge.map(promptOf).sort());
+    for (const p of prompts) {
+      expect(CONTEXT_BLOCK.test(p)).toBe(p.includes('Their ticket revenue'));
+      // The line is in the judge of every claim from the sentence with its own link, and in no other.
+      expect(p.includes(OWN_LINK_LINE)).toBe(p.includes('Average fares rose 4%'));
+    }
+    expect(prompts.filter((p) => p.includes(OWN_LINK_LINE)).length).toBeGreaterThan(0);
+    const changed = (j: string) => /Their ticket revenue|Average fares/.test(promptOf(j));
+    expect(got.judge.filter((j) => !changed(j))).toEqual(c.judge.filter((j) => !changed(j)));
+    expect(got.judge.filter((j) => !changed(j)).length).toBeGreaterThan(0);
+  });
+
+  it('an unreadable context reply gives no context: c2 then searches and is judged as on main', async () => {
+    const c = scanFixture.cases[1];
+    const got = await capture.captureScanRequests(engine, c.text, c.extractionReply, { contextReply: 'not json at all' });
+    expect(got.extraction).toEqual(c.extraction);
+    expect(got.context).toHaveLength(1);
+    expect(got.search).toEqual(c.search);
+    expect(got.judge.map((j) => promptOf(j).replace(OWN_LINK_LINE, '')).sort()).toEqual(c.judge.map(promptOf).sort());
+  });
+
+  it('a context reply with a field the paragraph does not hold, or for a claim not asked about: nothing is kept', async () => {
+    const c = scanFixture.cases[1];
+    const contextReply = JSON.stringify([{ id: 'c2', subject: 'Southwind Ferries' }, { id: 'c1', subject: 'Northwind Rail' }]);
+    const got = await capture.captureScanRequests(engine, c.text, c.extractionReply, { contextReply });
+    expect(got.search).toEqual(c.search);
+    for (const p of got.judge.map(promptOf)) expect(CONTEXT_BLOCK.test(p)).toBe(false);
+  });
+});
+
+describe('the own-link line', () => {
+  it('parallel: a claim with ownLink adds exactly the line to the judge prompt; the search is main\'s', async () => {
+    const c = fixture.cases[0];
+    const got = await capture.captureClaimRequests(engine, { ...c.claim, ownLink: true }, { grounding: 'parallel' });
+    expect(got.search).toBe(c.search);
+    const prompt = promptOf(got.judge!);
+    expect(prompt).toContain(`Claim: "${c.claim.text}"${OWN_LINK_LINE}\n\n    Retrieved sources:`);
+    expect(prompt.replace(OWN_LINK_LINE, '')).toBe(promptOf(c.judge!));
+  });
+
+  it('google: the grounded call adds exactly the line', async () => {
+    const c = fixture.cases[1];
+    const got = await capture.captureClaimRequests(engine, { ...c.claim, ownLink: true }, { grounding: 'google' });
+    const prompt = promptOf(got.judge!);
+    expect(prompt).toContain(OWN_LINK_LINE);
+    expect(prompt.replace(OWN_LINK_LINE, '')).toBe(promptOf(c.judge!));
+  });
+
+  it('ownLink false or absent: the search and judge requests are main\'s', async () => {
+    const c = fixture.cases[0];
+    const got = await capture.captureClaimRequests(engine, { ...c.claim, ownLink: false }, { grounding: 'parallel' });
+    expect(got.judge).toBe(c.judge);
+    expect(got.search).toBe(c.search);
   });
 });

@@ -9,7 +9,7 @@ import { describe, it, expect } from 'vitest';
 import {
   CONTEXT_FIELDS, checkContextFields, contextJudgeBlock, contextSearchTerms, contextShapeOf, normaliseForMatch,
 } from '../lib/claim-context';
-import { checkExtractedContext, claimParagraph, guaranteeClaimPerSentence, sentenceIndexesOfClaim, splitSentences } from '../cli/scan';
+import { addClaimContext, checkExtractedContext, claimParagraph, guaranteeClaimPerSentence, sentenceIndexesOfClaim, splitSentences } from '../cli/scan';
 import { parseExtractedClaims, ExtractionError } from '../providers/extraction-error';
 import type { Claim } from '../types';
 
@@ -221,17 +221,23 @@ describe('claim to paragraph mapping', () => {
 });
 
 describe('parseExtractedClaims and context', () => {
-  const reply = (context: unknown) => JSON.stringify([{ id: 'c1', text: 'A claim of some kind.', type: 'fact', importance: 3, context }]);
+  const TEXT = 'Their claim of some kind holds.';
+  const reply = (context: unknown) => JSON.stringify([{ id: 'c1', text: TEXT, type: 'fact', importance: 3, context }]);
+  const noContextCall = { extractContext: async () => [] };
 
-  it('keeps a well-shaped context for the paragraph check', () => {
-    expect(parseExtractedClaims(reply({ subject: 'x', time: 'y' }))[0].context).toEqual({ subject: 'x', time: 'y' });
+  it('a well-shaped context on the extraction reply is not kept: the scan removes it before the context call', async () => {
+    const claims = parseExtractedClaims(reply({ subject: 'Their claim', time: 'y' }));
+    const out = await addClaimContext(TEXT, claims, noContextCall);
+    expect(out).toHaveLength(1);
+    expect(out[0]).not.toHaveProperty('context');
   });
 
-  it('drops a malformed context without failing the extraction', () => {
+  it('a malformed context on the extraction reply never fails the extraction, and is removed', async () => {
     for (const bad of ['text', 7, null, [], { subject: 3 }, { other: 'x' }, { subject: '' }]) {
       const claims = parseExtractedClaims(reply(bad));
       expect(claims).toHaveLength(1);
-      expect(claims[0]).not.toHaveProperty('context');
+      const out = await addClaimContext(TEXT, claims, noContextCall);
+      expect(out[0]).not.toHaveProperty('context');
     }
   });
 

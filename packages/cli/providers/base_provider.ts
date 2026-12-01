@@ -44,6 +44,12 @@ export interface GroundedVerifyOptions {
    * and so does every consensus vote, which leaves this off.
    */
   claimContext?: boolean;
+  /**
+   * Put the own-link line (lib/claim-context.ts OWN_LINK_RULE) in the prompt for
+   * a claim with `ownLink`. Set by the parallel grounding mode; consensus votes
+   * leave it off. A claim without `ownLink` gets the prompt unchanged.
+   */
+  ownLinkRule?: boolean;
 }
 
 /**
@@ -56,6 +62,15 @@ export interface LLMProvider {
   readonly modelId: string;
   /** Extract atomic claims from text (and optional image). */
   extractClaims(text: string, image?: ImageInput): Promise<Claim[]>;
+  /**
+   * The context call (optional): one request for one paragraph and the claims
+   * taken from it that hold a reference word (cli/scan.ts addClaimContext).
+   * Resolves to the model's reply as parsed JSON, an array of
+   * `{ id, subject?, scope?, time?, baseline? }`; nothing in it is trusted, the
+   * scan checks every field against the paragraph. A provider without it gives
+   * no claim context.
+   */
+  extractContext?(paragraph: string, claims: ReadonlyArray<{ id: string; text: string }>): Promise<unknown>;
   /** Verify a single claim and return its status + explanation. */
   verifyClaim(claim: Claim): Promise<VerificationResult>;
   /**

@@ -90,17 +90,80 @@ async function bodyText(input, init) {
  */
 export async function loadEngine(engineRoot) {
   const mod = (rel) => import(pathToFileURL(path.join(engineRoot, 'packages', 'cli', rel)).href);
-  const [runner, parallel, registry] = await Promise.all([
+  const [runner, parallel, registry, scanModule] = await Promise.all([
     mod('cli/verify-runner.ts'),
     mod('providers/parallel_search_retriever.ts'),
     mod('providers/registry.ts'),
+    mod('cli/scan.ts'),
   ]);
   return {
     root: path.resolve(engineRoot),
     retrieveThenVerify: runner.retrieveThenVerify,
     ParallelSearchRetriever: parallel.ParallelSearchRetriever,
     getProvider: registry.getProvider,
+    scan: scanModule.scan,
   };
+}
+
+/** True for the claim extraction request (its prompt asks to "decompose" the text). */
+const isExtractionBody = (body) => body.includes('decompose it into');
+
+/**
+ * Capture every request a whole scan of `text` sends (scan() with the gemini
+ * provider), with a transport that sends nothing. The extraction request is
+ * answered with `extractionReply` (the claims, as the model's JSON text), any
+ * other Gemini request with `contextReply` when its prompt is the context call
+ * ("You are given a paragraph"), the Parallel search with the canned result,
+ * and the judge with the canned verdict. Placeholder keys are set for the run
+ * only. Returns the serialised requests, split by kind and each list sorted (the
+ * claims are verified concurrently, so the order they are sent in is not fixed).
+ *
+ * @returns {{ extraction: string[], context: string[], search: string[], judge: string[] }}
+ */
+export async function captureScanRequests(engine, text, extractionReply, { grounding = 'parallel', contextReply = '[]' } = {}) {
+  if (captureRunning) throw new Error('one capture at a time: the fetch recorder is process-wide');
+  captureRunning = true;
+  const captured = [];
+  const realFetch = globalThis.fetch;
+  const savedEnv = { GEMINI_API_KEY: process.env.GEMINI_API_KEY, PARALLEL_API_KEY: process.env.PARALLEL_API_KEY };
+  process.env.GEMINI_API_KEY = CAPTURE_KEY;
+  process.env.PARALLEL_API_KEY = CAPTURE_KEY;
+  globalThis.fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : (input?.url ?? String(input));
+    const method = String(init?.method ?? input?.method ?? 'GET').toUpperCase();
+    const body = await bodyText(input, init);
+    captured.push({ url, method, body });
+    if (isGeminiUrl(url) && isExtractionBody(body)) return geminiTextResponse(extractionReply);
+    if (isGeminiUrl(url) && body.includes('You are given a paragraph')) return geminiTextResponse(contextReply);
+    return cannedResponse(url);
+  };
+  try {
+    await engine.scan(text, 'gemini', undefined, undefined, undefined, undefined, undefined, { grounding });
+  } finally {
+    globalThis.fetch = realFetch;
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    captureRunning = false;
+  }
+  const out = { extraction: [], context: [], search: [], judge: [] };
+  for (const r of captured) {
+    const serialised = serialiseRequest(r);
+    if (isSearchUrl(r.url)) out.search.push(serialised);
+    else if (!isGeminiUrl(r.url)) throw new Error('capture saw a request to an unexpected host');
+    else if (isExtractionBody(r.body)) out.extraction.push(serialised);
+    else if (r.body.includes('You are given a paragraph')) out.context.push(serialised);
+    else out.judge.push(serialised);
+  }
+  for (const list of Object.values(out)) list.sort();
+  return out;
+}
+
+/** A Gemini reply whose text is `text`. */
+function geminiTextResponse(text) {
+  const payload = { candidates: [{ content: { role: 'model', parts: [{ text }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 0, candidatesTokenCount: 0 } };
+  return new Response(JSON.stringify(payload), { status: 200, headers: { 'Content-Type': 'application/json' } });
 }
 
 let captureRunning = false;

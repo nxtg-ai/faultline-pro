@@ -3,7 +3,6 @@ import { isOutputTruncatedError } from './output-truncation';
 import { isOutOfCreditsError } from './out-of-credits';
 import { MAX_CLAIM_ID_LENGTH } from '../lib/verdict-guard';
 import { applyCitation } from '../lib/citation';
-import { contextShapeOf } from '../lib/claim-context';
 
 /**
  * Why a claim extraction did not produce claims.
@@ -138,9 +137,6 @@ const CLAIM_TYPES: ReadonlySet<string> = new Set(['fact', 'opinion', 'interpreta
  * so the meter would commit a claim the billing summary never sees.
  * The cause names the item index and field, never claim text.
  * An optional `citation` object is sanitized by applyCitation (N-237).
- * An optional `context` object keeps only its four string fields (contextShapeOf);
- * a malformed one is dropped, never failing the extraction. Its fields are checked
- * against the claim's paragraph afterwards (checkExtractedContext in cli/scan.ts).
  */
 function validateClaim(item: unknown, index: number): Claim {
   const fail = (field: string): never => {
@@ -157,7 +153,5 @@ function validateClaim(item: unknown, index: number): Claim {
   }
   // A `citation` object makes the claim one citation claim with canonical text;
   // a malformed one is dropped rather than carried (lib/citation.ts, N-237).
-  const { context: _rawContext, ...rest } = item as Record<string, unknown>;
-  const context = contextShapeOf(_rawContext);
-  return applyCitation({ ...rest, id: claimId, text, type: type as Claim['type'], importance, ...(context ? { context } : {}) } as Claim);
+  return applyCitation({ ...(item as object), id: claimId, text, type: type as Claim['type'], importance } as Claim);
 }

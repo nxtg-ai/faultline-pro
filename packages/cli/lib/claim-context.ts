@@ -5,10 +5,13 @@ import type { Claim, ClaimContext } from '../types';
  * in its paragraph, so it is searched and judged as applying to the right
  * subject, scope, time and baseline.
  *
- * Extraction asks the model for the fields. The model's values are never
- * trusted: a field is kept only when it is an exact substring of the claim's own
- * paragraph after whitespace and quote-mark normalisation (checkContextFields).
- * A field the model invented is therefore dropped by construction.
+ * The claim extraction request is not changed. The fields come from a second,
+ * separate call (contextCallPrompt), made only for claims whose text holds a
+ * reference word (hasReferenceWord), one call per paragraph (cli/scan.ts
+ * addClaimContext). The model's values are never trusted: a field is kept only
+ * when it is an exact substring of the claim's own paragraph after whitespace
+ * and quote-mark normalisation (checkContextFields). A field the model invented
+ * is therefore dropped by construction.
  *
  * With no field set, nothing here changes a request: contextSearchTerms is '' (the
  * search runs on the claim text alone) and the judge block is an empty string.
@@ -19,26 +22,155 @@ export const CONTEXT_FIELDS = ['subject', 'scope', 'time', 'baseline'] as const;
 export type ContextField = (typeof CONTEXT_FIELDS)[number];
 
 /**
- * The extraction prompt's line for the context object, shared by every
- * provider so the field means the same thing whichever model extracts.
+ * The words that make a claim lean on its paragraph, checked by code
+ * (hasReferenceWord): pronouns, short references and first person. Only a claim
+ * whose text holds one of them goes to the context call; every other claim gets
+ * no context, so its search and judge requests are exactly as before.
  */
-export const CONTEXT_EXTRACTION_RULE = `- context: optional. Include it only when the claim depends on words elsewhere in the same paragraph for what it means. An object with any of these fields, each copied word for word from the paragraph:
-  - subject: who or what the claim is about, when the claim refers to it only by a pronoun or a short reference. This includes first person (I, we, our, us, my): copy the name of the person or organization the paragraph says is speaking
-  - scope: the group, place or condition the claim is limited to
-  - time: the time frame the claim applies to
-  - baseline: what a comparison or change in the claim is measured against
-  Leave out any field the claim's own text already states, and leave out context when the claim stands on its own.`;
+export const REFERENCE_WORDS = [
+  'their', 'its', 'it', 'they', 'them', 'this', 'these', 'those',
+  'that same day', 'the same day', 'the survey', 'the paper', 'the study', 'the report',
+  'I', 'we', 'our', 'ours', 'us', 'my', 'me',
+] as const;
 
-/** The Gemini responseSchema entry for the context object: four optional strings. */
-export const GEMINI_CONTEXT_SCHEMA = {
-  type: 'OBJECT',
-  properties: {
-    subject: { type: 'STRING' },
-    scope: { type: 'STRING' },
-    time: { type: 'STRING' },
-    baseline: { type: 'STRING' },
+/** The first-person words. A claim with one outside quotation marks is gated after the judge (hasFirstPersonWord). */
+export const FIRST_PERSON_WORDS = ['I', 'we', 'our', 'ours', 'us', 'my', 'me'] as const;
+
+const escapeRegExp = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** A whole-word, case-insensitive pattern for any of `words`; a phrase matches across any run of whitespace. */
+function wholeWords(words: readonly string[]): RegExp {
+  const alternatives = words.map((w) => escapeRegExp(w).replace(/ /g, '\\s+')).join('|');
+  return new RegExp(`(?<![\\p{L}\\p{N}_])(?:${alternatives})(?![\\p{L}\\p{N}_])`, 'giu');
+}
+
+const REFERENCE_PATTERN = wholeWords(REFERENCE_WORDS);
+const FIRST_PERSON_PATTERN = wholeWords(FIRST_PERSON_WORDS);
+
+/** True when `text` holds a word or phrase of REFERENCE_WORDS as whole words, in any case. */
+export function hasReferenceWord(text: string): boolean {
+  if (typeof text !== 'string') return false;
+  REFERENCE_PATTERN.lastIndex = 0;
+  return REFERENCE_PATTERN.test(text);
+}
+
+/**
+ * Quoted spans, removed before the first-person test: text between straight
+ * double quotes, curly double quotes, low-high quotes, guillemets and curly
+ * single quotes. Straight single quotes are not read as quotation marks, since
+ * they are also apostrophes ("we're"). An unclosed quotation mark removes nothing.
+ */
+const QUOTED_SPANS: readonly RegExp[] = [
+  /"[^"]*"/g,
+  /“[^”]*”/g,
+  /„[^“”]*[“”]/g,
+  /«[^»]*»/g,
+  /‘[^’]*’/g,
+];
+
+/** The words after which a capital I is a numeral ("Phase I", "World War I", "Type I"), not the speaker. */
+const NUMERAL_I_AFTER: ReadonlySet<string> = new Set([
+  'phase', 'type', 'class', 'stage', 'grade', 'part', 'chapter', 'volume', 'vol', 'title', 'tier', 'level',
+  'schedule', 'article', 'section', 'appendix', 'war', 'category', 'step', 'figure', 'table', 'division', 'league', 'act', 'book',
+]);
+
+/**
+ * True when `text` has a first-person word (FIRST_PERSON_WORDS, whole words,
+ * any case) outside quotation marks. Not counted: "US" and "ME" written in
+ * capitals (the country, the state), a one-letter "i" right before or after a
+ * period (an initial or abbreviation: "Polosukhin, I.", "A.I.", "i.e."), and a
+ * capital "I" that is a numeral, after a word such as Phase, Type or War, or
+ * followed by a hyphen or slash and a number ("I-95", "I/II").
+ */
+export function hasFirstPersonWord(text: string): boolean {
+  if (typeof text !== 'string') return false;
+  let unquoted = text;
+  for (const span of QUOTED_SPANS) unquoted = unquoted.replace(span, ' ');
+  FIRST_PERSON_PATTERN.lastIndex = 0;
+  for (const m of unquoted.matchAll(FIRST_PERSON_PATTERN)) {
+    const word = m[0];
+    const at = m.index ?? 0;
+    if (word === 'US' || word === 'ME') continue;
+    // A one-letter i beside a period is an initial or an abbreviation ("Polosukhin, I.", "A.I.", "i.e."), not the speaker.
+    if (word.length === 1 && (unquoted[at - 1] === '.' || unquoted[at + 1] === '.')) continue;
+    if (word === 'I') {
+      const before = /(\p{L}+)[\s.]*$/u.exec(unquoted.slice(0, at))?.[1]?.toLowerCase();
+      if (before !== undefined && NUMERAL_I_AFTER.has(before)) continue;
+      if (/^[-/–]\s*[0-9IVX]/.test(unquoted.slice(at + 1))) continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+/**
+ * The context call's rule for the four fields, shared by every provider that
+ * implements the call so a field means the same thing whichever model answers.
+ */
+export const CONTEXT_FIELD_RULE = `For each claim, copy from the paragraph, word for word, what the claim depends on elsewhere in the paragraph for what it means:
+- subject: who or what the claim is about, when the claim refers to it only by a pronoun or a short reference. This includes first person (I, we, our, ours, us, my, me): copy the name of the person or organization the paragraph says is speaking
+- scope: the group, place or condition the claim is limited to
+- time: the time frame the claim applies to
+- baseline: what a comparison or change in the claim is measured against
+Leave out any field the claim's own text already states, and any field the paragraph does not give.`;
+
+/** The Gemini responseSchema for the context call: one object per claim, its id and four optional strings. */
+export const GEMINI_CONTEXT_CALL_SCHEMA = {
+  type: 'ARRAY',
+  items: {
+    type: 'OBJECT',
+    properties: {
+      id: { type: 'STRING' },
+      subject: { type: 'STRING' },
+      scope: { type: 'STRING' },
+      time: { type: 'STRING' },
+      baseline: { type: 'STRING' },
+    },
+    required: ['id'],
   },
 } as const;
+
+/** The context call's prompt for one paragraph and the claims taken from it (ids and texts only). */
+export function contextCallPrompt(paragraph: string, claims: ReadonlyArray<{ id: string; text: string }>): string {
+  return `You are given a paragraph and claims taken from it.
+${CONTEXT_FIELD_RULE}
+
+Paragraph: ${JSON.stringify(paragraph)}
+
+Claims:
+${claims.map((c) => JSON.stringify({ id: c.id, text: c.text })).join('\n')}
+
+Return a JSON array with one object per claim: "id" (the claim's id) and any of "subject", "scope", "time", "baseline".`;
+}
+
+/**
+ * The line the judge prompt gets for a claim whose source sentence holds its
+ * own markdown link or bare URL (Claim.ownLink), each line prefixed by
+ * `indent`, after a blank line. '' for every other claim, so its prompt is
+ * byte-identical to one built without it.
+ */
+export const OWN_LINK_RULE = 'This sentence cites its own source. If that source gives a different number for the same thing, the claim is contradicted, not mixed.';
+
+export function ownLinkJudgeLine(claim: Pick<Claim, 'ownLink'>, indent: string): string {
+  return claim.ownLink === true ? `\n\n${indent}${OWN_LINK_RULE}` : '';
+}
+
+/** A markdown link ([text](url)) or a bare http(s) or www. URL. */
+const MARKDOWN_LINK = /\[([^\]\n]*)\]\(\s*[^)\s]+[^)\n]*\)/g;
+const BARE_URL = /(?<![\p{L}\p{N}_])(?:https?:\/\/|www\.)[^\s<>()]+/giu;
+
+/** True when `sentence` holds a markdown link or a bare URL. */
+export function holdsOwnLink(sentence: string): boolean {
+  if (typeof sentence !== 'string') return false;
+  MARKDOWN_LINK.lastIndex = 0;
+  BARE_URL.lastIndex = 0;
+  return MARKDOWN_LINK.test(sentence) || BARE_URL.test(sentence);
+}
+
+/** `sentence` with each markdown link read as its link text and each bare URL removed, for matching claims to it. */
+export function withoutLinks(sentence: string): string {
+  return sentence.replace(MARKDOWN_LINK, '$1').replace(BARE_URL, '');
+}
 
 const SINGLE_QUOTES = /[‘’‚‛′`´]/g;
 const DOUBLE_QUOTES = /[“”„‟″«»]/g;

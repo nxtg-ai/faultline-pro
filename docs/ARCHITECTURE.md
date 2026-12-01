@@ -15,10 +15,11 @@ interface Claim {
   type: ClaimType;     // "fact" | "opinion" | "interpretation"
   importance: number;  // 1-5 (5 = critical to argument)
   context?: { subject?: string; scope?: string; time?: string; baseline?: string };
+  ownLink?: boolean;   // set by the scan: the claim's sentence holds its own link
 }
 ```
 
-The extraction prompt enforces JSON schema output. Claims are classified by type and scored by structural importance to the argument. `context` holds what a claim depends on from elsewhere in its paragraph; each field is kept only when code finds it in that paragraph (`lib/claim-context.ts`, `checkExtractedContext` in `cli/scan.ts`), and it is passed to the search and the judge (docs/INTEGRATION.md "Context fields").
+The extraction prompt enforces JSON schema output. Claims are classified by type and scored by structural importance to the argument. `context` holds what a claim depends on from elsewhere in its paragraph. It comes from a second, separate context call made only for claims with a reference word (`addClaimContext` in `cli/scan.ts`); each field is kept only when code finds it in that paragraph (`lib/claim-context.ts`, `checkExtractedContext`), and it is passed to the search and the judge (docs/INTEGRATION.md "Context fields"). After the judge, a first-person claim reads unverified unless a source names its speaker (`firstPersonVerdict` in `lib/verdict-guard.ts`); a claim whose sentence links its own source (`ownLink`) gets one more judge line.
 
 ### 2. Filtering & Verification
 

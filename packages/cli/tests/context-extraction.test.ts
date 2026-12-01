@@ -1,57 +1,54 @@
 /**
- * Extraction asks every provider for the optional context object, and a scan
- * keeps only the fields its paragraph check passes. Claim text, coverage and
- * the verify cap are the same with context as without it. No network call is
- * made: the Gemini SDK and fetch are stubbed, and scan() runs on a registered
- * fixture provider. Fixtures are synthetic.
+ * The claim extraction request is main's for every provider (no context asked).
+ * Context comes from a second, separate call, made only for claims whose text
+ * holds a reference word, one call per paragraph; a scan keeps only the fields
+ * its paragraph check passes. The own-link mark is set by code from the
+ * claim's source sentence. Claim text, coverage and the verify cap are the same
+ * with context as without it. No network call is made: the Gemini SDK and fetch
+ * are stubbed, and scan() runs on a registered fixture provider. Fixtures are synthetic.
  */
 // Validates: context-fields pre-registration, items 1 to 3 (docs/research/2026-11-25-context-fields/PREREG.md)
 import { describe, it, expect, vi, beforeAll, afterAll, beforeEach } from 'vitest';
 import type { Claim } from '../types';
 
-const sdk = vi.hoisted(() => ({ requests: [] as any[], text: '[]' }));
+const sdk = vi.hoisted(() => ({ requests: [] as any[], text: '[]', finishReason: 'STOP' }));
 vi.mock('@google/genai', () => ({
   GoogleGenAI: class {
     models = {
       generateContent: async (req: any) => {
         sdk.requests.push(req);
-        return { text: sdk.text, candidates: [{ finishReason: 'STOP' }], usageMetadata: {} };
+        return { text: sdk.text, candidates: [{ finishReason: sdk.finishReason }], usageMetadata: {} };
       },
     };
   },
 }));
 
-import { extractClaims } from '../services/geminiService';
-import { CONTEXT_EXTRACTION_RULE, GEMINI_CONTEXT_SCHEMA } from '../lib/claim-context';
+import { extractClaims, extractClaimContext } from '../services/geminiService';
+import { CONTEXT_FIELD_RULE, GEMINI_CONTEXT_CALL_SCHEMA, REFERENCE_WORDS, hasReferenceWord, hasFirstPersonWord, holdsOwnLink } from '../lib/claim-context';
 import { createOpenAIProvider } from '../providers/openai_provider';
 import { createClaudeProvider } from '../providers/claude_provider';
 import { createPerplexityProvider } from '../providers/perplexity_provider';
 import { registerProvider } from '../providers/registry';
-import { scan, extractForFullScan } from '../cli/scan';
+import { scan, extractForFullScan, addClaimContext, markOwnLinks, CONTEXT_CALL_CONCURRENCY } from '../cli/scan';
 
-beforeEach(() => { sdk.requests = []; });
+beforeEach(() => { sdk.requests = []; sdk.finishReason = 'STOP'; });
 
-describe('the extraction request asks for context', () => {
-  it('gemini: the response schema has the context object and the prompt has the rule', async () => {
-    sdk.text = JSON.stringify([{ id: 'c1', text: 'Their spend rose 7%.', type: 'fact', importance: 3, context: { subject: 'the regional councils', other: 'x' } }]);
-    const claims = await extractClaims('The regional councils cut staff. Their spend rose 7%.', 'k');
+describe('the claim extraction request asks for no context', () => {
+  it('gemini: no context in the response schema or the prompt', async () => {
+    sdk.text = JSON.stringify([{ id: 'c1', text: 'Their spend rose 7%.', type: 'fact', importance: 3 }]);
+    await extractClaims('The regional councils cut staff. Their spend rose 7%.', 'k');
+    expect(sdk.requests).toHaveLength(1);
     const req = sdk.requests[0];
-    const item = req.config.responseSchema.items;
-    expect(item.properties.context).toEqual(GEMINI_CONTEXT_SCHEMA);
-    expect(item.required).toEqual(['id', 'text', 'type', 'importance']);
-    expect(req.contents.parts[0].text).toContain(CONTEXT_EXTRACTION_RULE);
-    // The provider returns the shape-checked object; the paragraph check runs in the scan.
-    expect(claims[0].context).toEqual({ subject: 'the regional councils' });
-    expect(claims[0].text).toBe('Their spend rose 7%.');
+    expect(Object.keys(req.config.responseSchema.items.properties)).toEqual(['id', 'text', 'type', 'importance', 'citation']);
+    expect(req.contents.parts[0].text).not.toMatch(/context|subject:/);
   });
 
-  it('openai, claude and perplexity: the prompt has the same rule', async () => {
-    const reply = '{"claims":[]}';
+  it('openai, claude and perplexity: no context in the prompt', async () => {
     const fetchMock = vi.fn(async (url: string) => ({
       ok: true, status: 200, statusText: 'OK',
       json: async () => (String(url).includes('anthropic')
         ? { content: [{ type: 'text', text: '[]' }], usage: {} }
-        : { choices: [{ message: { content: reply } }], usage: {} }),
+        : { choices: [{ message: { content: '{"claims":[]}' } }], usage: {} }),
     }));
     vi.stubGlobal('fetch', fetchMock);
     try {
@@ -66,13 +63,105 @@ describe('the extraction request asks for context', () => {
       const body = JSON.parse((call as any)[1].body);
       const content = body.messages[0].content;
       const text = typeof content === 'string' ? content : content.find((c: any) => typeof c.text === 'string').text;
-      expect(text).toContain(CONTEXT_EXTRACTION_RULE);
+      expect(text).not.toMatch(/context|subject:/);
     }
   });
 });
 
-describe('a scan keeps only the context fields its paragraph holds', () => {
-  const P1 = 'The Lakeside water board published its annual report in March.';
+describe('the context call (gemini)', () => {
+  const PARA = 'The regional councils cut staff in 2024. Their spend rose 7% against the prior year.';
+
+  it('one request with the paragraph and only the claims given, the context schema and the field rule', async () => {
+    sdk.text = JSON.stringify([{ id: 'c2', subject: 'The regional councils' }]);
+    const reply = await extractClaimContext(PARA, [{ id: 'c2', text: 'Their spend rose 7% against the prior year.' }], 'k');
+    expect(reply).toEqual([{ id: 'c2', subject: 'The regional councils' }]);
+    expect(sdk.requests).toHaveLength(1);
+    const req = sdk.requests[0];
+    expect(req.config.responseSchema).toEqual(GEMINI_CONTEXT_CALL_SCHEMA);
+    const prompt: string = req.contents.parts[0].text;
+    expect(prompt).toContain(CONTEXT_FIELD_RULE);
+    expect(prompt).toContain(JSON.stringify(PARA));
+    expect(prompt).toContain('{"id":"c2","text":"Their spend rose 7% against the prior year."}');
+    expect(prompt).not.toContain('decompose');
+  });
+
+  it('a truncated reply throws; an empty reply is no fields; no claims means no call', async () => {
+    sdk.text = '[{"id":"c2"';
+    sdk.finishReason = 'MAX_TOKENS';
+    await expect(extractClaimContext(PARA, [{ id: 'c2', text: 'Their spend rose.' }], 'k')).rejects.toThrow(/cut off/);
+    sdk.finishReason = 'STOP';
+    sdk.text = '';
+    expect(await extractClaimContext(PARA, [{ id: 'c2', text: 'Their spend rose.' }], 'k')).toEqual([]);
+    sdk.requests = [];
+    expect(await extractClaimContext(PARA, [], 'k')).toEqual([]);
+    expect(sdk.requests).toHaveLength(0);
+  });
+});
+
+describe('reference words and first-person words (code, not the model)', () => {
+  it('the fixed reference list, matched as whole words in any case', () => {
+    expect(REFERENCE_WORDS).toEqual(['their', 'its', 'it', 'they', 'them', 'this', 'these', 'those', 'that same day', 'the same day', 'the survey', 'the paper', 'the study', 'the report', 'I', 'we', 'our', 'ours', 'us', 'my', 'me']);
+    for (const t of ['Their spend rose.', 'It rose 5%.', 'Sales fell THAT  SAME DAY.', 'The Survey found 40%.', 'I founded the firm.', 'Revenue at ours grew.', 'It\'s up 3%.']) {
+      expect(hasReferenceWord(t)).toBe(true);
+    }
+    for (const t of ['The harbour bridge opened in 1932.', 'Item counts rose.', 'Theirs is a myth.', 'Mean usage fell.', 'Meteor showers peak in August.', 'A surveyor found 40%.']) {
+      expect(hasReferenceWord(t)).toBe(false);
+    }
+  });
+
+  it('first person: whole words outside quotation marks', () => {
+    for (const t of ['We cut costs by 30%.', 'Agents in our fleet run daily.', 'I wrote 40 papers.', 'They hired me in 2019.', 'Revenue for us doubled.', 'We’re the largest supplier.', 'He said "fine" and we left.']) {
+      expect(hasFirstPersonWord(t)).toBe(true);
+    }
+    for (const t of [
+      'The CEO said "I will resign" in March.',
+      'The memo read “we failed” twice.',
+      'The banner read ‘our best year’ in 2023.',
+      'The harbour bridge opened in 1932.',
+      'US exports rose 4% in 2024.',
+      'The ME/CFS cohort grew.',
+      'The Phase I trial enrolled 300 patients.',
+      'World War I ended in 1918.',
+      'Traffic on I-95 fell 8%.',
+      'The fee applies to renewals, i.e. annual plans.',
+      'A.I. spending rose 40% in 2025.',
+      'The work "Attention" by Vaswani, A., Polosukhin, I. (2017) exists as cited.',
+      'The paper by Polosukhin, I. appeared in 2017.',
+    ]) {
+      expect(hasFirstPersonWord(t)).toBe(false);
+    }
+    // An unclosed quotation mark removes nothing; a straight single quote is not a quotation mark.
+    expect(hasFirstPersonWord('The CEO said "I will resign in March.')).toBe(true);
+    expect(hasFirstPersonWord("The memo read 'we failed' twice.")).toBe(true);
+  });
+});
+
+describe('the own-link test', () => {
+  it('a markdown link or a bare URL', () => {
+    expect(holdsOwnLink('Fares rose 4%, per [the review](https://evidence.example/fares).')).toBe(true);
+    expect(holdsOwnLink('Fares rose 4% (https://evidence.example/fares).')).toBe(true);
+    expect(holdsOwnLink('Fares rose 4% (see www.evidence.example/fares).')).toBe(true);
+    expect(holdsOwnLink('Fares rose 4% according to the review.')).toBe(false);
+    expect(holdsOwnLink('Fares rose [4%] (in 2025).')).toBe(false);
+  });
+
+  it('marks the claims mapped to the sentence with its own link, and only those; a model-set mark is not trusted', () => {
+    const text = 'Average fares rose 4% in 2025, according to [the fare review](https://evidence.example/fares). Station upgrades finished on schedule across the network. Ridership grew 6% (https://evidence.example/riders).';
+    const claims: Claim[] = [
+      { id: 'c1', text: 'Average fares rose 4% in 2025.', type: 'fact', importance: 3 },
+      { id: 'c2', text: 'Station upgrades finished on schedule across the network.', type: 'fact', importance: 3 },
+      { id: 'c3', text: 'Ridership grew 6%.', type: 'fact', importance: 3 },
+      { id: 'c4', text: 'A rewritten claim that matches no sentence.', type: 'fact', importance: 3 },
+    ];
+    const marked = markOwnLinks(text, claims);
+    expect(marked.map((c) => c.ownLink === true)).toEqual([true, false, true, false]);
+    expect(marked[1]).toBe(claims[1]);
+    expect(markOwnLinks('No links anywhere in this text at all.', claims)).toBe(claims);
+  });
+});
+
+describe('a scan asks for context only for claims with a reference word', () => {
+  const P1 = 'The Lakeside water board published an annual report in March.';
   const P2 = 'Their repair backlog fell by a third compared with the year before. Leak reports also dropped across the northern district.';
   const TEXT = `${P1}\n\n${P2}`;
   const base: Claim[] = [
@@ -80,14 +169,14 @@ describe('a scan keeps only the context fields its paragraph holds', () => {
     { id: 'c2', text: 'Their repair backlog fell by a third compared with the year before.', type: 'fact', importance: 4 },
     { id: 'c3', text: 'Leak reports also dropped across the northern district.', type: 'fact', importance: 3 },
   ];
-  const withContext: Claim[] = [
-    base[0],
-    // subject is only in paragraph 1: dropped. baseline is in paragraph 2: kept.
-    { ...base[1], context: { subject: 'The Lakeside water board', baseline: 'the year before' } },
-    // invented: dropped.
-    { ...base[2], context: { time: 'in the first quarter' } },
-  ];
   let extracted: Claim[] = base;
+  // subject is only in paragraph 1: dropped. baseline is in paragraph 2: kept. c3 was not asked about.
+  let contextReply: unknown = [
+    { id: 'c2', subject: 'The Lakeside water board', baseline: 'the year before' },
+    { id: 'c3', time: 'in the first quarter' },
+  ];
+  let contextError: Error | null = null;
+  const contextCalls: Array<{ paragraph: string; claims: Array<{ id: string; text: string }> }> = [];
   const judged: Claim[] = [];
   let savedKey: string | undefined;
 
@@ -98,16 +187,30 @@ describe('a scan keeps only the context fields its paragraph holds', () => {
       name: 'Context fixture',
       modelId: 'fixture-v1',
       extractClaims: async (): Promise<Claim[]> => extracted.map((c) => ({ ...c })),
+      extractContext: async (paragraph: string, claims: Array<{ id: string; text: string }>) => {
+        contextCalls.push({ paragraph, claims: claims.map((c) => ({ ...c })) });
+        if (contextError) throw contextError;
+        return contextReply;
+      },
       verifyClaim: async (c: Claim) => { judged.push(c); return { claimId: c.id, status: 'supported', explanation: 'ok', sources: [] }; },
       generateCritiqueAndPrompt: async () => ({ critique: '', improvedPrompt: '' }),
     }) as never);
   });
   afterAll(() => { if (savedKey === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = savedKey; });
-  beforeEach(() => { judged.length = 0; });
+  beforeEach(() => {
+    judged.length = 0;
+    contextCalls.length = 0;
+    contextError = null;
+    extracted = base;
+    contextReply = [
+      { id: 'c2', subject: 'The Lakeside water board', baseline: 'the year before' },
+      { id: 'c3', time: 'in the first quarter' },
+    ];
+  });
 
-  it('scan(): checked context reaches the claims and the verify call; text is unchanged', async () => {
-    extracted = withContext;
+  it('scan(): one context call, for paragraph 2 and c2 only; checked context reaches the claim and the verify call', async () => {
     const r = await scan(TEXT, 'context-fixture');
+    expect(contextCalls).toEqual([{ paragraph: P2, claims: [{ id: 'c2', text: base[1].text }] }]);
     const byId = Object.fromEntries(r.claims.map((c) => [c.id, c]));
     expect(byId.c2.context).toEqual({ baseline: 'the year before' });
     expect(byId.c3).not.toHaveProperty('context');
@@ -116,41 +219,89 @@ describe('a scan keeps only the context fields its paragraph holds', () => {
     expect(judged.find((c) => c.id === 'c2')?.context).toEqual({ baseline: 'the year before' });
   });
 
+  it('a context or own-link mark on the extraction reply is removed, never trusted', async () => {
+    extracted = [base[0], base[1], { ...base[2], context: { subject: 'The Lakeside water board' }, ownLink: true }];
+    const r = await scan(TEXT, 'context-fixture');
+    const c3 = r.claims.find((c) => c.id === 'c3')!;
+    expect(c3).not.toHaveProperty('context');
+    expect(c3).not.toHaveProperty('ownLink');
+  });
+
+  it('no claim with a reference word: no context call, and no claim carries context', async () => {
+    const text = `${P1}\n\nLeak reports also dropped across the northern district.`;
+    extracted = [base[0], base[2]];
+    const r = await scan(text, 'context-fixture');
+    expect(contextCalls).toHaveLength(0);
+    for (const c of r.claims) expect(c).not.toHaveProperty('context');
+    for (const c of judged) expect(c).not.toHaveProperty('context');
+  });
+
+  it('a failed or malformed context call: the scan goes on and no claim carries context', async () => {
+    contextError = new Error('provider 503');
+    const failed = await scan(TEXT, 'context-fixture');
+    expect(contextCalls).toHaveLength(1);
+    for (const c of failed.claims) expect(c).not.toHaveProperty('context');
+    contextError = null;
+    for (const reply of [{ id: 'c2', baseline: 'the year before' }, 'text', null, [{ id: 'c2', baseline: 'the year before' }, { id: 'c2', baseline: 'the year before' }]]) {
+      contextReply = reply;
+      const r = await scan(TEXT, 'context-fixture');
+      for (const c of r.claims) expect(c).not.toHaveProperty('context');
+    }
+  });
+
+  it('one context call per paragraph, at most CONTEXT_CALL_CONCURRENCY at once', async () => {
+    const paragraphs = Array.from({ length: 9 }, (_, i) => `Their output rose ${i + 1}0% against the year before in region ${i + 1}.`);
+    const claims: Claim[] = paragraphs.map((p, i) => ({ id: `c${i + 1}`, text: p, type: 'fact', importance: 3 }));
+    let inFlight = 0;
+    let peak = 0;
+    const asked: string[] = [];
+    const out = await addClaimContext(paragraphs.join('\n\n'), claims, {
+      extractContext: async (paragraph: string, cs: ReadonlyArray<{ id: string }>) => {
+        inFlight += 1; peak = Math.max(peak, inFlight); asked.push(paragraph);
+        await new Promise((r) => setTimeout(r, 5));
+        inFlight -= 1;
+        return [{ id: cs[0].id, baseline: 'the year before' }];
+      },
+    });
+    expect(asked.sort()).toEqual([...paragraphs].sort());
+    expect(peak).toBe(CONTEXT_CALL_CONCURRENCY);
+    for (const c of out) expect(c.context).toEqual({ baseline: 'the year before' });
+  });
+
+  it('a provider without the context call gives no context and makes no call', async () => {
+    const out = await addClaimContext(TEXT, base.map((c) => ({ ...c, context: { baseline: 'the year before' } })), {});
+    for (const c of out) expect(c).not.toHaveProperty('context');
+  });
+
   it('claims, coverage and the verify cap are the same with context as without it', async () => {
-    extracted = base;
+    contextReply = [];
     const plain = await scan(TEXT, 'context-fixture', undefined, undefined, undefined, undefined, undefined, { verifyCap: 2 });
-    extracted = withContext;
+    contextReply = [{ id: 'c2', baseline: 'the year before' }];
     const ctx = await scan(TEXT, 'context-fixture', undefined, undefined, undefined, undefined, undefined, { verifyCap: 2 });
+    expect(ctx.claims.find((c) => c.id === 'c2')?.context).toEqual({ baseline: 'the year before' });
     const strip = (cs: Claim[]) => cs.map(({ context: _c, ...rest }) => rest);
     expect(strip(ctx.claims)).toEqual(plain.claims);
     expect(Object.keys(ctx.verifications)).toEqual(Object.keys(plain.verifications));
     expect(ctx.verification).toEqual(plain.verification);
   });
 
-  it('extractForFullScan(): the same check, and the same units', async () => {
-    extracted = withContext;
+  it('extractForFullScan(): the same call and check, and the same units', async () => {
     const est = await extractForFullScan(TEXT, 'context-fixture');
+    expect(contextCalls).toHaveLength(1);
     expect(est.claims.find((c) => c.id === 'c2')?.context).toEqual({ baseline: 'the year before' });
     expect(est.claims.find((c) => c.id === 'c3')).not.toHaveProperty('context');
-    extracted = base;
+    contextReply = [];
     const plain = await extractForFullScan(TEXT, 'context-fixture');
     expect(est.units).toBe(plain.units);
     expect(est.factClaims).toBe(plain.factClaims);
   });
-
-  it('a scan whose extraction returns no context sends claims with no context field', async () => {
-    extracted = base;
-    const r = await scan(TEXT, 'context-fixture');
-    for (const c of r.claims) expect(c).not.toHaveProperty('context');
-    for (const c of judged) expect(c).not.toHaveProperty('context');
-  });
 });
 
 // 24 Nov mock session, gold row G01: a first-person claim ("agents in our fleet") had no subject set,
-// so the judge used another author's post. The rule names first person and asks for the named speaker.
+// so the judge used another author's post. The context call's rule names first person and asks for the named speaker.
 describe('context rule: first person', () => {
-  it('asks extraction to set the subject for first-person claims from the speaker the paragraph names', () => {
-    expect(CONTEXT_EXTRACTION_RULE).toMatch(/first person \(I, we, our, us, my\)/);
-    expect(CONTEXT_EXTRACTION_RULE).toContain('copy the name of the person or organization the paragraph says is speaking');
+  it('asks the context call to set the subject for first-person claims from the speaker the paragraph names', () => {
+    expect(CONTEXT_FIELD_RULE).toMatch(/first person \(I, we, our, ours, us, my, me\)/);
+    expect(CONTEXT_FIELD_RULE).toContain('copy the name of the person or organization the paragraph says is speaking');
   });
 });

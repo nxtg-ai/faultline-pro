@@ -42,8 +42,8 @@ import type { Claim, VerificationResult } from '../types';
 
 const claim = (id: string, text: string, importance = 3): Claim => ({ id, text, type: 'fact', importance });
 
-const HOURS = 'We allow refunds for all customers travelling within 90 hours.';
-const DAYS = 'We allow refunds for all customers travelling within 90 days.';
+const HOURS = 'The airline allows refunds for all customers travelling within 90 hours.';
+const DAYS = 'The airline allows refunds for all customers travelling within 90 days.';
 const FIRST = 'Example Air operates flights.';
 
 describe('a sentence is covered only by a claim that holds all of it', () => {
@@ -188,8 +188,8 @@ describe('end to end through scan() and the full-scan estimate', () => {
     // Eight extracted facts that each begin like their sentence but change it: one unit,
     // and eight re-checks that must not make it two.
     const pairs = Array.from({ length: 8 }, (_, i) => [
-      `We allow refunds for all customers travelling within ${i + 1}0 hours.`,
-      `We allow refunds for all customers travelling within ${i + 1}0 days.`,
+      `The airline allows refunds for all customers travelling within ${i + 1}0 hours.`,
+      `The airline allows refunds for all customers travelling within ${i + 1}0 days.`,
     ]);
     sdk.extracted = pairs.map(([, said], i) => ({ id: `c${i + 1}`, text: said, type: 'fact', importance: 3 }));
     const est = await extractForFullScan(pairs.map(([written]) => written).join(' '), 'gemini');

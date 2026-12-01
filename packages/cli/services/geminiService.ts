@@ -11,7 +11,7 @@ import { isGeminiTruncated, OutputTruncatedError } from '../providers/output-tru
 import type { RetrievalOutcome } from '../providers/base_provider';
 import { RetrievalError } from '../providers/retrieval-error';
 import { abstainWithoutSource, notCheckableVerdict } from '../lib/verdict-guard';
-import { CONTEXT_EXTRACTION_RULE, GEMINI_CONTEXT_SCHEMA, contextJudgeBlock } from '../lib/claim-context';
+import { GEMINI_CONTEXT_CALL_SCHEMA, contextCallPrompt, contextJudgeBlock, ownLinkJudgeLine } from '../lib/claim-context';
 
 const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
 
@@ -225,7 +225,6 @@ export const extractClaims = async (text: string, apiKey: string, image?: { data
     - type: one of "fact" (verifiable), "opinion" (subjective), "interpretation" (inference)
     - importance: integer 1-5 (5 being critical to the argument's integrity)
     - citation: only for a cited work, the citation object described in the CITATIONS RULE
-    ${CONTEXT_EXTRACTION_RULE}
   `;
 
   const parts: any[] = [{ text: prompt }];
@@ -253,7 +252,6 @@ export const extractClaims = async (text: string, apiKey: string, image?: { data
               type: { type: 'STRING' },
               importance: { type: 'INTEGER' },
               citation: GEMINI_CITATION_SCHEMA,
-              context: GEMINI_CONTEXT_SCHEMA,
             },
             required: ["id", "text", "type", "importance"]
           }
@@ -273,6 +271,37 @@ export const extractClaims = async (text: string, apiKey: string, image?: { data
   return parseExtractedClaims(cleanJson(response.text));
 };
 
+/**
+ * The context call: one small request for one paragraph and the claims taken
+ * from it that hold a reference word (cli/scan.ts addClaimContext). Separate
+ * from extractClaims, whose request it never changes. Same model, retry and
+ * fallback as extraction, usage recorded as extraction. Resolves to the parsed
+ * reply (untrusted: the scan checks every field against the paragraph); throws
+ * on a failed call, a truncated reply or an unreadable one, and the scan then
+ * gives those claims no context.
+ */
+export const extractClaimContext = async (
+  paragraph: string,
+  claims: ReadonlyArray<{ id: string; text: string }>,
+  apiKey: string,
+): Promise<unknown> => {
+  if (!apiKey || !paragraph || claims.length === 0) return [];
+  const ai = getClient(apiKey);
+  const { response, model } = await callExtraction(ai, (m) => ({
+    model: m,
+    contents: { parts: [{ text: contextCallPrompt(paragraph, claims) }] },
+    config: {
+      ...geminiCeilingConfig('extract'),
+      responseMimeType: 'application/json',
+      responseSchema: GEMINI_CONTEXT_CALL_SCHEMA,
+    },
+  }));
+  recordGeminiUsage(response, false, 'extraction', model);
+  if (isGeminiTruncated(response)) throw new OutputTruncatedError('gemini', 'extract');
+  if (!response.text?.trim()) return [];
+  return JSON.parse(cleanJson(response.text));
+};
+
 export const verifyClaim = async (claim: Claim, apiKey: string): Promise<VerificationResult> => {
   if (!apiKey) throw new Error("API Key required");
 
@@ -280,7 +309,7 @@ export const verifyClaim = async (claim: Claim, apiKey: string): Promise<Verific
     You are a structural engineer for information integrity.
     Stress-test this claim using the provided Google Search tool.
 
-    Claim: "${claim.text}"${contextJudgeBlock(claim, '    ', true)}
+    Claim: "${claim.text}"${contextJudgeBlock(claim, '    ', true)}${ownLinkJudgeLine(claim, '    ')}
 
     1. Search for evidence.
     2. Determine if the claim holds up ("supported"), fails ("contradicted"), or is inconclusive ("mixed").
@@ -595,7 +624,7 @@ export const verifyClaimGrounded = async (
   claim: Claim,
   sources: Array<{ title: string; uri: string; snippet?: string }>,
   apiKey: string,
-  opts: { withExcerpts?: boolean; sourcesRule?: boolean; rateLimitFallback?: boolean; claimContext?: boolean } = {},
+  opts: { withExcerpts?: boolean; sourcesRule?: boolean; rateLimitFallback?: boolean; claimContext?: boolean; ownLinkRule?: boolean } = {},
 ): Promise<VerificationResult> => {
   if (!apiKey) throw new Error('API Key required');
 
@@ -611,7 +640,7 @@ export const verifyClaimGrounded = async (
     Stress-test this claim using ONLY the retrieved sources below. Do not perform
     your own search; judge against the shared evidence set.
 
-    Claim: "${claim.text}"${opts.claimContext === true ? contextJudgeBlock(claim, '    ') : ''}
+    Claim: "${claim.text}"${opts.claimContext === true ? contextJudgeBlock(claim, '    ') : ''}${opts.ownLinkRule === true ? ownLinkJudgeLine(claim, '    ') : ''}
 
     Retrieved sources:
     ${sourceBlock}

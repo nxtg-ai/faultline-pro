@@ -9,7 +9,8 @@ import type { Claim, VerificationResult, AnalysisState, RetrievalStatus } from '
 import { generateComplianceReport, type ComplianceReport } from '../compliance/report_generator.js';
 import { calculateRisk } from '../lib/overall-risk.js';
 import { citationSpans, isInsideReferences } from '../lib/citation.js';
-import { checkContextFields } from '../lib/claim-context.js';
+import { checkContextFields, contextShapeOf, hasReferenceWord, holdsOwnLink, withoutLinks } from '../lib/claim-context.js';
+import type { LLMProvider } from '../providers/base_provider.js';
 import { runAllRules, runRules, type Finding } from '../rules/index.js';
 import { isExtractionError, type ExtractionErrorReason } from '../providers/extraction-error.js';
 import {
@@ -463,6 +464,106 @@ export function checkExtractedContext(text: string, claims: Claim[]): Claim[] {
   });
 }
 
+/** How many context calls (addClaimContext, one per paragraph) may run at once. */
+export const CONTEXT_CALL_CONCURRENCY = 4;
+
+/** The claim without the fields only the scan's own code may set (context, ownLink). */
+function withoutEngineFields(claim: Claim): Claim {
+  if (!('context' in claim) && !('ownLink' in claim)) return claim;
+  const { context: _context, ownLink: _ownLink, ...rest } = claim;
+  return rest;
+}
+
+/**
+ * Claim context from the second, separate context call. The claim extraction
+ * request is not changed; this runs after it, on its claims:
+ * 1. Any `context` or `ownLink` a model put on a claim is removed: only this
+ *    step and markOwnLinks set them.
+ * 2. A claim whose text holds no reference word (lib/claim-context.ts
+ *    hasReferenceWord) gets no context. Nor does one whose paragraph cannot be
+ *    told (claimParagraph).
+ * 3. The rest are grouped by paragraph, and each paragraph is one call to the
+ *    extraction provider's `extractContext` with the paragraph and those claims'
+ *    ids and texts. A provider without it makes no call.
+ * 4. Each reply entry is matched to its claim by id, shape-checked
+ *    (contextShapeOf), then checked against the claim's paragraph
+ *    (checkExtractedContext): a field that is not an exact substring of it is dropped.
+ * A failed, truncated or unreadable context call gives that paragraph's claims
+ * no context; the scan goes on. Claim text, ids and order are unchanged.
+ */
+export async function addClaimContext(
+  text: string,
+  claims: Claim[],
+  provider: Pick<LLMProvider, 'extractContext'>,
+): Promise<Claim[]> {
+  const clean = claims.map(withoutEngineFields);
+  if (typeof provider.extractContext !== 'function') return clean;
+  const groups = new Map<string, number[]>();
+  clean.forEach((claim, i) => {
+    if (!hasReferenceWord(claim.text)) return;
+    const paragraph = claimParagraph(text, claim.text);
+    if (paragraph === undefined) return;
+    const group = groups.get(paragraph);
+    if (group) group.push(i);
+    else groups.set(paragraph, [i]);
+  });
+  if (groups.size === 0) return clean;
+
+  const found = new Map<number, unknown>();
+  const pending = [...groups];
+  const ask = async ([paragraph, indexes]: [string, number[]]): Promise<void> => {
+    let reply: unknown;
+    try {
+      reply = await provider.extractContext!(paragraph, indexes.map((i) => ({ id: clean[i].id, text: clean[i].text })));
+    } catch {
+      return; // no context for this paragraph's claims; they are searched and judged as without it
+    }
+    if (!Array.isArray(reply)) return;
+    for (const i of indexes) {
+      // An id the reply gives twice, or two claims sharing an id, is ambiguous: no context.
+      if (indexes.filter((j) => clean[j].id === clean[i].id).length !== 1) continue;
+      const entries = reply.filter((e) => e && typeof e === 'object' && (e as { id?: unknown }).id === clean[i].id);
+      if (entries.length === 1) found.set(i, entries[0]);
+    }
+  };
+  // At most CONTEXT_CALL_CONCURRENCY context calls in flight at once.
+  const worker = async (): Promise<void> => {
+    for (let next = pending.shift(); next !== undefined; next = pending.shift()) await ask(next);
+  };
+  await Promise.all(Array.from({ length: Math.min(CONTEXT_CALL_CONCURRENCY, pending.length) }, worker));
+
+  const withRaw = clean.map((claim, i) => {
+    const shaped = found.has(i) ? contextShapeOf(found.get(i)) : undefined;
+    return shaped ? { ...claim, context: shaped } : claim;
+  });
+  return checkExtractedContext(text, withRaw);
+}
+
+/**
+ * Mark each claim whose source sentence holds its own markdown link or bare URL
+ * (`ownLink: true`). A claim's sentences are found by sentenceIndexesOfClaim on
+ * the input's sentences with each link read as its link text, so a claim that
+ * leaves the URL out still maps to its sentence. A claim that maps to no
+ * sentence is not marked. No other claim changes.
+ */
+export function markOwnLinks(text: string, claims: Claim[]): Claim[] {
+  const sentences = splitSentences(text);
+  const linked = sentences.map(holdsOwnLink);
+  if (!linked.some(Boolean)) return claims;
+  const readable = sentences.map(withoutLinks);
+  return claims.map((claim) => (sentenceIndexesOfClaim(readable, claim.text).some((i) => linked[i]) ? { ...claim, ownLink: true } : claim));
+}
+
+/**
+ * The claims of a scan from the extraction reply: sentence coverage
+ * (guaranteeClaimPerSentence), then claim context (addClaimContext), then the
+ * own-link mark (markOwnLinks).
+ */
+async function claimsFromExtraction(text: string, extracted: Claim[], provider: Pick<LLMProvider, 'extractContext'>): Promise<Claim[]> {
+  const covered = guaranteeClaimPerSentence(text, extracted);
+  return markOwnLinks(text, await addClaimContext(text, covered, provider));
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
@@ -502,8 +603,7 @@ export async function scan(
   const { extractionProvider, verifier } = resolveScanProviders(providerName, pipelineConfig, { grounding: options?.grounding });
 
   onProgress?.('Extracting claims...');
-  const rawClaims = checkExtractedContext(text, await extractionProvider.extractClaims(text));
-  const claims = guaranteeClaimPerSentence(text, rawClaims);
+  const claims = await claimsFromExtraction(text, await extractionProvider.extractClaims(text), extractionProvider);
 
   if (options?.mode === 'full') {
     return runFullVerification(claims, verifier, {
@@ -544,7 +644,8 @@ export async function scan(
 
 /**
  * Extract the claims a full scan would check and price it, without verifying.
- * Makes one extraction call and no verify or grounding call.
+ * Makes one extraction call, plus one context call per paragraph that has a
+ * claim with a reference word (addClaimContext), and no verify or grounding call.
  *
  * @example
  *   const est = await extractForFullScan(text, 'gemini');
@@ -559,7 +660,7 @@ export async function extractForFullScan(
   pipelineConfig?: PipelineConfig,
 ): Promise<FullScanEstimate> {
   const extractionProvider = resolveExtractionProvider(providerName, pipelineConfig);
-  const claims = guaranteeClaimPerSentence(text, checkExtractedContext(text, await extractionProvider.extractClaims(text)));
+  const claims = await claimsFromExtraction(text, await extractionProvider.extractClaims(text), extractionProvider);
   const { facts, notCheckable } = partitionForFullScan(claims);
   return {
     claims,

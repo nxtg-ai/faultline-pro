@@ -298,7 +298,7 @@ describe('context-fields-study.mjs', () => {
     expect(log.join('\n')).not.toContain('secret-gemini-value-123');
   });
 
-  it('the study path itself: Gemini extraction with context, the Parallel search through the cache, the Gemini judge (fetch stubbed)', async () => {
+  it('the study path itself: Gemini extraction, the context call, the Parallel search through the cache, the Gemini judge (fetch stubbed)', async () => {
     const cacheDir = mkdtempSync(path.join(tmpdir(), 'ctx-study-cache-'));
     const saved = { g: process.env.GEMINI_API_KEY, p: process.env.PARALLEL_API_KEY, c: process.env.FAULTLINE_RETRIEVAL_CACHE_DIR, m: process.env.FAULTLINE_PARALLEL_MODE };
     process.env.GEMINI_API_KEY = 'dummy-gemini';
@@ -307,10 +307,12 @@ describe('context-fields-study.mjs', () => {
     delete process.env.FAULTLINE_PARALLEL_MODE;
     const extraction = JSON.stringify([
       { id: 'c1', text: 'The coastal councils cut their maintenance budgets.', type: 'fact', importance: 3 },
-      // subject is in the paragraph and kept; time is in the claim text (kept, not searched); scope is invented (dropped).
-      { id: 'c2', text: CASE.sentence, type: 'fact', importance: 4, context: { subject: 'The coastal councils', time: 'in 2025', scope: 'among inland towns' } },
+      // A context on the extraction reply is never kept: only the context call sets it.
+      { id: 'c2', text: CASE.sentence, type: 'fact', importance: 4, context: { scope: 'coastal' } },
       { id: 'c3', text: 'Residents noticed more potholes.', type: 'fact', importance: 2 },
     ]);
+    // The context call: subject is in the paragraph and kept; time is in the claim text (kept, not searched); scope is invented (dropped).
+    const contextReply = JSON.stringify([{ id: 'c2', subject: 'The coastal councils', time: 'in 2025', scope: 'among inland towns' }]);
     const seen: Array<{ url: string; body: string }> = [];
     const realFetch = globalThis.fetch;
     const json = (payload: unknown) => new Response(JSON.stringify(payload), { status: 200, headers: { 'Content-Type': 'application/json' } });
@@ -319,7 +321,9 @@ describe('context-fields-study.mjs', () => {
       const body = typeof init?.body === 'string' ? init.body : '';
       seen.push({ url, body });
       if (url.startsWith('https://api.parallel.ai/')) return json({ search_id: 's', results: [{ url: 'https://councils.example/budget', title: 'Budget', excerpts: ['Road repair spend fell 12% in 2025.'] }] });
-      const text = body.includes('decompose') ? extraction : '{"status":"supported","sourcesAddressClaim":true,"explanation":"ok"}';
+      const text = body.includes('decompose') ? extraction
+        : body.includes('You are given a paragraph') ? contextReply
+          : '{"status":"supported","sourcesAddressClaim":true,"explanation":"ok"}';
       return json({ candidates: [{ content: { role: 'model', parts: [{ text }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1 } });
     }) as typeof fetch;
     try {
@@ -339,7 +343,14 @@ describe('context-fields-study.mjs', () => {
       const search = JSON.parse(parallel[0].body);
       expect(search.objective).toContain('(context from the text it was taken from: The coastal councils)');
       expect(search.search_queries[search.search_queries.length - 1]).toBe('coastal councils');
-      const judge = seen.filter((r) => !r.url.startsWith('https://api.parallel.ai/') && !r.body.includes('decompose'));
+      // One context call for the one paragraph, asking about the two claims with "their"; c3 has no reference word.
+      const contextCalls = seen.filter((r) => r.body.includes('You are given a paragraph'));
+      expect(contextCalls).toHaveLength(1);
+      const asked = JSON.parse(contextCalls[0].body).contents[0].parts[0].text as string;
+      expect(asked).toContain('"id":"c1"');
+      expect(asked).toContain('"id":"c2"');
+      expect(asked).not.toContain('"id":"c3"');
+      const judge = seen.filter((r) => !r.url.startsWith('https://api.parallel.ai/') && !r.body.includes('decompose') && !r.body.includes('You are given a paragraph'));
       expect(judge).toHaveLength(1);
       const prompt = JSON.parse(judge[0].body).contents[0].parts[0].text as string;
       expect(prompt).toContain('CONTEXT RULE');

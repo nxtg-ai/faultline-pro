@@ -20,7 +20,7 @@ import type { GroundingMode } from './grounding.js';
 import { consensusVerify, type NamedProvider } from '../consensus/consensus_engine.js';
 import { classifyApiError } from '../providers/extraction-error.js';
 import { OUT_OF_CREDITS_VERIFY_MESSAGE } from '../services/verify-error.js';
-import { abstainWithoutSource, guardVerdict, isNotCheckable, referenceNotFoundVerdict } from '../lib/verdict-guard.js';
+import { abstainWithoutSource, firstPersonVerdict, guardVerdict, isNotCheckable, referenceNotFoundVerdict } from '../lib/verdict-guard.js';
 import { attachEvidence, type EvidenceOptions } from '../evidence/passage.js';
 import { attachIndependentEvidence, type IndependentEvidenceOptions } from '../evidence/independent.js';
 import { checkCitationDoi, DOI_RETRIEVER, resolveDoiCheck, type DoiCheckOptions } from '../evidence/doi.js';
@@ -571,7 +571,9 @@ function notCheckedResult(claim: Claim, explanation: string, reason: Verificatio
  * A claim with context fields (Claim.context) is searched with the context
  * terms its text lacks (contextSearchTerms) and judged with the context
  * block in the prompt (`claimContext`). A claim without them is searched and
- * judged exactly as before.
+ * judged exactly as before. A claim with `ownLink` (its source sentence holds
+ * its own link) is judged with the own-link line (`ownLinkRule`); any other
+ * claim's judge request is unchanged.
  */
 export async function retrieveThenVerify(
   claim: Claim,
@@ -601,7 +603,9 @@ export async function retrieveThenVerify(
   try {
     // claimContext only for a claim with context, so a claim without it is judged exactly as before.
     const withContext = contextEntries(claim).length > 0 ? { claimContext: true } : {};
-    judged = await provider.verifyClaimGrounded(claim, sources, { withExcerpts: true, sourcesRule: true, rateLimitFallback: true, ...withContext });
+    // ownLinkRule only for a claim whose source sentence holds its own link, likewise.
+    const withOwnLink = claim.ownLink === true ? { ownLinkRule: true } : {};
+    judged = await provider.verifyClaimGrounded(claim, sources, { withExcerpts: true, sourcesRule: true, rateLimitFallback: true, ...withContext, ...withOwnLink });
   } catch (err) {
     return notCheckedResult(claim, sanitizeVerifyError(err), classifyApiError(err));
   }
@@ -709,8 +713,10 @@ export async function runVerification(
       // The raw provider result is shape-checked first (guardVerdict): any malformed source
       // entry makes the whole result a provider error. Only a well-formed verdict then has
       // its unopenable sources dropped, and is reported as unverified when none remain
-      // (abstainWithoutSource), before anything reads or bills it.
-      const checked = abstainWithoutSource(guardVerdict(await verifyOneClaim(claims[i], verifier, flagExhaustedRetries, doi), claims[i].id));
+      // (abstainWithoutSource), before anything reads or bills it. A first-person
+      // claim then reads unverified unless a source names its speaker (firstPersonVerdict),
+      // on every verify path (grounded, sources, consensus, DOI).
+      const checked = firstPersonVerdict(claims[i], abstainWithoutSource(guardVerdict(await verifyOneClaim(claims[i], verifier, flagExhaustedRetries, doi), claims[i].id)));
       // A DOI verdict's sources are registry records, not pages: no passage fetch and no second search runs on it.
       const fromDoi = checked.provenance?.retriever === DOI_RETRIEVER;
       const withSources = options.evidence && !fromDoi ? await attachEvidence(checked, claims[i].text, options.evidence) : checked;

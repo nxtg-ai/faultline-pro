@@ -25,12 +25,22 @@ export interface Claim {
   /**
    * What the claim depends on from elsewhere in its paragraph: who or what it is
    * about, the group or place it is limited to, its time frame, and the baseline
-   * of a comparison. Returned by extraction and kept only after a code check that
-   * each field is an exact substring of the claim's own paragraph (lib/claim-context.ts).
-   * When set, the search query and the judge prompt carry it; when absent, both
-   * are exactly as before. The claim text itself is never rewritten.
+   * of a comparison. Set only on a claim whose text holds a reference word
+   * (lib/claim-context.ts REFERENCE_WORDS), from a second, separate context call,
+   * and kept only after a code check that each field is an exact substring of the
+   * claim's own paragraph. When set, the search query and the judge prompt carry
+   * it; when absent, both are exactly as before. The claim text itself is never
+   * rewritten. A first-person claim is reported unverified unless a source names
+   * its `subject` (verdict-guard.ts firstPersonVerdict).
    */
   context?: ClaimContext;
+  /**
+   * Set by the scan, never by a model: the input sentence this claim was taken
+   * from holds its own markdown link or bare URL. The judge prompt then says a
+   * different number in that source contradicts the claim. Absent otherwise,
+   * and the judge request is exactly as before.
+   */
+  ownLink?: boolean;
   // P-08b NOTE (TQ-003): Add `dependencies?: string[]` — array of claim IDs that this
   // claim logically depends on being true. Required for true weakest-chain traversal and
   // full claim-graph visualization. Deferred from Kaggle branch to avoid complicating

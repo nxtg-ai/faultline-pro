@@ -1,6 +1,6 @@
 import type { Claim, VerificationResult, Source } from '../types';
 import type { LLMProvider, ImageInput, CritiqueResult, ProviderFactory, GroundedVerifyOptions, RetrievalOutcome, StatusRetriever } from './base_provider';
-import { extractClaims, verifyClaim, verifyClaimGrounded, retrieveSources, retrieveSourcesWithStatus, generateCritiqueAndPrompt, GEMINI_MODEL } from '../services/geminiService';
+import { extractClaims, extractClaimContext, verifyClaim, verifyClaimGrounded, retrieveSources, retrieveSourcesWithStatus, generateCritiqueAndPrompt, GEMINI_MODEL } from '../services/geminiService';
 
 /**
  * Gemini provider — wraps the existing geminiService.ts functions
@@ -21,6 +21,10 @@ class GeminiProvider implements LLMProvider {
 
   async extractClaims(text: string, image?: ImageInput): Promise<Claim[]> {
     return extractClaims(text, this.apiKey, image);
+  }
+
+  async extractContext(paragraph: string, claims: ReadonlyArray<{ id: string; text: string }>): Promise<unknown> {
+    return extractClaimContext(paragraph, claims, this.apiKey);
   }
 
   async verifyClaim(claim: Claim): Promise<VerificationResult> {

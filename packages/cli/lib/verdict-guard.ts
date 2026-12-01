@@ -9,6 +9,7 @@
  * 1.18.11.3).
  */
 import type { ClaimStatus, ProviderVote, VerificationResult } from '../types.js';
+import { hasFirstPersonWord, normaliseForMatch } from './claim-context.js';
 
 /** The only statuses a completed verdict may carry. `loading` and `skipped` are UI states, never verdicts. */
 export const VERDICT_STATUSES = ['supported', 'contradicted', 'mixed', 'unverified'] as const;
@@ -397,6 +398,63 @@ export function notCheckableVerdict<T extends VerificationResult>(result: T): T 
   if (settled) return result;
   const out: T = { ...withoutGroundedResponse(result), status: 'unverified', explanation: NOT_CHECKABLE_EXPLANATION, sources: [], notCheckable: true };
   delete (out as { noSourceAbstain?: boolean }).noSourceAbstain;
+  return out;
+}
+
+/** The explanation a first-person claim carries when no source names its speaker. */
+export const FIRST_PERSON_NO_SPEAKER_SOURCE_EXPLANATION =
+  'First-person claim: no source names the speaker, so the sources may be about someone else.';
+
+/** The explanation a first-person claim carries when the text does not name its speaker. */
+export const FIRST_PERSON_NO_SPEAKER_EXPLANATION =
+  'First-person claim: the text does not name the speaker, so no source can be tied to them.';
+
+/** True when a source's title, excerpts or snippet holds `name` (whitespace and quote marks normalised, any case). */
+function sourceNames(source: unknown, name: string): boolean {
+  if (!source || typeof source !== 'object') return false;
+  const s = source as { title?: unknown; excerpts?: unknown; snippet?: unknown };
+  const texts: unknown[] = [s.title, s.snippet, ...(Array.isArray(s.excerpts) ? s.excerpts : [])];
+  return texts.some((t) => typeof t === 'string' && normaliseForMatch(t).toLowerCase().includes(name));
+}
+
+/**
+ * The first-person gate, applied after the judge on every verify path (the
+ * verify runner, right after abstainWithoutSource). For a claim whose text has
+ * a first-person word outside quotation marks (lib/claim-context.ts
+ * hasFirstPersonWord):
+ * - a supported, contradicted or mixed verdict stands only when at least one of
+ *   its sources' title, excerpts or snippet contains the claim's context
+ *   `subject` (the speaker's name; any case). With no subject, or no such
+ *   source, it becomes `unverified` with a first-person explanation; its sources
+ *   and other fields are kept;
+ * - a not-checkable result becomes plain `unverified` with that explanation:
+ *   the `notCheckable` flag is removed, so the claim reads unverified rather
+ *   than "adds no risk".
+ * Anything else is returned as given: an API error (never checked) keeps its
+ * reason, an `unverified` verdict stays as it is, and a citation claim
+ * (`claim.citation`, its text built from the work's title and authors) is not gated. `unverified` is never
+ * billable (isBillableVerdict), and abstainWithoutSource leaves the result
+ * unchanged, so stores that re-apply it on read serve the same result.
+ */
+export function firstPersonVerdict<T extends VerificationResult>(
+  claim: { text: string; context?: { subject?: unknown }; citation?: unknown },
+  result: T,
+): T {
+  if (!result || typeof result !== 'object' || result.apiError === true) return result;
+  // A citation claim's text is built from the work's fields (title, authors), not said by a speaker.
+  if (!claim || claim.citation || !hasFirstPersonWord(claim.text)) return result;
+  const notCheckable = isNotCheckable(result);
+  if (!notCheckable && !BILLABLE_STATUSES.has(result.status as string)) return result;
+  const subject = typeof claim.context?.subject === 'string' ? normaliseForMatch(claim.context.subject).toLowerCase() : '';
+  if (!notCheckable && subject !== '' && Array.isArray(result.sources) && result.sources.some((s) => sourceNames(s, subject))) {
+    return result;
+  }
+  const out: T = {
+    ...result,
+    status: 'unverified',
+    explanation: subject === '' ? FIRST_PERSON_NO_SPEAKER_EXPLANATION : FIRST_PERSON_NO_SPEAKER_SOURCE_EXPLANATION,
+  };
+  delete (out as { notCheckable?: boolean }).notCheckable;
   return out;
 }
 
