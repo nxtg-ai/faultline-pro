@@ -9,7 +9,7 @@ import type { Claim, VerificationResult, AnalysisState, RetrievalStatus } from '
 import { generateComplianceReport, type ComplianceReport } from '../compliance/report_generator.js';
 import { calculateRisk } from '../lib/overall-risk.js';
 import { citationSpans, isInsideReferences } from '../lib/citation.js';
-import { checkContextFields, contextShapeOf, hasFirstPersonWord, hasReferenceWord, holdsOwnLink, withoutLinks } from '../lib/claim-context.js';
+import { checkContextFields, contextShapeOf, hasFirstPersonWord, hasReferenceWord, holdsOwnLink, withoutLinks, withoutUrls } from '../lib/claim-context.js';
 import type { LLMProvider } from '../providers/base_provider.js';
 import { runAllRules, runRules, type Finding } from '../rules/index.js';
 import { isExtractionError, type ExtractionErrorReason } from '../providers/extraction-error.js';
@@ -404,6 +404,95 @@ export function sentenceIndexesOfClaim(sentences: string[], claimText: string): 
   return out;
 }
 
+/** Words left out of contentWords: function words, and the speaker referents that stand in for a first-person pronoun. */
+const CONTENT_STOPWORDS: ReadonlySet<string> = new Set([
+  'the', 'and', 'but', 'for', 'nor', 'yet', 'with', 'from', 'into', 'onto', 'than', 'then', 'that', 'this', 'these', 'those',
+  'are', 'was', 'were', 'been', 'being', 'has', 'have', 'had', 'its', 'our', 'ours', 'their', 'theirs', 'they', 'them',
+  'his', 'her', 'hers', 'she', 'him', 'you', 'your', 'who', 'whom', 'which', 'what', 'when', 'where', 'will', 'would',
+  'can', 'could', 'should', 'also', 'not', 'there', 'here', 'such', 'about', 'very',
+  'author', 'writer', 'speaker',
+  // Two-letter function words: dropped like every short lowercase token, also when capitalised at a sentence start.
+  'an', 'as', 'at', 'be', 'by', 'do', 'he', 'if', 'in', 'is', 'it', 'me', 'my', 'no', 'of', 'on', 'or', 'so', 'to', 'up', 'us', 'we',
+]);
+
+/** One content-word token: its normalised form, and whether it is a capitalised name (see contentTokens). */
+interface ContentToken { word: string; name: boolean }
+
+/**
+ * The content-word tokens of `text`: URLs taken out (withoutUrls), split into
+ * runs of letters and digits, lowercased; kept are every number, every token
+ * that starts with a capital letter and has 2 or more characters (a name such as
+ * "Bo"; `name: true`), and every other token of 3 or more characters, none of
+ * them in CONTENT_STOPWORDS; a trailing "s" is stripped from a token longer than
+ * 3 characters ("agents" -> "agent", "works" -> "work"), so a plural or a
+ * third-person verb matches its base form.
+ */
+function contentTokens(text: string): ContentToken[] {
+  const out: ContentToken[] = [];
+  if (typeof text !== 'string') return out;
+  for (const raw of withoutUrls(text).match(/[\p{L}\p{N}]+/gu) ?? []) {
+    const token = raw.toLowerCase();
+    const isNumber = /^\d+$/.test(token);
+    const name = !isNumber && /^\p{Lu}/u.test(raw) && raw.length >= 2;
+    if (!isNumber && ((!name && token.length < 3) || CONTENT_STOPWORDS.has(token))) continue;
+    out.push({ word: !isNumber && token.length > 3 && token.endsWith('s') ? token.slice(0, -1) : token, name });
+  }
+  return out;
+}
+
+/** The content words of `text` (contentTokens), for matching a rewritten claim to its sentence (sentenceIndexesOfClaimWithFallback). */
+export function contentWords(text: string): Set<string> {
+  return new Set(contentTokens(text).map((t) => t.word));
+}
+
+/** The share of a claim's content words a sentence must hold for the fallback match. */
+export const CONTENT_OVERLAP_MIN = 0.6;
+/** The fewest shared content words for the fallback match. */
+export const CONTENT_SHARED_MIN = 3;
+
+/**
+ * sentenceIndexesOfClaim, with a fallback for a claim the model rewrote in its
+ * first words ("I work alongside ..." -> "The author works alongside ..."), which
+ * the opening-characters test cannot match. Only when sentenceIndexesOfClaim finds
+ * no sentence: the claim's content words (contentWords) are compared with each
+ * sentence's, overlap = shared / the claim's content words, and the claim maps to
+ * the one sentence with the highest overlap only when overlap >= 0.6
+ * (CONTENT_OVERLAP_MIN) AND at least 3 words are shared (CONTENT_SHARED_MIN). Two
+ * sentences tied for the highest overlap map to none; so does a claim with no
+ * content words, and a claim holding a capitalised name (contentTokens) that
+ * the best sentence lacks ("Bo shipped ..." never maps to "I shipped ...").
+ * Used by markFirstPersonSources and markSourceSentences only.
+ */
+export function sentenceIndexesOfClaimWithFallback(sentences: string[], claimText: string): number[] {
+  const direct = sentenceIndexesOfClaim(sentences, claimText);
+  if (direct.length > 0) return direct;
+  const claimWords = contentWords(claimText);
+  if (claimWords.size === 0) return [];
+  let best = -1;
+  let bestOverlap = -1;
+  let bestShared = 0;
+  let tied = false;
+  sentences.forEach((sentence, i) => {
+    const words = contentWords(sentence);
+    let shared = 0;
+    for (const w of claimWords) if (words.has(w)) shared++;
+    const overlap = shared / claimWords.size;
+    if (overlap > bestOverlap) {
+      best = i;
+      bestOverlap = overlap;
+      bestShared = shared;
+      tied = false;
+    } else if (overlap === bestOverlap) {
+      tied = true;
+    }
+  });
+  if (best < 0 || tied || bestOverlap < CONTENT_OVERLAP_MIN || bestShared < CONTENT_SHARED_MIN) return [];
+  // A name in the claim the sentence does not hold means the claim is about someone else.
+  const bestWords = contentWords(sentences[best]);
+  if (contentTokens(claimText).some((t) => t.name && !bestWords.has(t.word))) return [];
+  return [best];
+}
+
 /** The input's paragraphs (split on blank lines), with where each starts and ends in the text. */
 function paragraphSpans(text: string): Array<{ start: number; end: number; text: string }> {
   const spans: Array<{ start: number; end: number; text: string }> = [];
@@ -557,17 +646,19 @@ export function markOwnLinks(text: string, claims: Claim[]): Claim[] {
 /**
  * Mark each claim whose source sentence speaks in the first person
  * (lib/claim-context.ts hasFirstPersonWord, URLs ignored), matched to its
- * sentence by sentenceIndexesOfClaim as markOwnLinks does. The first-person gate
+ * sentence by sentenceIndexesOfClaimWithFallback (the opening-characters test,
+ * then the content-word fallback). The first-person gate
  * (lib/verdict-guard.ts firstPersonVerdict) reads this mark as well as the claim
- * text, so a model that rewrites "our fleet" as "the fleet" does not take the
- * claim out of the gate. A claim matched to no sentence gets no mark. Requests
+ * text, so a model that rewrites "our fleet" as "the fleet", or "I work" as "The
+ * author works", does not take the claim out of the gate. A claim matched to no
+ * sentence gets no mark. Requests
  * are unchanged; only the verdict after the judge is affected.
  */
 export function markFirstPersonSources(text: string, claims: Claim[]): Claim[] {
   const sentences = splitSentences(text);
   const firstPerson = sentences.map((s) => hasFirstPersonWord(s));
   if (!firstPerson.some(Boolean)) return claims;
-  return claims.map((claim) => (sentenceIndexesOfClaim(sentences, claim.text).some((i) => firstPerson[i]) ? { ...claim, firstPersonSource: true } : claim));
+  return claims.map((claim) => (sentenceIndexesOfClaimWithFallback(sentences, claim.text).some((i) => firstPerson[i]) ? { ...claim, firstPersonSource: true } : claim));
 }
 
 /**
@@ -583,7 +674,7 @@ async function claimsFromExtraction(text: string, extracted: Claim[], provider: 
 
 /**
  * Record, for each claim, the input sentence(s) it was extracted from (matched by
- * sentenceIndexesOfClaim) with the sentences next to each, for the self-copy guard
+ * sentenceIndexesOfClaimWithFallback) with the sentences next to each, for the self-copy guard
  * (lib/self-copy.ts). Set by code only. A claim matched to no sentence gets none,
  * so no source can be called a copy for it.
  */
@@ -599,7 +690,7 @@ export function publicClaims(claims: Claim[]): Claim[] {
 export function markSourceSentences(text: string, claims: Claim[]): Claim[] {
   const sentences = splitSentences(text);
   return claims.map((claim) => {
-    const idx = sentenceIndexesOfClaim(sentences, claim.text);
+    const idx = sentenceIndexesOfClaimWithFallback(sentences, claim.text);
     if (idx.length === 0) return claim;
     const sourceSentences = idx.map((i) => ({
       sentence: sentences[i],

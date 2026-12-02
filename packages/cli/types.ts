@@ -45,7 +45,9 @@ export interface Claim {
    * Set by code (scan.ts markFirstPersonSources), never by a model: the input
    * sentence this claim was extracted from speaks in the first person. The
    * first-person gate reads it as well as the claim text, so a claim the model
-   * rewrote into the third person ("our fleet" -> "the fleet") is still gated.
+   * rewrote into the third person ("our fleet" -> "the fleet", "I work" -> "The
+   * author works") is still gated. The sentence is found by
+   * sentenceIndexesOfClaimWithFallback (content-word fallback included).
    */
   firstPersonSource?: boolean;
   /**
