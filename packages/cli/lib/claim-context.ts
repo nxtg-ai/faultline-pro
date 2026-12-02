@@ -333,3 +333,33 @@ export function contextJudgeBlock(claim: Pick<Claim, 'text' | 'context'>, indent
   if (terms !== '') lines.push(`When you search, include: ${terms}`);
   return `\n\n${lines.map((line) => `${indent}${line}`).join('\n')}`;
 }
+
+/** Words left out of contentWords: function words, and the speaker referents that stand in for a first-person pronoun. */
+const CONTENT_STOPWORDS: ReadonlySet<string> = new Set([
+  'the', 'and', 'but', 'for', 'nor', 'yet', 'with', 'from', 'into', 'onto', 'than', 'then', 'that', 'this', 'these', 'those',
+  'are', 'was', 'were', 'been', 'being', 'has', 'have', 'had', 'its', 'our', 'ours', 'their', 'theirs', 'they', 'them',
+  'his', 'her', 'hers', 'she', 'him', 'you', 'your', 'who', 'whom', 'which', 'what', 'when', 'where', 'will', 'would',
+  'can', 'could', 'should', 'also', 'not', 'there', 'here', 'such', 'about', 'very',
+  'author', 'writer', 'speaker',
+]);
+
+/**
+ * The content words of `text`, for matching a rewritten claim to its sentence
+ * (cli/scan.ts sentenceIndexesOfClaimWithFallback) and for choosing the
+ * sentences of a long search excerpt (providers/parallel_search_retriever.ts
+ * claimAwareSnippet): URLs taken out (withoutUrls), lowercased,
+ * split into runs of letters and digits; kept are every number and every other
+ * token of 3 or more characters that is not in CONTENT_STOPWORDS; a trailing "s"
+ * is stripped from a token longer than 3 characters ("agents" -> "agent",
+ * "works" -> "work"), so a plural or a third-person verb matches its base form.
+ */
+export function contentWords(text: string): Set<string> {
+  const out = new Set<string>();
+  if (typeof text !== 'string') return out;
+  for (const token of withoutUrls(text).toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []) {
+    const isNumber = /^\d+$/.test(token);
+    if (!isNumber && (token.length < 3 || CONTENT_STOPWORDS.has(token))) continue;
+    out.add(!isNumber && token.length > 3 && token.endsWith('s') ? token.slice(0, -1) : token);
+  }
+  return out;
+}

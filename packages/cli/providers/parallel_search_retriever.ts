@@ -4,6 +4,7 @@ import { recordUsage } from '../lib/usage-sink';
 import { RetrievalError } from './retrieval-error';
 import { outOfCreditsTag, readErrorBody } from './out-of-credits';
 import { CALL_CEILINGS } from './call-ceilings';
+import { contentWords } from '../lib/claim-context';
 
 /**
  * ParallelSearchRetriever: sources for a claim from Parallel's Search API.
@@ -166,7 +167,7 @@ export class ParallelSearchRetriever implements StatusRetriever {
     if (!this.apiKey) throw new RetrievalError('provider_error', new Error('no Parallel API key for the source search'));
     try {
       const payload = await this.callAPI(claimText, contextTerms);
-      const sources = parseParallelResults(payload);
+      const sources = parseParallelResults(payload, PARALLEL_SEARCH_CEILING.maxResults, claimText);
       if (sources.length === 0) throw new RetrievalError('provider_error', new Error('Parallel search returned no usable result'));
       return sources;
     } catch (err) {
@@ -275,8 +276,14 @@ function classifyParallelError(err: unknown): RetrievalOutcome {
  * returned, and the excerpts joined as the snippet the grounded judge reads.
  * A result without an http(s) url is not a source the reader can open and is
  * dropped; duplicates by url are dropped.
+ *
+ * The snippet is at most maxCharsPerResult characters. Parallel can return a
+ * longer excerpt than asked for; then, when `claimText` is given, the snippet is
+ * the claim's sentences of it (claimAwareSnippet), otherwise its head. Under the
+ * cap, or with no claim text, the snippet is the joined excerpts or their head,
+ * as before. `excerpts` is always the full list as returned.
  */
-export function parseParallelResults(payload: ParallelPayload, maxResults = PARALLEL_SEARCH_CEILING.maxResults): Source[] {
+export function parseParallelResults(payload: ParallelPayload, maxResults = PARALLEL_SEARCH_CEILING.maxResults, claimText?: string): Source[] {
   const results = Array.isArray(payload?.results) ? (payload.results as ParallelResult[]) : [];
   const sources: Source[] = [];
   const seen = new Set<string>();
@@ -289,9 +296,12 @@ export function parseParallelResults(payload: ParallelPayload, maxResults = PARA
       ? r.excerpts.filter((e): e is string => typeof e === 'string' && e.trim().length > 0).map((e) => e.trim())
       : [];
     const joined = excerpts.join(' … ');
-    const snippet = joined.length > PARALLEL_SEARCH_CEILING.maxCharsPerResult
+    const selected = joined.length > PARALLEL_SEARCH_CEILING.maxCharsPerResult && typeof claimText === 'string'
+      ? claimAwareSnippet(excerpts, claimText, PARALLEL_SEARCH_CEILING.maxCharsPerResult)
+      : null;
+    const snippet = selected ?? (joined.length > PARALLEL_SEARCH_CEILING.maxCharsPerResult
       ? `${joined.slice(0, PARALLEL_SEARCH_CEILING.maxCharsPerResult - 1)}…`
-      : joined;
+      : joined);
     const publishDate = typeof r.publish_date === 'string' && r.publish_date.trim().length > 0 ? r.publish_date.trim() : undefined;
     sources.push({
       title,
@@ -302,4 +312,104 @@ export function parseParallelResults(payload: ParallelPayload, maxResults = PARA
     if (sources.length >= maxResults) break;
   }
   return sources;
+}
+
+/** One sentence of an excerpt: which excerpt, and where it starts and ends in it. */
+interface ExcerptSentence { excerpt: number; start: number; end: number }
+
+/** The sentences of each excerpt, in page order: split after . ! or ? followed by whitespace. */
+function excerptSentences(excerpts: string[]): ExcerptSentence[] {
+  const out: ExcerptSentence[] = [];
+  excerpts.forEach((text, excerpt) => {
+    const boundary = /(?<=[.!?])\s+/g;
+    let start = 0;
+    for (let m = boundary.exec(text); m !== null; m = boundary.exec(text)) {
+      if (m.index > start) out.push({ excerpt, start, end: m.index });
+      start = m.index + m[0].length;
+    }
+    if (start < text.length) out.push({ excerpt, start, end: text.length });
+  });
+  return out;
+}
+
+/**
+ * The chosen sentences as text, in page order: a run of consecutive sentences of
+ * one excerpt is its own text from the excerpt; runs are joined by ' … '.
+ */
+function renderSentences(excerpts: string[], sentences: ExcerptSentence[], chosen: Set<number>): string {
+  const runs: string[] = [];
+  let runStart = -1;
+  const order = [...chosen].sort((a, b) => a - b);
+  order.forEach((i, k) => {
+    if (runStart < 0) runStart = i;
+    const next = order[k + 1];
+    if (next === i + 1 && sentences[next].excerpt === sentences[i].excerpt) return;
+    const first = sentences[runStart];
+    runs.push(excerpts[first.excerpt].slice(first.start, sentences[i].end));
+    runStart = -1;
+  });
+  return runs.join(' … ');
+}
+
+/**
+ * The snippet of an excerpt longer than `cap`, chosen for the claim (emma-soul
+ * al:59d70d414731d231): Parallel can return far more excerpt text than asked
+ * for, and the judge reads only the snippet, so a head cut can drop the one
+ * passage about the claim.
+ *
+ * - Each sentence is scored by the claim's topic words it holds: the claim's
+ *   content words (lib/claim-context.ts contentWords) without numbers. A
+ *   sentence that only shares a number ("94% uptime") scores 0 and is never
+ *   chosen for its score.
+ * - Sentences scoring 1 or more are taken by score, highest first; equal scores
+ *   go to the one holding more of the claim's numbers, then the earlier one.
+ *   Each comes with the sentence before and after it; when that group does not
+ *   fit, the sentence alone; when that does not fit either, it is skipped.
+ * - A topic sentence is never dropped for holding a different figure from the
+ *   claim's: numbers only order equal scores, so the judge sees contradicting
+ *   figures too.
+ * - Budget left is filled with sentences from the head, in order, up to the
+ *   first that does not fit.
+ * - The result is in page order, runs joined by ' … ', at most `cap` characters.
+ *
+ * Null (the caller keeps the head cut) when the claim has no topic word, no
+ * sentence scores, or no scoring sentence fits.
+ */
+export function claimAwareSnippet(excerpts: string[], claimText: string, cap: number): string | null {
+  const claimWords = contentWords(claimText);
+  const topic = new Set([...claimWords].filter((w) => !/^\d+$/.test(w)));
+  const numbers = new Set([...claimWords].filter((w) => /^\d+$/.test(w)));
+  if (topic.size === 0) return null;
+  const sentences = excerptSentences(excerpts);
+  const scored = sentences.map((s, i) => {
+    const words = contentWords(excerpts[s.excerpt].slice(s.start, s.end));
+    let score = 0;
+    let shared = 0;
+    for (const w of words) {
+      if (topic.has(w)) score += 1;
+      else if (numbers.has(w)) shared += 1;
+    }
+    return { i, score, shared };
+  }).filter((s) => s.score > 0);
+  scored.sort((a, b) => b.score - a.score || b.shared - a.shared || a.i - b.i);
+
+  const chosen = new Set<number>();
+  const fits = (extra: number[]): boolean => {
+    const trial = new Set([...chosen, ...extra]);
+    return renderSentences(excerpts, sentences, trial).length <= cap;
+  };
+  const take = (extra: number[]): void => { for (const i of extra) chosen.add(i); };
+  for (const { i } of scored) {
+    if (chosen.has(i)) continue;
+    const group = [i - 1, i, i + 1].filter((j) => j >= 0 && j < sentences.length);
+    if (fits(group)) take(group);
+    else if (fits([i])) take([i]);
+  }
+  if (chosen.size === 0) return null;
+  for (let i = 0; i < sentences.length; i++) {
+    if (chosen.has(i)) continue;
+    if (!fits([i])) break;
+    chosen.add(i);
+  }
+  return renderSentences(excerpts, sentences, chosen);
 }

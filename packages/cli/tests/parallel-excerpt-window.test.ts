@@ -1,0 +1,164 @@
+/**
+ * A Parallel excerpt longer than the cap we ask for (seen: about 6,000 characters
+ * against 1,500): the snippet the judge reads is chosen for the claim, not cut
+ * at the head, so a passage past character 1,500 still reaches the judge
+ * (emma-soul al:59d70d414731d231). Synthetic pages on example.com only.
+ */
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import {
+  ParallelSearchRetriever, parseParallelResults, claimAwareSnippet, PARALLEL_SEARCH_CEILING,
+} from '../providers/parallel_search_retriever';
+import { groundedSourceLine } from '../services/geminiService';
+
+const CAP = PARALLEL_SEARCH_CEILING.maxCharsPerResult;
+const mockFetch = vi.fn();
+
+function json(body: unknown): Response {
+  return new Response(JSON.stringify(body), { status: 200, statusText: 'OK', headers: { 'content-type': 'application/json' } });
+}
+
+/** Sentences that share no topic word with any claim below. */
+const FILLER = [
+  'The mountain trail winds past a quiet river and several old stone bridges.',
+  'Visitors often stop at the lookout to watch the evening light over the valley.',
+  'A small museum near the station keeps maps drawn by early surveyors.',
+  'Weather on the ridge changes quickly, so walkers carry warm layers.',
+];
+
+/** Filler text of at least `chars` characters, whole sentences, deterministic. */
+function filler(chars: number, offset = 0): string {
+  const out: string[] = [];
+  let n = 0;
+  for (let i = offset; n < chars; i++) {
+    const s = FILLER[i % FILLER.length];
+    out.push(s);
+    n += s.length + 1;
+  }
+  return out.join(' ');
+}
+
+/** The snippet as it was before the change: the joined excerpts, or their head and an ellipsis. */
+function oldHead(excerpts: string[]): string {
+  const joined = excerpts.join(' … ');
+  return joined.length > CAP ? `${joined.slice(0, CAP - 1)}…` : joined;
+}
+
+const PREV = "This wasn't growth at just a handful of companies.";
+const TARGET = '94% of companies that bought AI in 2025 increased their AI spend in 2026.';
+const NEXT = 'Budgets for new tooling rose in the same period.';
+
+async function retrieveOne(claim: string, excerpts: string[]) {
+  mockFetch.mockResolvedValueOnce(json({ search_id: 's', results: [{ url: 'https://example.com/blog/buyers', title: 'Buyers', excerpts }] }));
+  const sources = await new ParallelSearchRetriever('k').retrieve(claim);
+  expect(sources).toHaveLength(1);
+  return sources[0];
+}
+
+beforeEach(() => {
+  mockFetch.mockReset();
+  vi.stubGlobal('fetch', mockFetch);
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe('an over-cap excerpt: the snippet is chosen for the claim', () => {
+  it('(i) G05 shape: the 94% sentence at about char 2,000 reaches the snippet with its neighbours', async () => {
+    const before = filler(1950);
+    const page = `${before} ${PREV} ${TARGET} ${NEXT} ${filler(3900, 1)}`;
+    expect(page.length).toBeGreaterThan(5800);
+    expect(page.indexOf(TARGET)).toBeGreaterThan(1950);
+    const source = await retrieveOne('94% of existing AI buyers increased spend', [page]);
+    expect(source.snippet).toContain(`${PREV} ${TARGET} ${NEXT}`);
+    expect(source.snippet!.length).toBeLessThanOrEqual(CAP);
+    // The full excerpt is kept as returned.
+    expect(source.excerpts).toEqual([page]);
+    // The judge prompt line carries the sentence.
+    expect(groundedSourceLine(source, 0, true)).toContain(TARGET);
+  });
+
+  it('(i) on an on-topic page, head sentences with as many topic words do not crowd out the sentence holding the claim figure', async () => {
+    // Each head sentence shares two topic words (buyer, spend) and no figure; the
+    // target shares two (increased, spend) and the claim's 94.
+    const onTopic = Array.from({ length: 30 }, (_, i) => `Software buyers in group ${String.fromCharCode(65 + (i % 26))} reviewed their spend again this quarter.`).join(' ');
+    const page = `${onTopic} ${PREV} ${TARGET} ${NEXT} ${filler(2000)}`;
+    expect(page.indexOf(TARGET)).toBeGreaterThan(CAP);
+    const source = await retrieveOne('94% of existing AI buyers increased spend', [page]);
+    expect(source.snippet).toContain(TARGET);
+    expect(source.snippet!.length).toBeLessThanOrEqual(CAP);
+  });
+
+  it('(ii) cherry-pick guard: the same figure for the wrong years and the right years\' other figure both reach the snippet', async () => {
+    // Whether the judge then refuses "supported" for this claim is checked in the
+    // 13x3 live run, not here. Here: the judge is shown both sentences.
+    const wrongYears = '94% of companies that bought AI in 2024 increased their AI spend in 2025.';
+    const rightYears = '88% of companies that bought AI in 2025 increased their AI spend in 2026.';
+    const page = `${filler(200)} ${wrongYears} ${filler(1500, 2)} ${rightYears} ${filler(2000, 3)}`;
+    expect(page.indexOf(rightYears)).toBeGreaterThan(CAP);
+    const source = await retrieveOne('94% of companies that bought AI in 2025 increased their AI spend in 2026', [page]);
+    expect(source.snippet).toContain(wrongYears);
+    expect(source.snippet).toContain(rightYears);
+    expect(source.snippet!.indexOf(wrongYears)).toBeLessThan(source.snippet!.indexOf(rightYears));
+    expect(source.snippet!.length).toBeLessThanOrEqual(CAP);
+  });
+
+  it('(iii) a sentence that shares only the number is not chosen over a topic sentence when the budget is short', () => {
+    const uptime = 'Our platform kept 94% uptime.';
+    const topic = 'Existing buyers increased their spend on analytics tools.';
+    const before = 'The survey ran for six weeks.';
+    const after = 'Respondents came from twelve regions.';
+    const excerpts = [`${uptime} ${filler(600)} ${before} ${topic} ${after} ${filler(600, 2)}`];
+    // Budget for the topic sentence and its two neighbours only.
+    const group = `${before} ${topic} ${after}`;
+    const snippet = claimAwareSnippet(excerpts, '94% of existing AI buyers increased spend', group.length + 5);
+    expect(snippet).not.toBeNull();
+    expect(snippet).toContain(topic);
+    expect(snippet).not.toContain('uptime');
+    // The head cut would have kept the number-only sentence and lost the topic one.
+    expect(excerpts[0].slice(0, group.length + 4)).toContain('uptime');
+  });
+
+  it('keeps contradicting figures and adds the next sentences from the head in page order, joined by an ellipsis', () => {
+    const excerpts = ['Intro line about the report. Second intro line.', `${filler(1600)} Existing buyers increased spend by 40%. ${filler(300, 1)}`];
+    const snippet = claimAwareSnippet(excerpts, '94% of existing AI buyers increased spend', CAP)!;
+    expect(snippet).toContain('Existing buyers increased spend by 40%.');
+    expect(snippet.startsWith('Intro line about the report. Second intro line. … ')).toBe(true);
+    expect(snippet.length).toBeLessThanOrEqual(CAP);
+  });
+
+  it('is deterministic', () => {
+    const page = `${filler(1950)} ${PREV} ${TARGET} ${NEXT} ${filler(3900, 1)}`;
+    const a = claimAwareSnippet([page], '94% of existing AI buyers increased spend', CAP);
+    const b = claimAwareSnippet([page], '94% of existing AI buyers increased spend', CAP);
+    expect(a).not.toBeNull();
+    expect(a).toBe(b);
+  });
+
+  it('falls back to the head cut when the claim has no topic word, or no sentence shares one', () => {
+    const page = `${filler(2000)} ${TARGET} ${filler(2000, 1)}`;
+    expect(claimAwareSnippet([page], '94% in 2025', CAP)).toBeNull();
+    expect(claimAwareSnippet([page], 'Glaciers retreated sharply', CAP)).toBeNull();
+    const [source] = parseParallelResults({ results: [{ url: 'https://example.com/p', title: 'P', excerpts: [page] }] }, 8, 'Glaciers retreated sharply');
+    expect(source.snippet).toBe(oldHead([page]));
+  });
+});
+
+describe('(iv) under the cap, or with no claim text: byte-identical to before', () => {
+  it('an under-cap excerpt with claim text: the snippet and the judge prompt line are unchanged', async () => {
+    const excerpts = ['Existing buyers increased spend.', 'A second short excerpt.'];
+    const source = await retrieveOne('94% of existing AI buyers increased spend', excerpts);
+    expect(source.snippet).toBe('Existing buyers increased spend. … A second short excerpt.');
+    expect(source.snippet).toBe(oldHead(excerpts));
+    expect(groundedSourceLine(source, 0, true))
+      .toBe('[1] Buyers — https://example.com/blog/buyers\n    Excerpt: Existing buyers increased spend. … A second short excerpt.');
+  });
+
+  it('an over-cap excerpt with no claim text: the head cut, as before', () => {
+    const page = `${filler(2000)} ${PREV} ${TARGET} ${NEXT} ${filler(3900, 1)}`;
+    const [source] = parseParallelResults({ results: [{ url: 'https://example.com/p', title: 'P', excerpts: [page] }] });
+    expect(source.snippet).toBe(`${page.slice(0, CAP - 1)}…`);
+    expect(source.snippet).not.toContain(TARGET);
+    expect(source.excerpts).toEqual([page]);
+    expect(groundedSourceLine(source, 0, true)).toBe(`[1] P — https://example.com/p\n    Excerpt: ${page.slice(0, CAP - 1)}…`);
+  });
+});
