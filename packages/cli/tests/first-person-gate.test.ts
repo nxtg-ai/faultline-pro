@@ -238,6 +238,8 @@ describe('speaker twins: a first-person sentence rewritten as "The author ..." (
     expect(sentenceIndexesOfClaimWithFallback(sentences, low)).toEqual([]);
     // Every content word shared (overlap 1.0), but only 2 of them.
     expect(sentenceIndexesOfClaimWithFallback(sentences, 'AI agents: 30.')).toEqual([]);
+    // At least 3 words shared with each sentence, but overlap under 0.6 (3/10 and 4/10): only the overlap rule rejects it.
+    expect(sentenceIndexesOfClaimWithFallback(sentences, "Contoso's night desk hires more than 30 other contractors every year.")).toEqual([]);
     const [out] = markSourceSentences(TEXT, markFirstPersonSources(TEXT, [claim(low)]));
     expect(out).not.toHaveProperty('firstPersonSource');
     expect(out).not.toHaveProperty('sourceSentences');
@@ -320,5 +322,56 @@ describe('copies of the text never satisfy the speaker check', () => {
     const v = verdict('supported', [src('Another company fleet')]);
     expect(firstPersonVerdict(claim(FIRST, 'Northwind Labs'), v).explanation).toBe(FIRST_PERSON_NO_SPEAKER_SOURCE_EXPLANATION);
     expect(firstPersonVerdict(claim(FIRST), v).explanation).toBe(FIRST_PERSON_NO_SPEAKER_EXPLANATION);
+  });
+});
+
+describe('a self-introduction names the speaker when extraction set no subject (G02)', () => {
+  // Live: "I'm Emma Sol, an AI, chief of staff ..." names its own speaker, but with no context subject the
+  // gate said "the text does not name the speaker" and gated it.
+  const G02 = "I'm Emma Sol, an AI, chief of staff to the founder at NXTG.ai.";
+  const authorsPage: Source = { title: 'Emma Sol | NXTG.ai authors', uri: 'https://nxtg.ai/authors/emma-sol' };
+
+  it('selfIntroducedName: "I\'m", "I am", "my name is", 1 to 4 capitalised words, possessive kept, URLs ignored', async () => {
+    const { selfIntroducedName } = await import('../lib/claim-context');
+    expect(selfIntroducedName(G02)).toBe('Emma Sol');
+    expect(selfIntroducedName('I’m Emma Sol and I run the queue.')).toBe('Emma Sol');
+    expect(selfIntroducedName('My name is Ada Grace Byron King Lovelace, and I wrote it.')).toBe('Ada Grace Byron King');
+    expect(selfIntroducedName("I am Northwind's CTO and we run 40 agents.")).toBe("Northwind's CTO");
+    expect(selfIntroducedName("I'm convinced the market will turn.")).toBeUndefined();
+    expect(selfIntroducedName('We ran 1,200 jobs.')).toBeUndefined();
+    expect(selfIntroducedName('Read [the post](https://example.org/I-am-Emma-Sol) about 30 agents.')).toBeUndefined();
+  });
+
+  it('(1) a non-copy source naming the self-introduced speaker keeps the supported verdict', () => {
+    const v = verdict('supported', [authorsPage]);
+    expect(firstPersonVerdict(claim(G02), v)).toBe(v);
+  });
+
+  it('(2) when the only source naming the self-introduced speaker is a copy, the claim is gated', () => {
+    const copy: Source = { ...authorsPage, copyOfInput: true, note: 'copy of the text under check' };
+    const out = firstPersonVerdict(claim(G02), verdict('supported', [src('Another company blog'), copy]));
+    expect(out.status).toBe('unverified');
+    expect(out.explanation).toBe(FIRST_PERSON_NO_SPEAKER_SOURCE_EXPLANATION);
+  });
+
+  it('(3) "I\'m convinced ..." gives no name: the claim is gated as before', () => {
+    const v = verdict('supported', [src('Convinced Capital market outlook')]);
+    const out = firstPersonVerdict(claim("I'm convinced the market will turn by 2027."), v);
+    expect(out.status).toBe('unverified');
+    expect(out.explanation).toBe(FIRST_PERSON_NO_SPEAKER_EXPLANATION);
+  });
+
+  it('(4) "I am Northwind\'s CTO" names "Northwind\'s CTO": a source holding that phrase keeps the verdict, one holding only "Northwind" does not', () => {
+    const text = "I am Northwind's CTO and we run 40 build agents.";
+    const kept = verdict('supported', [src("Northwind's CTO on build agents")]);
+    expect(firstPersonVerdict(claim(text), kept)).toBe(kept);
+    const out = firstPersonVerdict(claim(text), verdict('supported', [src('Northwind engineering blog')]));
+    expect(out.status).toBe('unverified');
+    expect(out.explanation).toBe(FIRST_PERSON_NO_SPEAKER_SOURCE_EXPLANATION);
+  });
+
+  it('a context subject, when set, is used instead of the self-introduction', () => {
+    const out = firstPersonVerdict(claim(G02, 'Northwind Labs'), verdict('supported', [authorsPage]));
+    expect(out.status).toBe('unverified');
   });
 });

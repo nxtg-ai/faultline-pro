@@ -134,6 +134,28 @@ export function hasSpeakerReferent(text: string): boolean {
 }
 
 /**
+ * A self-introduction in a claim: "I'm <Name>", "I am <Name>", "my name is <Name>"
+ * (or "My name is"), where <Name> is 1 to 4 words each starting with a capital
+ * letter. A possessive stays part of the name ("I am Northwind's CTO" gives
+ * "Northwind's CTO"); the name stops at the first word that does not start with a
+ * capital, or at punctuation other than an apostrophe or hyphen.
+ */
+const SELF_INTRODUCTION = /\b(?:I['’]m|I am|[Mm]y name is)\s+([A-Z][\w'’-]*(?:\s+[A-Z][\w'’-]*){0,3})/;
+
+/**
+ * The name a claim gives its own speaker in a self-introduction
+ * (SELF_INTRODUCTION), URLs taken out first (withoutUrls), or undefined when it
+ * has none. "I'm Emma Sol, an AI ..." gives "Emma Sol"; "I'm convinced ..." gives
+ * nothing. The first-person gate (lib/verdict-guard.ts firstPersonVerdict) uses it
+ * as the speaker's name when the claim has no context subject.
+ */
+export function selfIntroducedName(text: string): string | undefined {
+  if (typeof text !== 'string') return undefined;
+  const m = SELF_INTRODUCTION.exec(withoutUrls(text));
+  return m ? m[1].trim() : undefined;
+}
+
+/**
  * The context call's rule for the four fields, shared by every provider that
  * implements the call so a field means the same thing whichever model answers.
  */

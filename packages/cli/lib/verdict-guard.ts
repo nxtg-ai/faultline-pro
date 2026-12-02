@@ -9,7 +9,7 @@
  * 1.18.11.3).
  */
 import type { ClaimStatus, ProviderVote, VerificationResult } from '../types.js';
-import { hasFirstPersonWord, hasSpeakerReferent, normaliseForMatch } from './claim-context.js';
+import { hasFirstPersonWord, hasSpeakerReferent, normaliseForMatch, selfIntroducedName } from './claim-context.js';
 
 /** The only statuses a completed verdict may carry. `loading` and `skipped` are UI states, never verdicts. */
 export const VERDICT_STATUSES = ['supported', 'contradicted', 'mixed', 'unverified'] as const;
@@ -433,7 +433,10 @@ function sourceNames(source: unknown, name: string): boolean {
  * - a supported, contradicted or mixed verdict stands only when at least one of
  *   its sources' title, excerpts or snippet contains the claim's context
  *   `subject` (the speaker's name; any case). A copy of the text under check
- *   (`copyOfInput: true`) never counts as such a source. With no subject, or no such
+ *   (`copyOfInput: true`) never counts as such a source. With no context
+ *   subject, the name from a self-introduction in the claim text
+ *   (lib/claim-context.ts selfIntroducedName: "I'm Emma Sol, ...") is used the
+ *   same way. With no subject and no such name, or no such
  *   source, it becomes `unverified` with a first-person explanation; its sources
  *   and other fields are kept;
  * - a not-checkable result becomes plain `unverified` with that explanation:
@@ -454,7 +457,10 @@ export function firstPersonVerdict<T extends VerificationResult>(
   if (!claim || claim.citation || !(hasFirstPersonWord(claim.text) || hasSpeakerReferent(claim.text) || claim.firstPersonSource === true)) return result;
   const notCheckable = isNotCheckable(result);
   if (!notCheckable && !BILLABLE_STATUSES.has(result.status as string)) return result;
-  const subject = typeof claim.context?.subject === 'string' ? normaliseForMatch(claim.context.subject).toLowerCase() : '';
+  // With no context subject, a self-introduction in the claim ("I'm Emma Sol, ...") names the speaker.
+  const named = typeof claim.context?.subject === 'string' && claim.context.subject.trim() !== ''
+    ? claim.context.subject : selfIntroducedName(claim.text) ?? '';
+  const subject = normaliseForMatch(named).toLowerCase();
   if (!notCheckable && subject !== '' && Array.isArray(result.sources) && result.sources.some((s) => sourceNames(s, subject))) {
     return result;
   }
