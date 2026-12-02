@@ -363,7 +363,8 @@ function renderSentences(excerpts: string[], sentences: ExcerptSentence[], chose
  *   chosen for its score.
  * - Sentences scoring 1 or more are taken by score, highest first; equal scores
  *   go to the one holding more of the claim's numbers, then the earlier one.
- *   Each comes with the sentence before and after it; when that group does not
+ *   Each comes with the sentence before and after it in its excerpt (also when
+ *   it was already taken as another's neighbour); when that group does not
  *   fit, the sentence alone; when that does not fit either, it is skipped.
  * - A topic sentence is never dropped for holding a different figure from the
  *   claim's: numbers only order equal scores, so the judge sees contradicting
@@ -400,10 +401,11 @@ export function claimAwareSnippet(excerpts: string[], claimText: string, cap: nu
   };
   const take = (extra: number[]): void => { for (const i of extra) chosen.add(i); };
   for (const { i } of scored) {
-    if (chosen.has(i)) continue;
-    const group = [i - 1, i, i + 1].filter((j) => j >= 0 && j < sentences.length);
+    // A sentence already taken as a neighbour still gets its own neighbours.
+    // Neighbours are sentences of the same excerpt.
+    const group = [i - 1, i, i + 1].filter((j) => j >= 0 && j < sentences.length && sentences[j].excerpt === sentences[i].excerpt);
     if (fits(group)) take(group);
-    else if (fits([i])) take([i]);
+    else if (!chosen.has(i) && fits([i])) take([i]);
   }
   if (chosen.size === 0) return null;
   for (let i = 0; i < sentences.length; i++) {

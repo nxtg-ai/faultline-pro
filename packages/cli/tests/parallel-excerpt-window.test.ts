@@ -118,6 +118,17 @@ describe('an over-cap excerpt: the snippet is chosen for the claim', () => {
     expect(excerpts[0].slice(0, group.length + 4)).toContain('uptime');
   });
 
+  it('two adjacent topic sentences each come with their own neighbours', () => {
+    const lead = 'The survey ran for six weeks.';
+    const first = 'Existing buyers increased their spend on analytics tools.';
+    const second = 'Most buyers said spend on hosting stayed flat.';
+    const tail = 'Respondents came from twelve regions.';
+    const excerpts = [`${filler(1600)} ${lead} ${first} ${second} ${tail} ${filler(600, 2)}`];
+    const snippet = claimAwareSnippet(excerpts, '94% of existing AI buyers increased spend', CAP)!;
+    expect(snippet).toContain(`${lead} ${first} ${second} ${tail}`);
+    expect(snippet.length).toBeLessThanOrEqual(CAP);
+  });
+
   it('keeps contradicting figures and adds the next sentences from the head in page order, joined by an ellipsis', () => {
     const excerpts = ['Intro line about the report. Second intro line.', `${filler(1600)} Existing buyers increased spend by 40%. ${filler(300, 1)}`];
     const snippet = claimAwareSnippet(excerpts, '94% of existing AI buyers increased spend', CAP)!;
