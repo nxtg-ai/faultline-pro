@@ -242,3 +242,33 @@ describe('review round 1 (PR #177): the cherry-pick guard holds under a tight bu
     expect(claimAwareSnippet(excerpts, 'Buyer adoption rose 10%.', CAP)).toBe('Buyer adoption rose 5–10% last year.');
   });
 });
+
+describe('confirm round (PR #177): support never hides a fitting contradiction', () => {
+  const A = 'Buyer adoption was 94%.';
+  const B = 'Buyer adoption was 88%.';
+
+  it('C1: repeated copies of the supporting sentence do not hide the other figure, and are taken once', () => {
+    const snippet = claimAwareSnippet([`${A} ${B}`, ...Array(70).fill(A)], A, CAP)!;
+    expect(snippet).toContain(B);
+    expect(snippet.split(A).length - 1).toBe(1);
+    expect(snippet.length).toBeLessThanOrEqual(CAP);
+  });
+
+  it('C1: sixty distinct supporting sentences do not crowd out the other figure', () => {
+    const support = Array.from({ length: 60 }, (_, n) => `Buyer adoption was 94% in region ${n + 1}.`).join(' ');
+    const other = 'Buyer adoption was 88% across all regions combined.';
+    const snippet = claimAwareSnippet([`${support} ${other}`], A, CAP)!;
+    expect(snippet).toContain('Buyer adoption was 94% in region 1.');
+    expect(snippet).toContain(other);
+    expect(snippet.length).toBeLessThanOrEqual(CAP);
+  });
+
+  it('C2: a shared unit does not make an unrelated sentence a topic sentence', () => {
+    const battery = 'Battery uptime fell 88 percentage points.';
+    const snippet = claimAwareSnippet(['x'.repeat(1501), ...Array(70).fill('Buyer adoption rose again.'), battery], 'Buyer adoption rose 94 percentage points.', CAP);
+    expect(snippet).not.toBeNull();
+    expect(snippet).toContain('Buyer adoption rose again.');
+    expect(snippet).not.toContain('Battery');
+  });
+});
+

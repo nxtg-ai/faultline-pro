@@ -314,8 +314,14 @@ export function parseParallelResults(payload: ParallelPayload, maxResults = PARA
   return sources;
 }
 
-/** Unit words, never topic words: "94 percent" is a figure, not a topic. */
-const UNIT_WORDS: ReadonlySet<string> = new Set(['percent', 'per', 'cent', 'pct']);
+/**
+ * Unit words, never topic words: "94 percent" or "88 percentage points" is a
+ * figure, not a topic. Listed as contentWords gives them (a trailing "s" taken
+ * off a word longer than 3 characters) and as written.
+ */
+const UNIT_WORDS: ReadonlySet<string> = new Set([
+  'percent', 'percentage', 'percentages', 'pct', 'per', 'cent', 'point', 'points', 'pp', 'ppt', 'bps', 'basis', 'basi',
+]);
 
 /** One sentence of an excerpt: which excerpt, and where it starts and ends in it. */
 interface ExcerptSentence { excerpt: number; start: number; end: number }
@@ -392,17 +398,24 @@ export function figuresOf(text: string): Set<string> {
  *   content words (lib/claim-context.ts contentWords) without numbers. A
  *   sentence that only shares a number ("94% uptime") scores 0 and is never
  *   chosen for its score.
+ * - First, the best contradiction candidate (a scoring sentence holding a
+ *   figure that is not one of the claim's, at most `cap` long; most topic words,
+ *   then the earlier one) is reserved, so a page with one always shows the judge
+ *   one (ruling al:77e2c5bf39aa2afb). If the result somehow holds none, null.
  * - Only sentences scoring 1 or more are taken, in this order, each while it
- *   fits (one that does not fit is skipped):
- *   1. tier 1, each sentence alone: those holding at least one of the claim's
- *      figures (whole figures, see figuresOf), by the number of distinct claim
- *      figures held, then score, then the earlier one;
- *   2. each other scoring sentence holding any figure, alone, by score, then
- *      the earlier one: a different figure on the same topic is what the judge
- *      needs to see a contradiction;
- *   3. the neighbours (the sentence before, then after, in the same excerpt) of
- *      the sentences of 1 and 2, in that order;
- *   4. the figure-free scoring sentences, by score, then the earlier one, each
+ *   fits (one that does not fit is skipped), and a sentence whose text
+ *   (trimmed, whitespace collapsed, lowercased) is already taken is never
+ *   taken again:
+ *   1. two lists interleaved, each sentence alone: the best sentence holding a
+ *      claim figure (whole figures, see figuresOf; by the number of distinct
+ *      claim figures held, then score, then the earlier one), then the best
+ *      scoring sentence holding only other figures (by score, then the earlier
+ *      one), then the next of each, and so on: a different figure on the same
+ *      topic is what the judge needs to see a contradiction, and support
+ *      cannot crowd it out;
+ *   2. the neighbours (the sentence before, then after, in the same excerpt) of
+ *      the sentences of 1, in that order;
+ *   3. the figure-free scoring sentences, by score, then the earlier one, each
  *      with its neighbours, or alone when the group does not fit.
  * - A topic sentence is never dropped for holding a different figure from the
  *   claim's: figures only order the sentences.
@@ -418,6 +431,7 @@ export function claimAwareSnippet(excerpts: string[], claimText: string, cap: nu
   if (topic.size === 0) return null;
   const claimFigures = figuresOf(claimText);
   const sentences = excerptSentences(excerpts);
+  const byScore = (a: { i: number; score: number }, b: { i: number; score: number }) => b.score - a.score || a.i - b.i;
   const scored = sentences.map((s, i) => {
     const text = excerpts[s.excerpt].slice(s.start, s.end);
     let score = 0;
@@ -425,39 +439,66 @@ export function claimAwareSnippet(excerpts: string[], claimText: string, cap: nu
     const found = figuresOf(text);
     let figures = 0;
     for (const f of found) if (claimFigures.has(f)) figures += 1;
-    return { i, score, figures, anyFigure: found.size > 0 };
+    let otherFigure = false;
+    for (const f of found) if (!claimFigures.has(f)) otherFigure = true;
+    return { i, score, figures, anyFigure: found.size > 0, otherFigure, length: text.trim().length };
   }).filter((s) => s.score > 0);
-  const byScore = (a: { i: number; score: number }, b: { i: number; score: number }) => b.score - a.score || a.i - b.i;
+  // Contradiction candidates (ruling al:77e2c5bf39aa2afb): a topic sentence
+  // holding a figure that is not one of the claim's, no longer than the cap.
+  const candidates = scored.filter((s) => s.otherFigure && s.length <= cap).sort(byScore);
   const tier1 = scored.filter((s) => s.figures > 0).sort((a, b) => b.figures - a.figures || byScore(a, b));
   const otherFigures = scored.filter((s) => s.figures === 0 && s.anyFigure).sort(byScore);
   const figureFree = scored.filter((s) => !s.anyFigure).sort(byScore);
 
   const chosen = new Set<number>();
+  /** Chosen sentences' text, normalised: the same sentence repeated on a page is taken once. */
+  const chosenTexts = new Set<string>();
+  const norm = (i: number): string =>
+    excerpts[sentences[i].excerpt].slice(sentences[i].start, sentences[i].end).trim().replace(/\s+/g, ' ').toLowerCase();
+  const fresh = (i: number): boolean => !chosen.has(i) && !chosenTexts.has(norm(i));
   const fits = (extra: number[]): boolean => {
     const trial = new Set([...chosen, ...extra]);
     return renderSentences(excerpts, sentences, trial).length <= cap;
   };
-  const take = (extra: number[]): void => { for (const i of extra) chosen.add(i); };
+  const take = (extra: number[]): void => { for (const i of extra) { chosen.add(i); chosenTexts.add(norm(i)); } };
   /** The sentence before and after `i` in its excerpt. */
   const neighbours = (i: number): number[] =>
     [i - 1, i + 1].filter((j) => j >= 0 && j < sentences.length && sentences[j].excerpt === sentences[i].excerpt);
-  const figured = [...tier1, ...otherFigures];
-  for (const { i } of figured) if (fits([i])) take([i]);
+  // The two figure lists interleaved: a claim-figure sentence, then a sentence
+  // with a different figure, and so on, so support never crowds out a contradiction.
+  const figured: Array<{ i: number }> = [];
+  for (let k = 0; k < Math.max(tier1.length, otherFigures.length); k++) {
+    if (k < tier1.length) figured.push(tier1[k]);
+    if (k < otherFigures.length) figured.push(otherFigures[k]);
+  }
+  // The cherry-pick guard as an invariant (ruling al:77e2c5bf39aa2afb): before
+  // any other pick, the best contradiction candidate that fits alone is reserved.
+  for (const { i } of candidates) {
+    if (fits([i])) { take([i]); break; }
+  }
+  for (const { i } of figured) if (fresh(i) && fits([i])) take([i]);
   for (const { i } of figured) {
     if (!chosen.has(i)) continue;
-    for (const j of neighbours(i)) if (!chosen.has(j) && fits([j])) take([j]);
+    for (const j of neighbours(i)) if (fresh(j) && fits([j])) take([j]);
   }
   for (const { i } of figureFree) {
     // A sentence already taken as a neighbour still gets its own neighbours.
-    const group = [i, ...neighbours(i)].sort((a, b) => a - b);
-    if (fits(group)) take(group);
-    else if (!chosen.has(i) && fits([i])) take([i]);
+    const group: number[] = [];
+    const texts = new Set<string>();
+    for (const j of [i, ...neighbours(i)].sort((a, b) => a - b)) {
+      if (fresh(j) && !texts.has(norm(j))) { group.push(j); texts.add(norm(j)); }
+    }
+    if (group.length > 0 && fits(group)) take(group);
+    else if (fresh(i) && fits([i])) take([i]);
   }
   if (chosen.size === 0) return null;
   for (let i = 0; i < sentences.length; i++) {
-    if (chosen.has(i)) continue;
+    if (!fresh(i)) continue;
     if (!fits([i])) break;
-    chosen.add(i);
+    take([i]);
   }
+  // Belt for the same ruling: a page holding a contradiction candidate never
+  // gets a snippet without one; the caller's head cut stands instead.
+  if (candidates.length > 0 && !candidates.some((c) => chosen.has(c.i))) return null;
   return renderSentences(excerpts, sentences, chosen);
 }
