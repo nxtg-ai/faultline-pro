@@ -410,8 +410,22 @@ export const FIRST_PERSON_NO_SPEAKER_EXPLANATION =
   'First-person claim: the text does not name the speaker, so no source can be tied to them.';
 
 /**
- * True when a source's title, excerpts or snippet holds `name` (whitespace and
- * quote marks normalised, any case). A copy of the text under check
+ * True when `text` holds `name` as whole words (Unicode-aware: no letter, digit
+ * or underscore right before or after), both normalised by normaliseForMatch,
+ * any case after the first letter, which must match exactly: "Ann" is not found
+ * in "Annual lab review", "Rose" not in "sales rose 4%", "Northwind Labs" is
+ * found in "NORTHWIND LABS said".
+ */
+function holdsName(text: string, name: string): boolean {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/ /g, '\\s+');
+  const pattern = new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, 'giu');
+  for (const m of normaliseForMatch(text).matchAll(pattern)) if (m[0][0] === name[0]) return true;
+  return false;
+}
+
+/**
+ * True when a source's title, excerpts or snippet holds `name` (holdsName:
+ * whole words, first letter exact). A copy of the text under check
  * (`copyOfInput: true`, lib/self-copy.ts) never counts: the text naming its own
  * speaker is not an independent source about them.
  */
@@ -420,7 +434,7 @@ function sourceNames(source: unknown, name: string): boolean {
   if ((source as { copyOfInput?: unknown }).copyOfInput === true) return false;
   const s = source as { title?: unknown; excerpts?: unknown; snippet?: unknown };
   const texts: unknown[] = [s.title, s.snippet, ...(Array.isArray(s.excerpts) ? s.excerpts : [])];
-  return texts.some((t) => typeof t === 'string' && normaliseForMatch(t).toLowerCase().includes(name));
+  return texts.some((t) => typeof t === 'string' && holdsName(t, name));
 }
 
 /**
@@ -432,7 +446,8 @@ function sourceNames(source: unknown, name: string): boolean {
  * (`firstPersonSource`):
  * - a supported, contradicted or mixed verdict stands only when at least one of
  *   its sources' title, excerpts or snippet contains the claim's context
- *   `subject` (the speaker's name; any case). A copy of the text under check
+ *   `subject` (the speaker's name, as whole words, first letter exact, any case
+ *   after it: holdsName). A copy of the text under check
  *   (`copyOfInput: true`) never counts as such a source. With no context
  *   subject, the name from a self-introduction in the claim text
  *   (lib/claim-context.ts selfIntroducedName: "I'm Emma Sol, ...") is used the
@@ -460,7 +475,7 @@ export function firstPersonVerdict<T extends VerificationResult>(
   // With no context subject, a self-introduction in the claim ("I'm Emma Sol, ...") names the speaker.
   const named = typeof claim.context?.subject === 'string' && claim.context.subject.trim() !== ''
     ? claim.context.subject : selfIntroducedName(claim.text) ?? '';
-  const subject = normaliseForMatch(named).toLowerCase();
+  const subject = normaliseForMatch(named);
   if (!notCheckable && subject !== '' && Array.isArray(result.sources) && result.sources.some((s) => sourceNames(s, subject))) {
     return result;
   }

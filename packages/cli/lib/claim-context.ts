@@ -113,12 +113,18 @@ export function hasFirstPersonWord(text: string): boolean {
   return false;
 }
 
+/** Whitespace and opening quotation marks allowed before a claim's first word. */
+const CLAIM_START = `^[\\s"'“”‘’„«»]*`;
+
 /**
- * "the author", "the writer" or "the speaker" as a whole phrase (any case, any
- * run of whitespace), not followed by "of": "the author of the study" names
- * someone else's work, not the text's own speaker.
+ * "the author", "the writer" or "the speaker" as the claim's subject: the
+ * claim's first words (after optional whitespace or an opening quotation mark),
+ * any case, any run of whitespace, not followed by "of" ("the author of the
+ * study" names someone else's work, not the text's own speaker). The phrase
+ * anywhere else, as an object ("paid the author") or inside quoted speech, does
+ * not count.
  */
-const SPEAKER_REFERENT = /(?<![\p{L}\p{N}_])the\s+(?:author|writer|speaker)(?![\p{L}\p{N}_])(?!\s+of(?![\p{L}\p{N}_]))/iu;
+const SPEAKER_REFERENT = new RegExp(`${CLAIM_START}the\\s+(?:author|writer|speaker)(?![\\p{L}\\p{N}_])(?!\\s+of(?![\\p{L}\\p{N}_]))`, 'iu');
 
 /**
  * True when `text`, with URLs taken out (withoutUrls), refers to the text's own
@@ -134,13 +140,18 @@ export function hasSpeakerReferent(text: string): boolean {
 }
 
 /**
- * A self-introduction in a claim: "I'm <Name>", "I am <Name>", "my name is <Name>"
- * (or "My name is"), where <Name> is 1 to 4 words each starting with a capital
- * letter. A possessive stays part of the name ("I am Northwind's CTO" gives
- * "Northwind's CTO"); the name stops at the first word that does not start with a
- * capital, or at punctuation other than an apostrophe or hyphen.
+ * A self-introduction at the claim's start (after optional whitespace or an
+ * opening quotation mark): "I'm <Name>", "I am <Name>", "my name is <Name>" (or
+ * "My name is"), where <Name> is 2 to 4 words each starting with a capital
+ * letter (any script: "José Silva"). A possessive stays part of the name ("I am
+ * Northwind's CTO" gives "Northwind's CTO"); the name stops at the first word
+ * that does not start with a capital, or at punctuation other than an
+ * apostrophe or hyphen. One capitalised word ("I'm Canadian", "I'm Ann") is no
+ * name, and a self-introduction later in the claim or inside quoted speech
+ * ("someone who said “I am Dana Reed”") does not count.
  */
-const SELF_INTRODUCTION = /\b(?:I['’]m|I am|[Mm]y name is)\s+([A-Z][\w'’-]*(?:\s+[A-Z][\w'’-]*){0,3})/;
+const NAME_WORD = `\\p{Lu}[\\p{L}\\p{M}'’-]*`;
+const SELF_INTRODUCTION = new RegExp(`${CLAIM_START}(?:I['’]m|I am|[Mm]y name is)\\s+(${NAME_WORD}(?:\\s+${NAME_WORD}){1,3})`, 'u');
 
 /**
  * The name a claim gives its own speaker in a self-introduction
