@@ -202,3 +202,43 @@ describe('(iv) under the cap, or with no claim text: byte-identical to before', 
     expect(groundedSourceLine(source, 0, true)).toBe(`[1] P — https://example.com/p\n    Excerpt: ${page.slice(0, CAP - 1)}…`);
   });
 });
+
+describe('review round 1 (PR #177): the cherry-pick guard holds under a tight budget', () => {
+  it('R1: every sentence holding a claim figure is taken alone before any neighbour', () => {
+    const excerpts = [`${'x'.repeat(1450)}. In 2024, buyer adoption was 94%.`, 'In 2025, buyer adoption was 88%.'];
+    const snippet = claimAwareSnippet(excerpts, 'In 2025, buyer adoption was 94%.', CAP)!;
+    expect(snippet).toContain('In 2024, buyer adoption was 94%.');
+    expect(snippet).toContain('In 2025, buyer adoption was 88%.');
+    expect(snippet.length).toBeLessThanOrEqual(CAP);
+  });
+
+  it('R2: a topic sentence with a different figure ranks above figure-free topic sentences', () => {
+    const excerpts = ['Buyer adoption was 94%.', ...Array(70).fill('Buyer adoption was measured.'), 'Buyer adoption was 88%.'];
+    const snippet = claimAwareSnippet(excerpts, 'Buyer adoption was 94%.', CAP)!;
+    expect(snippet).toContain('Buyer adoption was 94%.');
+    expect(snippet).toContain('Buyer adoption was 88%.');
+    expect(snippet.length).toBeLessThanOrEqual(CAP);
+  });
+
+  it('R3: a sentence ending in a closing quote or bracket is its own sentence', () => {
+    const excerpts = [`“In 2024, buyer adoption was 94%.” ${'y'.repeat(1450)}.” (In 2025, buyer adoption was 88%.)`];
+    const snippet = claimAwareSnippet(excerpts, 'In 2025, buyer adoption was 94%.', CAP)!;
+    expect(snippet).not.toBeNull();
+    expect(snippet).toContain('In 2024, buyer adoption was 94%.');
+    expect(snippet).toContain('In 2025, buyer adoption was 88%.');
+    expect(snippet.length).toBeLessThanOrEqual(CAP);
+  });
+
+  it('R4: a unit word is not a topic word', () => {
+    expect(claimAwareSnippet(['x'.repeat(1501), 'Battery uptime was 94 percent.'], '94 percent', CAP)).toBeNull();
+    expect(claimAwareSnippet(['x'.repeat(1501), 'Battery uptime was 94 pct.'], '94 pct per cent', CAP)).toBeNull();
+  });
+
+  it('R5: a bare decimal keeps its zero, and a range gives both ends with the unit', () => {
+    expect([...figuresOf('share moved from .4% to 2.7%')]).toEqual(['0.4%', '2.7%']);
+    expect([...figuresOf('a 5–10% rise, then 3—4 percent, then 7-9')]).toEqual(['5%', '10%', '3%', '4%', '7', '9']);
+    // A range on the page matches a claim figure at either end.
+    const excerpts = ['x'.repeat(1501), 'Buyer adoption rose 5–10% last year.'];
+    expect(claimAwareSnippet(excerpts, 'Buyer adoption rose 10%.', CAP)).toBe('Buyer adoption rose 5–10% last year.');
+  });
+});

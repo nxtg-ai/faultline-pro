@@ -314,14 +314,20 @@ export function parseParallelResults(payload: ParallelPayload, maxResults = PARA
   return sources;
 }
 
+/** Unit words, never topic words: "94 percent" is a figure, not a topic. */
+const UNIT_WORDS: ReadonlySet<string> = new Set(['percent', 'per', 'cent', 'pct']);
+
 /** One sentence of an excerpt: which excerpt, and where it starts and ends in it. */
 interface ExcerptSentence { excerpt: number; start: number; end: number }
 
-/** The sentences of each excerpt, in page order: split after . ! or ? followed by whitespace. */
+/**
+ * The sentences of each excerpt, in page order: split after . ! or ?, and any
+ * closing quotes or brackets right after it (” ’ " ' ) ]), followed by whitespace.
+ */
 function excerptSentences(excerpts: string[]): ExcerptSentence[] {
   const out: ExcerptSentence[] = [];
   excerpts.forEach((text, excerpt) => {
-    const boundary = /(?<=[.!?])\s+/g;
+    const boundary = /(?<=[.!?][”’"')\]]*)\s+/g;
     let start = 0;
     for (let m = boundary.exec(text); m !== null; m = boundary.exec(text)) {
       if (m.index > start) out.push({ excerpt, start, end: m.index });
@@ -353,14 +359,26 @@ function renderSentences(excerpts: string[], sentences: ExcerptSentence[], chose
 
 /**
  * The figures in `text`, each whole: digits with thousands separators and a
- * decimal part kept together, and a following "%" or "percent" kept as "%"
- * ("0.4%", "2.7%", "94 percent" -> "94%", "1,200" -> "1200", "2025"). A number
- * glued to a letter ("G05") is not a figure.
+ * decimal part kept together, a bare decimal read with its zero (".4" -> "0.4"),
+ * and a following "%" or "percent" kept as "%" ("0.4%", "2.7%", "94 percent" ->
+ * "94%", "1,200" -> "1200", "2025"). A range joined by a hyphen or an en or em
+ * dash gives both ends, the unit after it applying to both ("5–10%" -> "5%",
+ * "10%"). A number glued to a letter ("G05") is not a figure. Signs, "2025Q1"
+ * and "1,2345" are read as they come (at worst they change a sentence's order).
  */
-const FIGURE = /(?<![\p{L}\p{N}.,])(\d{1,3}(?:,\d{3})+|\d+)(\.\d+)?(\s*%|\s+percent\b)?/giu;
+const NUMBER = String.raw`(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+`;
+const FIGURE = new RegExp(String.raw`(?<![\p{L}\p{N}.,])(${NUMBER})(?:\s*[-–—]\s*(${NUMBER}))?(\s*%|\s+percent\b)?`, 'giu');
+function normaliseFigure(n: string, unit: string): string {
+  const plain = n.replace(/,/g, '');
+  return `${plain.startsWith('.') ? `0${plain}` : plain}${unit}`;
+}
 export function figuresOf(text: string): Set<string> {
   const out = new Set<string>();
-  for (const m of text.matchAll(FIGURE)) out.add(`${m[1].replace(/,/g, '')}${m[2] ?? ''}${m[3] ? '%' : ''}`);
+  for (const m of text.matchAll(FIGURE)) {
+    const unit = m[3] ? '%' : '';
+    out.add(normaliseFigure(m[1], unit));
+    if (m[2]) out.add(normaliseFigure(m[2], unit));
+  }
   return out;
 }
 
@@ -374,17 +392,20 @@ export function figuresOf(text: string): Set<string> {
  *   content words (lib/claim-context.ts contentWords) without numbers. A
  *   sentence that only shares a number ("94% uptime") scores 0 and is never
  *   chosen for its score.
- * - Only sentences scoring 1 or more are taken, in two tiers. Tier 1: those
- *   that also hold at least one of the claim's figures (whole figures, see
- *   figuresOf), by the number of distinct claim figures held, then score, then
- *   the earlier one. Tier 2: the other scoring sentences, by score, then the
- *   earlier one. Each comes with the sentence before and after it in its
- *   excerpt (also when it was already taken as another's neighbour); when that
- *   group does not fit, the sentence alone; when that does not fit either, it
- *   is skipped.
+ * - Only sentences scoring 1 or more are taken, in this order, each while it
+ *   fits (one that does not fit is skipped):
+ *   1. tier 1, each sentence alone: those holding at least one of the claim's
+ *      figures (whole figures, see figuresOf), by the number of distinct claim
+ *      figures held, then score, then the earlier one;
+ *   2. each other scoring sentence holding any figure, alone, by score, then
+ *      the earlier one: a different figure on the same topic is what the judge
+ *      needs to see a contradiction;
+ *   3. the neighbours (the sentence before, then after, in the same excerpt) of
+ *      the sentences of 1 and 2, in that order;
+ *   4. the figure-free scoring sentences, by score, then the earlier one, each
+ *      with its neighbours, or alone when the group does not fit.
  * - A topic sentence is never dropped for holding a different figure from the
- *   claim's: figures only order the sentences, so the judge sees contradicting
- *   figures too.
+ *   claim's: figures only order the sentences.
  * - Budget left is filled with sentences from the head, in order, up to the
  *   first that does not fit.
  * - The result is in page order, runs joined by ' … ', at most `cap` characters.
@@ -393,7 +414,7 @@ export function figuresOf(text: string): Set<string> {
  * sentence scores, or no scoring sentence fits.
  */
 export function claimAwareSnippet(excerpts: string[], claimText: string, cap: number): string | null {
-  const topic = new Set([...contentWords(claimText)].filter((w) => !/^\d+$/.test(w)));
+  const topic = new Set([...contentWords(claimText)].filter((w) => !/^\d+$/.test(w) && !UNIT_WORDS.has(w)));
   if (topic.size === 0) return null;
   const claimFigures = figuresOf(claimText);
   const sentences = excerptSentences(excerpts);
@@ -401,12 +422,15 @@ export function claimAwareSnippet(excerpts: string[], claimText: string, cap: nu
     const text = excerpts[s.excerpt].slice(s.start, s.end);
     let score = 0;
     for (const w of contentWords(text)) if (topic.has(w)) score += 1;
+    const found = figuresOf(text);
     let figures = 0;
-    for (const f of figuresOf(text)) if (claimFigures.has(f)) figures += 1;
-    return { i, score, figures };
+    for (const f of found) if (claimFigures.has(f)) figures += 1;
+    return { i, score, figures, anyFigure: found.size > 0 };
   }).filter((s) => s.score > 0);
-  const tier1 = scored.filter((s) => s.figures > 0).sort((a, b) => b.figures - a.figures || b.score - a.score || a.i - b.i);
-  const tier2 = scored.filter((s) => s.figures === 0).sort((a, b) => b.score - a.score || a.i - b.i);
+  const byScore = (a: { i: number; score: number }, b: { i: number; score: number }) => b.score - a.score || a.i - b.i;
+  const tier1 = scored.filter((s) => s.figures > 0).sort((a, b) => b.figures - a.figures || byScore(a, b));
+  const otherFigures = scored.filter((s) => s.figures === 0 && s.anyFigure).sort(byScore);
+  const figureFree = scored.filter((s) => !s.anyFigure).sort(byScore);
 
   const chosen = new Set<number>();
   const fits = (extra: number[]): boolean => {
@@ -414,10 +438,18 @@ export function claimAwareSnippet(excerpts: string[], claimText: string, cap: nu
     return renderSentences(excerpts, sentences, trial).length <= cap;
   };
   const take = (extra: number[]): void => { for (const i of extra) chosen.add(i); };
-  for (const { i } of [...tier1, ...tier2]) {
+  /** The sentence before and after `i` in its excerpt. */
+  const neighbours = (i: number): number[] =>
+    [i - 1, i + 1].filter((j) => j >= 0 && j < sentences.length && sentences[j].excerpt === sentences[i].excerpt);
+  const figured = [...tier1, ...otherFigures];
+  for (const { i } of figured) if (fits([i])) take([i]);
+  for (const { i } of figured) {
+    if (!chosen.has(i)) continue;
+    for (const j of neighbours(i)) if (!chosen.has(j) && fits([j])) take([j]);
+  }
+  for (const { i } of figureFree) {
     // A sentence already taken as a neighbour still gets its own neighbours.
-    // Neighbours are sentences of the same excerpt.
-    const group = [i - 1, i, i + 1].filter((j) => j >= 0 && j < sentences.length && sentences[j].excerpt === sentences[i].excerpt);
+    const group = [i, ...neighbours(i)].sort((a, b) => a - b);
     if (fits(group)) take(group);
     else if (!chosen.has(i) && fits([i])) take([i]);
   }
