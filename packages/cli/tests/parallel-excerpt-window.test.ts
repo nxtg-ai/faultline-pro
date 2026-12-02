@@ -6,7 +6,7 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
-  ParallelSearchRetriever, parseParallelResults, claimAwareSnippet, PARALLEL_SEARCH_CEILING,
+  ParallelSearchRetriever, parseParallelResults, claimAwareSnippet, figuresOf, PARALLEL_SEARCH_CEILING,
 } from '../providers/parallel_search_retriever';
 import { groundedSourceLine } from '../services/geminiService';
 
@@ -86,6 +86,35 @@ describe('an over-cap excerpt: the snippet is chosen for the claim', () => {
     const source = await retrieveOne('94% of existing AI buyers increased spend', [page]);
     expect(source.snippet).toContain(TARGET);
     expect(source.snippet!.length).toBeLessThanOrEqual(CAP);
+  });
+
+  it('(i) joined claim: sentences holding the claim figures come before head sentences with more topic words', async () => {
+    // Same shape as the G05 page, synthetic text: the claim joins two findings;
+    // the head is dense with its topic words but holds none of its figures.
+    const claim = "Acme's November 5 analysis of approved purchase requests found AI's share rose from 0.4% to 2.7% in a year; 94% of existing AI buyers increased spend.";
+    const head = [
+      'Approved purchase requests rose across every team this year.',
+      'Existing buyers found the analysis of purchase requests useful.',
+      'The share of approved requests rose again for existing buyers.',
+      'Buyers increased spend on approved purchase requests this year.',
+      'Analysis of purchase requests found existing buyers increased spend.',
+      'Acme says the share of approved requests rose for buyers.',
+    ];
+    const headText = Array.from({ length: 4 }, () => head.join(' ')).join(' ');
+    const figureSentence = 'In that period the share of software going to AI tools moved from 0.4% to 2.7%.';
+    const page = `${headText} ${filler(1450 - headText.length)} ${figureSentence} ${filler(420, 1)} ${PREV} ${TARGET} ${NEXT} ${filler(3900, 2)}`;
+    expect(page.length).toBeGreaterThan(5800);
+    expect(page.indexOf(figureSentence)).toBeGreaterThan(1400);
+    expect(page.indexOf(TARGET)).toBeGreaterThan(1900);
+    const source = await retrieveOne(claim, [page]);
+    expect(source.snippet).toContain(figureSentence);
+    expect(source.snippet).toContain(TARGET);
+    expect(source.snippet!.length).toBeLessThanOrEqual(CAP);
+  });
+
+  it('a figure is matched whole: 0.4% is not 0 and 4, and 94 percent is 94%', () => {
+    expect([...figuresOf('rose from 0.4% to 2.7%; 94 percent of 1,200 firms in 2025')]).toEqual(['0.4%', '2.7%', '94%', '1200', '2025']);
+    expect(figuresOf('version G05 shipped').size).toBe(0);
   });
 
   it('(ii) cherry-pick guard: the same figure for the wrong years and the right years\' other figure both reach the snippet', async () => {
