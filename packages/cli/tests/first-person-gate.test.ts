@@ -139,3 +139,44 @@ describe('the verify runner applies the gate on the grounded and the sources pat
     expect(seen.map((v) => v.status)).toEqual(['unverified']);
   });
 });
+
+describe('first-person source sentence (the claim rewritten into the third person)', () => {
+  // Live render 2026-12-02 (G01 on MCP): the model rewrote "agents in our fleet" as "agents in the fleet",
+  // so the claim text held no first-person word and the gate did not fire; the judge contradicted it.
+  const TEXT = 'Northwind notes.\n\nIn one working session in September, agents in our fleet made the same kind of mistake 7 times. The harbour bridge opened in 1932.';
+  const REWRITTEN = 'In one working session in September, agents in the fleet made the same kind of mistake 7 times.';
+
+  it('markFirstPersonSources marks a claim whose source sentence is first person, even when the claim text is not', async () => {
+    const { markFirstPersonSources } = await import('../cli/scan');
+    const out = markFirstPersonSources(TEXT, [claim(REWRITTEN), { ...claim('The harbour bridge opened in 1932.'), id: 'c2' }]);
+    expect(out).toHaveLength(2);
+    expect(out[0].firstPersonSource).toBe(true);
+    expect(out[1].firstPersonSource).toBeUndefined();
+  });
+
+  it('a text with no first-person sentence marks nothing and returns the same claims', async () => {
+    const { markFirstPersonSources } = await import('../cli/scan');
+    const claims = [claim('The harbour bridge opened in 1932.')];
+    expect(markFirstPersonSources('The harbour bridge opened in 1932.', claims)).toBe(claims);
+  });
+
+  it('a first person word only inside a URL in the source sentence does not mark it', async () => {
+    const { markFirstPersonSources } = await import('../cli/scan');
+    const t = 'The audit [found 2,600 errors](https://example.org/we-compared-tools) in total.';
+    expect(markFirstPersonSources(t, [claim('The audit found 2,600 errors in total.')])[0].firstPersonSource).toBeUndefined();
+  });
+
+  it('the gate fires on the mark: the rewritten claim is unverified unless a source names the speaker', () => {
+    const marked = { ...claim(REWRITTEN), firstPersonSource: true };
+    const out = firstPersonVerdict(marked, verdict('contradicted', [src('Other company outage report')]));
+    expect(out.status).toBe('unverified');
+    expect(out.explanation).toBe(FIRST_PERSON_NO_SPEAKER_EXPLANATION);
+    const named = { ...claim(REWRITTEN, 'Northwind Labs'), firstPersonSource: true };
+    expect(firstPersonVerdict(named, verdict('supported', [src('Northwind Labs fleet report')])).status).toBe('supported');
+  });
+
+  it('without the mark the rewritten claim is not gated (the mark is the only change)', () => {
+    const v = verdict('contradicted', [src('Other company outage report')]);
+    expect(firstPersonVerdict(claim(REWRITTEN), v)).toBe(v);
+  });
+});

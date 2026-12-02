@@ -41,6 +41,13 @@ export interface Claim {
    * and the judge request is exactly as before.
    */
   ownLink?: boolean;
+  /**
+   * Set by code (scan.ts markFirstPersonSources), never by a model: the input
+   * sentence this claim was extracted from speaks in the first person. The
+   * first-person gate reads it as well as the claim text, so a claim the model
+   * rewrote into the third person ("our fleet" -> "the fleet") is still gated.
+   */
+  firstPersonSource?: boolean;
   // P-08b NOTE (TQ-003): Add `dependencies?: string[]` — array of claim IDs that this
   // claim logically depends on being true. Required for true weakest-chain traversal and
   // full claim-graph visualization. Deferred from Kaggle branch to avoid complicating

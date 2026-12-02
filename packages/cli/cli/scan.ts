@@ -9,7 +9,7 @@ import type { Claim, VerificationResult, AnalysisState, RetrievalStatus } from '
 import { generateComplianceReport, type ComplianceReport } from '../compliance/report_generator.js';
 import { calculateRisk } from '../lib/overall-risk.js';
 import { citationSpans, isInsideReferences } from '../lib/citation.js';
-import { checkContextFields, contextShapeOf, hasReferenceWord, holdsOwnLink, withoutLinks } from '../lib/claim-context.js';
+import { checkContextFields, contextShapeOf, hasFirstPersonWord, hasReferenceWord, holdsOwnLink, withoutLinks } from '../lib/claim-context.js';
 import type { LLMProvider } from '../providers/base_provider.js';
 import { runAllRules, runRules, type Finding } from '../rules/index.js';
 import { isExtractionError, type ExtractionErrorReason } from '../providers/extraction-error.js';
@@ -469,8 +469,8 @@ export const CONTEXT_CALL_CONCURRENCY = 4;
 
 /** The claim without the fields only the scan's own code may set (context, ownLink). */
 function withoutEngineFields(claim: Claim): Claim {
-  if (!('context' in claim) && !('ownLink' in claim)) return claim;
-  const { context: _context, ownLink: _ownLink, ...rest } = claim;
+  if (!('context' in claim) && !('ownLink' in claim) && !('firstPersonSource' in claim)) return claim;
+  const { context: _context, ownLink: _ownLink, firstPersonSource: _firstPersonSource, ...rest } = claim;
   return rest;
 }
 
@@ -555,13 +555,30 @@ export function markOwnLinks(text: string, claims: Claim[]): Claim[] {
 }
 
 /**
+ * Mark each claim whose source sentence speaks in the first person
+ * (lib/claim-context.ts hasFirstPersonWord, URLs ignored), matched to its
+ * sentence by sentenceIndexesOfClaim as markOwnLinks does. The first-person gate
+ * (lib/verdict-guard.ts firstPersonVerdict) reads this mark as well as the claim
+ * text, so a model that rewrites "our fleet" as "the fleet" does not take the
+ * claim out of the gate. A claim matched to no sentence gets no mark. Requests
+ * are unchanged; only the verdict after the judge is affected.
+ */
+export function markFirstPersonSources(text: string, claims: Claim[]): Claim[] {
+  const sentences = splitSentences(text);
+  const firstPerson = sentences.map((s) => hasFirstPersonWord(s));
+  if (!firstPerson.some(Boolean)) return claims;
+  return claims.map((claim) => (sentenceIndexesOfClaim(sentences, claim.text).some((i) => firstPerson[i]) ? { ...claim, firstPersonSource: true } : claim));
+}
+
+/**
  * The claims of a scan from the extraction reply: sentence coverage
  * (guaranteeClaimPerSentence), then claim context (addClaimContext), then the
- * own-link mark (markOwnLinks).
+ * own-link mark (markOwnLinks), then the first-person source mark
+ * (markFirstPersonSources).
  */
 async function claimsFromExtraction(text: string, extracted: Claim[], provider: Pick<LLMProvider, 'extractContext'>): Promise<Claim[]> {
   const covered = guaranteeClaimPerSentence(text, extracted);
-  return markOwnLinks(text, await addClaimContext(text, covered, provider));
+  return markFirstPersonSources(text, markOwnLinks(text, await addClaimContext(text, covered, provider)));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

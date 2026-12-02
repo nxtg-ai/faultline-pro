@@ -437,12 +437,12 @@ function sourceNames(source: unknown, name: string): boolean {
  * unchanged, so stores that re-apply it on read serve the same result.
  */
 export function firstPersonVerdict<T extends VerificationResult>(
-  claim: { text: string; context?: { subject?: unknown }; citation?: unknown },
+  claim: { text: string; context?: { subject?: unknown }; citation?: unknown; firstPersonSource?: boolean },
   result: T,
 ): T {
   if (!result || typeof result !== 'object' || result.apiError === true) return result;
   // A citation claim's text is built from the work's fields (title, authors), not said by a speaker.
-  if (!claim || claim.citation || !hasFirstPersonWord(claim.text)) return result;
+  if (!claim || claim.citation || !(hasFirstPersonWord(claim.text) || claim.firstPersonSource === true)) return result;
   const notCheckable = isNotCheckable(result);
   if (!notCheckable && !BILLABLE_STATUSES.has(result.status as string)) return result;
   const subject = typeof claim.context?.subject === 'string' ? normaliseForMatch(claim.context.subject).toLowerCase() : '';
