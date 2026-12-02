@@ -114,6 +114,26 @@ export function hasFirstPersonWord(text: string): boolean {
 }
 
 /**
+ * "the author", "the writer" or "the speaker" as a whole phrase (any case, any
+ * run of whitespace), not followed by "of": "the author of the study" names
+ * someone else's work, not the text's own speaker.
+ */
+const SPEAKER_REFERENT = /(?<![\p{L}\p{N}_])the\s+(?:author|writer|speaker)(?![\p{L}\p{N}_])(?!\s+of(?![\p{L}\p{N}_]))/iu;
+
+/**
+ * True when `text`, with URLs taken out (withoutUrls), refers to the text's own
+ * speaker as "the author", "the writer" or "the speaker" (SPEAKER_REFERENT). An
+ * extraction model may rewrite "I work alongside ..." as "The author works
+ * alongside ..."; the first-person gate (lib/verdict-guard.ts firstPersonVerdict)
+ * treats such a claim as first person. "The author of the 2025 study found ..."
+ * does not count.
+ */
+export function hasSpeakerReferent(text: string): boolean {
+  if (typeof text !== 'string') return false;
+  return SPEAKER_REFERENT.test(withoutUrls(text));
+}
+
+/**
  * The context call's rule for the four fields, shared by every provider that
  * implements the call so a field means the same thing whichever model answers.
  */

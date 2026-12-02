@@ -9,7 +9,7 @@
  * 1.18.11.3).
  */
 import type { ClaimStatus, ProviderVote, VerificationResult } from '../types.js';
-import { hasFirstPersonWord, normaliseForMatch } from './claim-context.js';
+import { hasFirstPersonWord, hasSpeakerReferent, normaliseForMatch } from './claim-context.js';
 
 /** The only statuses a completed verdict may carry. `loading` and `skipped` are UI states, never verdicts. */
 export const VERDICT_STATUSES = ['supported', 'contradicted', 'mixed', 'unverified'] as const;
@@ -409,9 +409,15 @@ export const FIRST_PERSON_NO_SPEAKER_SOURCE_EXPLANATION =
 export const FIRST_PERSON_NO_SPEAKER_EXPLANATION =
   'First-person claim: the text does not name the speaker, so no source can be tied to them.';
 
-/** True when a source's title, excerpts or snippet holds `name` (whitespace and quote marks normalised, any case). */
+/**
+ * True when a source's title, excerpts or snippet holds `name` (whitespace and
+ * quote marks normalised, any case). A copy of the text under check
+ * (`copyOfInput: true`, lib/self-copy.ts) never counts: the text naming its own
+ * speaker is not an independent source about them.
+ */
 function sourceNames(source: unknown, name: string): boolean {
   if (!source || typeof source !== 'object') return false;
+  if ((source as { copyOfInput?: unknown }).copyOfInput === true) return false;
   const s = source as { title?: unknown; excerpts?: unknown; snippet?: unknown };
   const texts: unknown[] = [s.title, s.snippet, ...(Array.isArray(s.excerpts) ? s.excerpts : [])];
   return texts.some((t) => typeof t === 'string' && normaliseForMatch(t).toLowerCase().includes(name));
@@ -421,10 +427,13 @@ function sourceNames(source: unknown, name: string): boolean {
  * The first-person gate, applied after the judge on every verify path (the
  * verify runner, right after abstainWithoutSource). For a claim whose text has
  * a first-person word outside quotation marks (lib/claim-context.ts
- * hasFirstPersonWord):
+ * hasFirstPersonWord), whose text refers to "the author", "the writer" or "the
+ * speaker" (hasSpeakerReferent), or whose source sentence is first person
+ * (`firstPersonSource`):
  * - a supported, contradicted or mixed verdict stands only when at least one of
  *   its sources' title, excerpts or snippet contains the claim's context
- *   `subject` (the speaker's name; any case). With no subject, or no such
+ *   `subject` (the speaker's name; any case). A copy of the text under check
+ *   (`copyOfInput: true`) never counts as such a source. With no subject, or no such
  *   source, it becomes `unverified` with a first-person explanation; its sources
  *   and other fields are kept;
  * - a not-checkable result becomes plain `unverified` with that explanation:
@@ -442,7 +451,7 @@ export function firstPersonVerdict<T extends VerificationResult>(
 ): T {
   if (!result || typeof result !== 'object' || result.apiError === true) return result;
   // A citation claim's text is built from the work's fields (title, authors), not said by a speaker.
-  if (!claim || claim.citation || !(hasFirstPersonWord(claim.text) || claim.firstPersonSource === true)) return result;
+  if (!claim || claim.citation || !(hasFirstPersonWord(claim.text) || hasSpeakerReferent(claim.text) || claim.firstPersonSource === true)) return result;
   const notCheckable = isNotCheckable(result);
   if (!notCheckable && !BILLABLE_STATUSES.has(result.status as string)) return result;
   const subject = typeof claim.context?.subject === 'string' ? normaliseForMatch(claim.context.subject).toLowerCase() : '';
