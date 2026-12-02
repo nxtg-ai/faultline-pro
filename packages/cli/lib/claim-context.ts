@@ -113,12 +113,18 @@ export function hasFirstPersonWord(text: string): boolean {
   return false;
 }
 
+/** Whitespace and opening quotation marks allowed before a claim's first word. */
+const CLAIM_START = `^[\\s"'“”‘’„«»]*`;
+
 /**
- * "the author", "the writer" or "the speaker" as a whole phrase (any case, any
- * run of whitespace), not followed by "of": "the author of the study" names
- * someone else's work, not the text's own speaker.
+ * "the author", "the writer" or "the speaker" as the claim's subject: the
+ * claim's first words (after optional whitespace or an opening quotation mark),
+ * any case, any run of whitespace, not followed by "of" ("the author of the
+ * study" names someone else's work, not the text's own speaker). The phrase
+ * anywhere else, as an object ("paid the author") or inside quoted speech, does
+ * not count.
  */
-const SPEAKER_REFERENT = /(?<![\p{L}\p{N}_])the\s+(?:author|writer|speaker)(?![\p{L}\p{N}_])(?!\s+of(?![\p{L}\p{N}_]))/iu;
+const SPEAKER_REFERENT = new RegExp(`${CLAIM_START}the\\s+(?:author|writer|speaker)(?![\\p{L}\\p{N}_])(?!\\s+of(?![\\p{L}\\p{N}_]))`, 'iu');
 
 /**
  * True when `text`, with URLs taken out (withoutUrls), refers to the text's own
@@ -134,13 +140,18 @@ export function hasSpeakerReferent(text: string): boolean {
 }
 
 /**
- * A self-introduction in a claim: "I'm <Name>", "I am <Name>", "my name is <Name>"
- * (or "My name is"), where <Name> is 1 to 4 words each starting with a capital
- * letter. A possessive stays part of the name ("I am Northwind's CTO" gives
- * "Northwind's CTO"); the name stops at the first word that does not start with a
- * capital, or at punctuation other than an apostrophe or hyphen.
+ * A self-introduction at the claim's start (after optional whitespace or an
+ * opening quotation mark): "I'm <Name>", "I am <Name>", "my name is <Name>" (or
+ * "My name is"), where <Name> is 2 to 4 words each starting with a capital
+ * letter (any script: "José Silva"). A possessive stays part of the name ("I am
+ * Northwind's CTO" gives "Northwind's CTO"); the name stops at the first word
+ * that does not start with a capital, or at punctuation other than an
+ * apostrophe or hyphen. One capitalised word ("I'm Canadian", "I'm Ann") is no
+ * name, and a self-introduction later in the claim or inside quoted speech
+ * ("someone who said “I am Dana Reed”") does not count.
  */
-const SELF_INTRODUCTION = /\b(?:I['’]m|I am|[Mm]y name is)\s+([A-Z][\w'’-]*(?:\s+[A-Z][\w'’-]*){0,3})/;
+const NAME_WORD = `\\p{Lu}[\\p{L}\\p{M}'’-]*`;
+const SELF_INTRODUCTION = new RegExp(`${CLAIM_START}(?:I['’]m|I am|[Mm]y name is)\\s+(${NAME_WORD}(?:\\s+${NAME_WORD}){1,3})`, 'u');
 
 /**
  * The name a claim gives its own speaker in a self-introduction
@@ -341,25 +352,41 @@ const CONTENT_STOPWORDS: ReadonlySet<string> = new Set([
   'his', 'her', 'hers', 'she', 'him', 'you', 'your', 'who', 'whom', 'which', 'what', 'when', 'where', 'will', 'would',
   'can', 'could', 'should', 'also', 'not', 'there', 'here', 'such', 'about', 'very',
   'author', 'writer', 'speaker',
+  // Two-letter function words: dropped like every short lowercase token, also when capitalised at a sentence start.
+  'an', 'as', 'at', 'be', 'by', 'do', 'he', 'if', 'in', 'is', 'it', 'me', 'my', 'no', 'of', 'on', 'or', 'so', 'to', 'up', 'us', 'we',
 ]);
 
+/** One content-word token: its normalised form, and whether it is a capitalised name (see contentTokens). */
+export interface ContentToken { word: string; name: boolean }
+
 /**
- * The content words of `text`, for matching a rewritten claim to its sentence
- * (cli/scan.ts sentenceIndexesOfClaimWithFallback) and for choosing the
- * sentences of a long search excerpt (providers/parallel_search_retriever.ts
- * claimAwareSnippet): URLs taken out (withoutUrls), lowercased,
- * split into runs of letters and digits; kept are every number and every other
- * token of 3 or more characters that is not in CONTENT_STOPWORDS; a trailing "s"
- * is stripped from a token longer than 3 characters ("agents" -> "agent",
- * "works" -> "work"), so a plural or a third-person verb matches its base form.
+ * The content-word tokens of `text`: URLs taken out (withoutUrls), split into
+ * runs of letters and digits, lowercased; kept are every number, every token
+ * that starts with a capital letter and has 2 or more characters (a name such as
+ * "Bo"; `name: true`), and every other token of 3 or more characters, none of
+ * them in CONTENT_STOPWORDS; a trailing "s" is stripped from a token longer than
+ * 3 characters ("agents" -> "agent", "works" -> "work"), so a plural or a
+ * third-person verb matches its base form.
  */
-export function contentWords(text: string): Set<string> {
-  const out = new Set<string>();
+export function contentTokens(text: string): ContentToken[] {
+  const out: ContentToken[] = [];
   if (typeof text !== 'string') return out;
-  for (const token of withoutUrls(text).toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []) {
+  for (const raw of withoutUrls(text).match(/[\p{L}\p{N}]+/gu) ?? []) {
+    const token = raw.toLowerCase();
     const isNumber = /^\d+$/.test(token);
-    if (!isNumber && (token.length < 3 || CONTENT_STOPWORDS.has(token))) continue;
-    out.add(!isNumber && token.length > 3 && token.endsWith('s') ? token.slice(0, -1) : token);
+    const name = !isNumber && /^\p{Lu}/u.test(raw) && raw.length >= 2;
+    if (!isNumber && ((!name && token.length < 3) || CONTENT_STOPWORDS.has(token))) continue;
+    out.push({ word: !isNumber && token.length > 3 && token.endsWith('s') ? token.slice(0, -1) : token, name });
   }
   return out;
+}
+
+/**
+ * The content words of `text` (contentTokens), for matching a rewritten claim to
+ * its sentence (cli/scan.ts sentenceIndexesOfClaimWithFallback) and for choosing
+ * the sentences of a long search excerpt (providers/parallel_search_retriever.ts
+ * claimAwareSnippet).
+ */
+export function contentWords(text: string): Set<string> {
+  return new Set(contentTokens(text).map((t) => t.word));
 }

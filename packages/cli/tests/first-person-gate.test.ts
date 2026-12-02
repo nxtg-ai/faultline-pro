@@ -193,7 +193,8 @@ describe('speaker twins: a first-person sentence rewritten as "The author ..." (
 
   it('contentWords: numbers kept, short and stop words dropped, a trailing s stripped, URLs ignored', async () => {
     const { contentWords } = await import('../cli/scan');
-    expect([...contentWords(TWIN)].sort()).toEqual(['30', 'agent', 'alongside', 'more', 'other', 'work']);
+    // "AI" is kept: a capitalised token of 2 or more characters counts (review F4).
+    expect([...contentWords(TWIN)].sort()).toEqual(['30', 'agent', 'ai', 'alongside', 'more', 'other', 'work']);
     expect([...contentWords('See https://example.org/agents-everywhere for 2 runs.')].sort()).toEqual(['2', 'run', 'see']);
   });
 
@@ -276,10 +277,13 @@ describe('speaker twins: a first-person sentence rewritten as "The author ..." (
 });
 
 describe('speaker referents: "the author", "the writer", "the speaker" count as first person for the gate', () => {
-  it('hasSpeakerReferent: the whole phrase, any case, not followed by "of", URLs ignored', async () => {
+  it('hasSpeakerReferent: the claim\'s first words, any case, not followed by "of", URLs ignored', async () => {
     const { hasSpeakerReferent } = await import('../lib/claim-context');
     expect(hasSpeakerReferent('The author works alongside more than 30 other AI agents.')).toBe(true);
-    expect(hasSpeakerReferent('As THE  WRITER notes, the queue doubled.')).toBe(true);
+    expect(hasSpeakerReferent('THE  WRITER notes the queue doubled.')).toBe(true);
+    expect(hasSpeakerReferent('“The writer sold 50 copies,” the editor said.')).toBe(true);
+    // Not the claim's subject (review F2): an object, a later clause, quoted speech.
+    expect(hasSpeakerReferent('As THE  WRITER notes, the queue doubled.')).toBe(false);
     expect(hasSpeakerReferent("The speaker's team shipped 12 releases.")).toBe(true);
     expect(hasSpeakerReferent('The author of the 2025 Stanford study found 40% of answers were wrong.')).toBe(false);
     expect(hasSpeakerReferent('The writer of record filed 3 claims.')).toBe(false);
@@ -373,5 +377,64 @@ describe('a self-introduction names the speaker when extraction set no subject (
   it('a context subject, when set, is used instead of the self-introduction', () => {
     const out = firstPersonVerdict(claim(G02, 'Northwind Labs'), verdict('supported', [authorsPage]));
     expect(out.status).toBe('unverified');
+  });
+});
+
+describe('review round 1 (PR #176, fresh codex seat)', () => {
+  const FIRST = 'Agents in our fleet ran 1,200 jobs last week.';
+
+  it('F2: "the author" as an object, or inside quoted speech, is not the speaker', async () => {
+    const { hasSpeakerReferent } = await import('../lib/claim-context');
+    const v = verdict('supported', [src('Publisher advance records')]);
+    expect(hasSpeakerReferent('The publisher paid the author a $5,000 advance.')).toBe(false);
+    expect(firstPersonVerdict(claim('The publisher paid the author a $5,000 advance.'), v)).toBe(v);
+    expect(hasSpeakerReferent('The editor quoted “The writer sold 50 copies” in the review.')).toBe(false);
+    expect(firstPersonVerdict(claim('The editor quoted “The writer sold 50 copies” in the review.'), v)).toBe(v);
+    // Still: the subject at the start is gated; "the author of" is not.
+    expect(firstPersonVerdict(claim('The author works alongside more than 30 other AI agents.'), v).status).toBe('unverified');
+    expect(firstPersonVerdict(claim('The author of the study found 40% of answers were wrong.'), v)).toBe(v);
+  });
+
+  it('F4: a name the claim holds keeps it off a first-person sentence that lacks the name', async () => {
+    const { markFirstPersonSources, markSourceSentences, sentenceIndexesOfClaimWithFallback, splitSentences } = await import('../cli/scan');
+    const input = 'Bo sent parcels by rail to Lima. I shipped parcels by rail to Lima.';
+    const bo = 'Bo shipped parcels to Lima by rail.';
+    const [out] = markSourceSentences(input, markFirstPersonSources(input, [claim(bo)]));
+    expect(out).not.toHaveProperty('firstPersonSource');
+    // With only the first-person sentence, the name rule alone keeps it unmapped (4 of 5 words shared).
+    const only = 'I shipped parcels by rail to Lima.';
+    expect(sentenceIndexesOfClaimWithFallback(splitSentences(only), bo)).toEqual([]);
+    expect(markFirstPersonSources(only, [claim(bo)])[0]).not.toHaveProperty('firstPersonSource');
+  });
+
+  it('F6: a self-introduction counts only at the claim\'s start, never inside quoted speech', async () => {
+    const { selfIntroducedName } = await import('../lib/claim-context');
+    expect(selfIntroducedName('I interviewed someone who said “I am Dana Reed” on Friday.')).toBeUndefined();
+    expect(selfIntroducedName('“I am Dana Reed,” she said.')).toBe('Dana Reed');
+    const out = firstPersonVerdict(claim('I interviewed someone who said “I am Dana Reed” on Friday.'), verdict('supported', [src('Dana Reed interview notes')]));
+    expect(out.status).toBe('unverified');
+    expect(out.explanation).toBe(FIRST_PERSON_NO_SPEAKER_EXPLANATION);
+  });
+
+  it('F7: Unicode capitals count; a single capitalised word is no name', async () => {
+    const { selfIntroducedName } = await import('../lib/claim-context');
+    expect(selfIntroducedName("I'm José Silva and I run the lab.")).toBe('José Silva');
+    expect(selfIntroducedName("I'm Øyvind Ærø and I run the lab.")).toBe('Øyvind Ærø');
+    expect(selfIntroducedName("I'm Canadian and manage the lab.")).toBeUndefined();
+    expect(selfIntroducedName("I'm Ann and I manage the lab.")).toBeUndefined();
+    const v = verdict('supported', [src('Ann Lee lab profile')]);
+    expect(firstPersonVerdict(claim("I'm Ann and I manage the lab."), v).explanation).toBe(FIRST_PERSON_NO_SPEAKER_EXPLANATION);
+    expect(firstPersonVerdict(claim("I'm José Silva and I run the lab."), verdict('supported', [src('José Silva, lab director')])).status).toBe('supported');
+  });
+
+  it('F8: the speaker name matches whole words, first letter exact (tightens the subject check too)', () => {
+    const gated = firstPersonVerdict(claim(FIRST, 'Ann'), verdict('supported', [src('Annual lab review')]));
+    expect(gated.status).toBe('unverified');
+    expect(gated.explanation).toBe(FIRST_PERSON_NO_SPEAKER_SOURCE_EXPLANATION);
+    expect(firstPersonVerdict(claim(FIRST, 'Rose'), verdict('supported', [src('Fleet sizes', ['Sales rose 4% as the fleet grew.'])])).status).toBe('unverified');
+    const kept = verdict('supported', [src('Rose Kim fleet notes')]);
+    expect(firstPersonVerdict(claim(FIRST, 'Rose'), kept)).toBe(kept);
+    const upper = verdict('supported', [src('Post', ['NORTHWIND LABS said the fleet ran 1,200 jobs.'])]);
+    expect(firstPersonVerdict(claim(FIRST, 'Northwind Labs'), upper)).toBe(upper);
   });
 });

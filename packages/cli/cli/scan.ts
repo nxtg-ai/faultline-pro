@@ -9,7 +9,7 @@ import type { Claim, VerificationResult, AnalysisState, RetrievalStatus } from '
 import { generateComplianceReport, type ComplianceReport } from '../compliance/report_generator.js';
 import { calculateRisk } from '../lib/overall-risk.js';
 import { citationSpans, isInsideReferences } from '../lib/citation.js';
-import { checkContextFields, contentWords, contextShapeOf, hasFirstPersonWord, hasReferenceWord, holdsOwnLink, withoutLinks, withoutUrls } from '../lib/claim-context.js';
+import { checkContextFields, contentTokens, contentWords, contextShapeOf, hasFirstPersonWord, hasReferenceWord, holdsOwnLink, withoutLinks, withoutUrls } from '../lib/claim-context.js';
 import type { LLMProvider } from '../providers/base_provider.js';
 import { runAllRules, runRules, type Finding } from '../rules/index.js';
 import { isExtractionError, type ExtractionErrorReason } from '../providers/extraction-error.js';
@@ -420,7 +420,9 @@ export const CONTENT_SHARED_MIN = 3;
  * the one sentence with the highest overlap only when overlap >= 0.6
  * (CONTENT_OVERLAP_MIN) AND at least 3 words are shared (CONTENT_SHARED_MIN). Two
  * sentences tied for the highest overlap map to none; so does a claim with no
- * content words. Used by markFirstPersonSources and markSourceSentences only.
+ * content words, and a claim holding a capitalised name (contentTokens) that
+ * the best sentence lacks ("Bo shipped ..." never maps to "I shipped ...").
+ * Used by markFirstPersonSources and markSourceSentences only.
  */
 export function sentenceIndexesOfClaimWithFallback(sentences: string[], claimText: string): number[] {
   const direct = sentenceIndexesOfClaim(sentences, claimText);
@@ -446,6 +448,9 @@ export function sentenceIndexesOfClaimWithFallback(sentences: string[], claimTex
     }
   });
   if (best < 0 || tied || bestOverlap < CONTENT_OVERLAP_MIN || bestShared < CONTENT_SHARED_MIN) return [];
+  // A name in the claim the sentence does not hold means the claim is about someone else.
+  const bestWords = contentWords(sentences[best]);
+  if (contentTokens(claimText).some((t) => t.name && !bestWords.has(t.word))) return [];
   return [best];
 }
 
