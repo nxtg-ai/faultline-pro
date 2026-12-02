@@ -114,7 +114,7 @@ export function sourceRefs(sources) {
   return (Array.isArray(sources) ? sources : []).map((s) => {
     const excerpts = Array.isArray(s?.excerpts) ? s.excerpts.filter((e) => typeof e === 'string').join(' ') : '';
     const text = excerpts || (typeof s?.snippet === 'string' ? s.snippet : '');
-    return { host: hostOf(s?.uri), title: typeof s?.title === 'string' ? s.title : '', excerpt: text.slice(0, 300) };
+    return { host: hostOf(s?.uri), title: typeof s?.title === 'string' ? s.title : '', excerpt: text.slice(0, 300), ...(s?.copyOfInput === true ? { copyOfInput: true } : {}) };
   });
 }
 

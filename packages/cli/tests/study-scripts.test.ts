@@ -195,6 +195,8 @@ describe('context-fields-study.mjs', () => {
     expect(refs[1]).toEqual({ host: 'news.example', title: 'Story', excerpt: 'A snippet only.' });
     expect(refs[2]).toEqual({ host: null, title: '', excerpt: '' });
     expect(st.sourceRefs(undefined)).toEqual([]);
+    expect(st.sourceRefs([{ uri: 'https://c.example/x', title: 'Copy', excerpts: ['t'], copyOfInput: true }])[0].copyOfInput).toBe(true);
+    expect('copyOfInput' in st.sourceRefs([{ uri: 'https://c.example/x', title: 'Not', excerpts: ['t'] }])[0]).toBe(false);
   });
 
   it('runs the real engine on the mock provider: one row per run, the mapped claim judged, paced per model call', async () => {
