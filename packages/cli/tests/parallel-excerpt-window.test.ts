@@ -272,3 +272,29 @@ describe('confirm round (PR #177): support never hides a fitting contradiction',
   });
 });
 
+describe('confirm round 2 (PR #177): every claim figure and a contradiction reach the judge', () => {
+  it('a joined claim with three figures: one sentence per claim figure and one other-figure sentence, after long other-figure sentences', () => {
+    const claim = "Acme's survey found buyer adoption rose from 12% to 31% while churn among buyers fell to 4%.";
+    /** A topic sentence of about `chars` characters holding `figure`. */
+    const long = (chars: number, figure: string, tag: string): string => {
+      let body = `Acme survey buyers adoption ${tag} rose ${figure}`;
+      while (body.length < chars - 1) body += ' across regional teams';
+      return `${body}.`;
+    };
+    const others = [long(500, '55%', 'alpha'), long(200, '47%', 'beta'), long(130, '63%', 'gamma')];
+    const twelves = [long(260, '12%', 'one'), long(250, '12%', 'two'), long(240, '12%', 'three'), long(230, '12%', 'four')];
+    // About 150 characters each, one topic word each: too long to squeeze into what the interleave leaves.
+    const thirtyOne = 'Adoption reached 31% by the end of the period, according to the follow-up notes kept by the regional office staff during the closing review.';
+    const four = 'Churn was 4% in the last quarter, according to the follow-up notes kept by the regional office staff during the closing review of accounts.';
+    const excerpts = [others.join(' '), twelves.join(' '), `${thirtyOne} ${four} ${filler(600)}`];
+    expect(excerpts.join(' … ').length).toBeGreaterThan(CAP);
+    const snippet = claimAwareSnippet(excerpts, claim, CAP)!;
+    expect(snippet).not.toBeNull();
+    expect(twelves.some((s) => snippet.includes(s))).toBe(true);
+    expect(snippet).toContain(thirtyOne);
+    expect(snippet).toContain(four);
+    expect(others.some((s) => snippet.includes(s))).toBe(true);
+    expect(snippet.length).toBeLessThanOrEqual(CAP);
+  });
+});
+

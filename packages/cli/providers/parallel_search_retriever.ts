@@ -400,8 +400,12 @@ export function figuresOf(text: string): Set<string> {
  *   chosen for its score.
  * - First, the best contradiction candidate (a scoring sentence holding a
  *   figure that is not one of the claim's, at most `cap` long; most topic words,
- *   then the earlier one) is reserved, so a page with one always shows the judge
+ *   then the shorter, then the earlier one) is reserved, so a page with one always shows the judge
  *   one (ruling al:77e2c5bf39aa2afb). If the result somehow holds none, null.
+ * - Then, for each of the claim's figures in claim order that no chosen
+ *   sentence holds yet, the best scoring sentence holding it (most topic
+ *   words, then shorter, then earlier), so every figure of a joined claim
+ *   reaches the judge.
  * - Only sentences scoring 1 or more are taken, in this order, each while it
  *   fits (one that does not fit is skipped), and a sentence whose text
  *   (trimmed, whitespace collapsed, lowercased) is already taken is never
@@ -437,15 +441,16 @@ export function claimAwareSnippet(excerpts: string[], claimText: string, cap: nu
     let score = 0;
     for (const w of contentWords(text)) if (topic.has(w)) score += 1;
     const found = figuresOf(text);
-    let figures = 0;
-    for (const f of found) if (claimFigures.has(f)) figures += 1;
-    let otherFigure = false;
-    for (const f of found) if (!claimFigures.has(f)) otherFigure = true;
-    return { i, score, figures, anyFigure: found.size > 0, otherFigure, length: text.trim().length };
+    const held = new Set([...found].filter((f) => claimFigures.has(f)));
+    const otherFigure = [...found].some((f) => !claimFigures.has(f));
+    return { i, score, figures: held.size, held, anyFigure: found.size > 0, otherFigure, length: text.trim().length };
   }).filter((s) => s.score > 0);
   // Contradiction candidates (ruling al:77e2c5bf39aa2afb): a topic sentence
   // holding a figure that is not one of the claim's, no longer than the cap.
-  const candidates = scored.filter((s) => s.otherFigure && s.length <= cap).sort(byScore);
+  // Ranked most topic words, then shorter, then earlier.
+  const byScoreShort = (a: { i: number; score: number; length: number }, b: { i: number; score: number; length: number }) =>
+    b.score - a.score || a.length - b.length || a.i - b.i;
+  const candidates = scored.filter((s) => s.otherFigure && s.length <= cap).sort(byScoreShort);
   const tier1 = scored.filter((s) => s.figures > 0).sort((a, b) => b.figures - a.figures || byScore(a, b));
   const otherFigures = scored.filter((s) => s.figures === 0 && s.anyFigure).sort(byScore);
   const figureFree = scored.filter((s) => !s.anyFigure).sort(byScore);
@@ -475,6 +480,15 @@ export function claimAwareSnippet(excerpts: string[], claimText: string, cap: nu
   // any other pick, the best contradiction candidate that fits alone is reserved.
   for (const { i } of candidates) {
     if (fits([i])) { take([i]); break; }
+  }
+  // Figure coverage: each of the claim's figures, in claim order, that no
+  // chosen sentence holds yet gets its best sentence (most topic words, then
+  // shorter, then earlier), so a joined claim shows the judge every figure.
+  for (const figure of claimFigures) {
+    if (scored.some((s) => chosen.has(s.i) && s.held.has(figure))) continue;
+    for (const { i } of scored.filter((s) => s.held.has(figure)).sort(byScoreShort)) {
+      if (fresh(i) && fits([i])) { take([i]); break; }
+    }
   }
   for (const { i } of figured) if (fresh(i) && fits([i])) take([i]);
   for (const { i } of figured) {
