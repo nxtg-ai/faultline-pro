@@ -469,8 +469,8 @@ export const CONTEXT_CALL_CONCURRENCY = 4;
 
 /** The claim without the fields only the scan's own code may set (context, ownLink). */
 function withoutEngineFields(claim: Claim): Claim {
-  if (!('context' in claim) && !('ownLink' in claim) && !('firstPersonSource' in claim)) return claim;
-  const { context: _context, ownLink: _ownLink, firstPersonSource: _firstPersonSource, ...rest } = claim;
+  if (!('context' in claim) && !('ownLink' in claim) && !('firstPersonSource' in claim) && !('sourceSentences' in claim)) return claim;
+  const { context: _context, ownLink: _ownLink, firstPersonSource: _firstPersonSource, sourceSentences: _sourceSentences, ...rest } = claim;
   return rest;
 }
 
@@ -578,7 +578,35 @@ export function markFirstPersonSources(text: string, claims: Claim[]): Claim[] {
  */
 async function claimsFromExtraction(text: string, extracted: Claim[], provider: Pick<LLMProvider, 'extractContext'>): Promise<Claim[]> {
   const covered = guaranteeClaimPerSentence(text, extracted);
-  return markFirstPersonSources(text, markOwnLinks(text, await addClaimContext(text, covered, provider)));
+  return markSourceSentences(text, markFirstPersonSources(text, markOwnLinks(text, await addClaimContext(text, covered, provider))));
+}
+
+/**
+ * Record, for each claim, the input sentence(s) it was extracted from (matched by
+ * sentenceIndexesOfClaim) with the sentences next to each, for the self-copy guard
+ * (lib/self-copy.ts). Set by code only. A claim matched to no sentence gets none,
+ * so no source can be called a copy for it.
+ */
+/** A claim as returned to callers: sourceSentences is internal to verification (the self-copy guard) and is not returned. */
+export function publicClaims(claims: Claim[]): Claim[] {
+  return claims.map((c) => {
+    if (!('sourceSentences' in c)) return c;
+    const { sourceSentences: _s, ...rest } = c;
+    return rest;
+  });
+}
+
+export function markSourceSentences(text: string, claims: Claim[]): Claim[] {
+  const sentences = splitSentences(text);
+  return claims.map((claim) => {
+    const idx = sentenceIndexesOfClaim(sentences, claim.text);
+    if (idx.length === 0) return claim;
+    const sourceSentences = idx.map((i) => ({
+      sentence: sentences[i],
+      neighbours: [sentences[i - 1], sentences[i + 1]].filter((x): x is string => typeof x === 'string' && x.trim() !== ''),
+    }));
+    return { ...claim, sourceSentences };
+  });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -645,7 +673,7 @@ export async function scan(
     input: text.substring(0, 200),
     ...inputFingerprint(text),
     provider: extractionProvider.name,
-    claims,
+    claims: publicClaims(claims),
     verifications,
     overallRisk,
     complianceReport,
@@ -744,7 +772,7 @@ async function runFullVerification(
     input: context.text?.substring(0, 200) ?? '',
     ...(context.text !== undefined ? inputFingerprint(context.text) : {}),
     provider: context.provider,
-    claims,
+    claims: publicClaims(claims),
     verifications: run.verifications,
     overallRisk,
     complianceReport,

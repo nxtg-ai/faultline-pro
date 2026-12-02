@@ -15,6 +15,7 @@ import { OpenAIWebSearchRetriever } from '../providers/openai_web_search_retriev
 import { ParallelSearchRetriever } from '../providers/parallel_search_retriever.js';
 import { RetrievalError } from '../providers/retrieval-error.js';
 import { contextEntries, contextSearchTerms } from '../lib/claim-context.js';
+import { COPY_NOTE, copiesExplanation, partitionCopies } from '../lib/self-copy.js';
 import { sanitizeVerifyError } from '../services/verify-error.js';
 import type { GroundingMode } from './grounding.js';
 import { consensusVerify, type NamedProvider } from '../consensus/consensus_engine.js';
@@ -596,6 +597,22 @@ export async function retrieveThenVerify(
     const failure = new RetrievalError('provider_error', new Error(`${retriever.name} resolved no source`));
     return notCheckedResult(claim, failure.message, failure.reason);
   }
+  // Self-copy guard (lib/self-copy.ts): a source holding the claim's source sentence AND a
+  // neighbouring sentence verbatim is a copy of the text under check. It is not shown to
+  // the judge and is returned marked, so the reader sees why it did not count. With no
+  // copy found the judge request is exactly as before.
+  const { kept, copies } = partitionCopies(sources, claim.sourceSentences);
+  const markedCopies: Source[] = copies.map((c) => ({ ...c, copyOfInput: true, note: COPY_NOTE }));
+  if (copies.length > 0 && kept.length === 0) {
+    return {
+      claimId: claim.id,
+      status: 'unverified',
+      explanation: `The only sources found were copies of the text under check, so nothing independent was found. ${copiesExplanation(copies.length)}`,
+      sources: markedCopies,
+      provenance: { provider: providerName, model: provider.modelId, verifiedAt: new Date().toISOString(), retriever: retriever.name, retrievedAt },
+    } as VerificationResult;
+  }
+  sources = kept;
   if (typeof provider.verifyClaimGrounded !== 'function') {
     return notCheckedResult(claim, 'The verify provider cannot judge a claim against supplied sources, so this claim was not checked.', 'provider_error');
   }
@@ -617,9 +634,12 @@ export async function retrieveThenVerify(
   return {
     ...judged,
     claimId: claim.id,
-    // The retrieved set, whatever the judge echoed back. None on a claim the
-    // judge said the sources do not address (notCheckableVerdict).
-    sources: isNotCheckable(judged) ? [] : sources,
+    ...(copies.length > 0 && typeof judged.explanation === 'string'
+      ? { explanation: `${judged.explanation} ${copiesExplanation(copies.length)}`.trim() } : {}),
+    // The retrieved set the judge saw, whatever it echoed back, then any copies of the
+    // text under check, marked. None on a claim the judge said the sources do not
+    // address (notCheckableVerdict).
+    sources: isNotCheckable(judged) ? [] : [...sources, ...markedCopies],
     provenance: {
       provider: providerName,
       model: typeof own?.model === 'string' && own.model.length > 0 ? own.model : provider.modelId,

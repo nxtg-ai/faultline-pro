@@ -48,6 +48,13 @@ export interface Claim {
    * rewrote into the third person ("our fleet" -> "the fleet") is still gated.
    */
   firstPersonSource?: boolean;
+  /**
+   * Set by code (scan.ts markSourceSentences), never by a model: the input
+   * sentence(s) this claim was extracted from, each with the sentences next to
+   * it. The self-copy guard (lib/self-copy.ts) uses them to tell a copy of the
+   * text under check from independent evidence.
+   */
+  sourceSentences?: Array<{ sentence: string; neighbours: string[] }>;
   // P-08b NOTE (TQ-003): Add `dependencies?: string[]` — array of claim IDs that this
   // claim logically depends on being true. Required for true weakest-chain traversal and
   // full claim-graph visualization. Deferred from Kaggle branch to avoid complicating
@@ -109,6 +116,15 @@ export interface Source {
    * model's reply; `snippet` above is model-derived and is not evidence.
    */
   evidence?: SourceEvidence;
+  /**
+   * Set by the self-copy guard (lib/self-copy.ts): this result is a copy of the
+   * text under check (it holds the claim's source sentence and a neighbouring
+   * sentence verbatim), so it was not shown to the judge and did not count as
+   * evidence. Shown so the reader can see why.
+   */
+  copyOfInput?: boolean;
+  /** "copy of the text under check" when copyOfInput is set. */
+  note?: string;
 }
 
 /**
