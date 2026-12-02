@@ -9,7 +9,7 @@ import type { Claim, VerificationResult, AnalysisState, RetrievalStatus } from '
 import { generateComplianceReport, type ComplianceReport } from '../compliance/report_generator.js';
 import { calculateRisk } from '../lib/overall-risk.js';
 import { citationSpans, isInsideReferences } from '../lib/citation.js';
-import { checkContextFields, contextShapeOf, hasFirstPersonWord, hasReferenceWord, holdsOwnLink, withoutLinks, withoutUrls } from '../lib/claim-context.js';
+import { checkContextFields, contentTokens, contentWords, contextShapeOf, hasFirstPersonWord, hasReferenceWord, holdsOwnLink, withoutLinks, withoutUrls } from '../lib/claim-context.js';
 import type { LLMProvider } from '../providers/base_provider.js';
 import { runAllRules, runRules, type Finding } from '../rules/index.js';
 import { isExtractionError, type ExtractionErrorReason } from '../providers/extraction-error.js';
@@ -404,46 +404,7 @@ export function sentenceIndexesOfClaim(sentences: string[], claimText: string): 
   return out;
 }
 
-/** Words left out of contentWords: function words, and the speaker referents that stand in for a first-person pronoun. */
-const CONTENT_STOPWORDS: ReadonlySet<string> = new Set([
-  'the', 'and', 'but', 'for', 'nor', 'yet', 'with', 'from', 'into', 'onto', 'than', 'then', 'that', 'this', 'these', 'those',
-  'are', 'was', 'were', 'been', 'being', 'has', 'have', 'had', 'its', 'our', 'ours', 'their', 'theirs', 'they', 'them',
-  'his', 'her', 'hers', 'she', 'him', 'you', 'your', 'who', 'whom', 'which', 'what', 'when', 'where', 'will', 'would',
-  'can', 'could', 'should', 'also', 'not', 'there', 'here', 'such', 'about', 'very',
-  'author', 'writer', 'speaker',
-  // Two-letter function words: dropped like every short lowercase token, also when capitalised at a sentence start.
-  'an', 'as', 'at', 'be', 'by', 'do', 'he', 'if', 'in', 'is', 'it', 'me', 'my', 'no', 'of', 'on', 'or', 'so', 'to', 'up', 'us', 'we',
-]);
-
-/** One content-word token: its normalised form, and whether it is a capitalised name (see contentTokens). */
-interface ContentToken { word: string; name: boolean }
-
-/**
- * The content-word tokens of `text`: URLs taken out (withoutUrls), split into
- * runs of letters and digits, lowercased; kept are every number, every token
- * that starts with a capital letter and has 2 or more characters (a name such as
- * "Bo"; `name: true`), and every other token of 3 or more characters, none of
- * them in CONTENT_STOPWORDS; a trailing "s" is stripped from a token longer than
- * 3 characters ("agents" -> "agent", "works" -> "work"), so a plural or a
- * third-person verb matches its base form.
- */
-function contentTokens(text: string): ContentToken[] {
-  const out: ContentToken[] = [];
-  if (typeof text !== 'string') return out;
-  for (const raw of withoutUrls(text).match(/[\p{L}\p{N}]+/gu) ?? []) {
-    const token = raw.toLowerCase();
-    const isNumber = /^\d+$/.test(token);
-    const name = !isNumber && /^\p{Lu}/u.test(raw) && raw.length >= 2;
-    if (!isNumber && ((!name && token.length < 3) || CONTENT_STOPWORDS.has(token))) continue;
-    out.push({ word: !isNumber && token.length > 3 && token.endsWith('s') ? token.slice(0, -1) : token, name });
-  }
-  return out;
-}
-
-/** The content words of `text` (contentTokens), for matching a rewritten claim to its sentence (sentenceIndexesOfClaimWithFallback). */
-export function contentWords(text: string): Set<string> {
-  return new Set(contentTokens(text).map((t) => t.word));
-}
+export { contentWords };
 
 /** The share of a claim's content words a sentence must hold for the fallback match. */
 export const CONTENT_OVERLAP_MIN = 0.6;
