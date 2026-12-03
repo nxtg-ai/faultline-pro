@@ -3,13 +3,35 @@
 // gemini-4-carbon, since Google routes argon to carbon from 2026-12-15). The Fly ops action that sets the Gemini models must
 // accept only models the spend ledger prices at their own rate, and must refuse anything else
 // before flyctl runs. The step's own bash is run here with flyctl stubbed.
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
 import { readFileSync, writeFileSync, mkdtempSync, chmodSync, rmSync, existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import yaml from 'js-yaml';
 import { CONSENSUS_MODEL_RATES, summarizeScanUsage } from '../src/store/consensus-cost.js';
+
+// The Gemini SDK, mocked at the module boundary for the configured-vs-served test below: the
+// primary judge is rate-limited and the fallback answers a grounded reply whose modelVersion is the
+// served version Google names (a suffixed id), not the configured one.
+const SERVED_CARBON = 'gemini-4-carbon-001';
+vi.mock('@google/genai', () => ({
+  GoogleGenAI: class {
+    models = {
+      generateContent: async (params: { model: string }) => {
+        if (params.model === 'gemini-3.1-pro-preview') {
+          throw new Error('got status: 429 Too Many Requests. {"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}');
+        }
+        return {
+          text: '{"status":"supported","sourcesAddressClaim":true,"explanation":"Grounded."}',
+          modelVersion: params.model === 'gemini-4-carbon' ? 'gemini-4-carbon-001' : params.model,
+          usageMetadata: { promptTokenCount: 90, candidatesTokenCount: 20 },
+          candidates: [{ finishReason: 'STOP', groundingMetadata: { groundingChunks: [{ web: { title: 'G', uri: 'https://grounded.example/page' } }] } }],
+        };
+      },
+    };
+  },
+}));
 
 const REPO_ROOT = resolve(__dirname, '../../..');
 type Step = { name?: string; if?: string; env?: Record<string, string>; run?: string };
@@ -146,5 +168,52 @@ describe('gemini-4-carbon in the spend ledger', () => {
     ]);
     expect(usage.unratedCalls).toBe(0);
     expect(usage.costUsd).toBeCloseTo(14_000 / 1_000_000, 10);
+  });
+});
+
+// Two ids can differ on a fallback verdict. The usage leg (and so the spend ledger) records the
+// CONFIGURED id, gemini-4-carbon, which is the key the rate table prices. The Google-grounded judge's
+// provenance records the SERVED modelVersion Google returns, e.g. gemini-4-carbon-001, which has no
+// row. A leg carrying the served version would miss the carbon row and be priced at its call type's
+// default model (gemini-2.5-flash), another model's rate (docs/PROVIDERS.md).
+describe('a carbon fallback verdict: configured id priced, served version in provenance', () => {
+  const ENV = ['FAULTLINE_GEMINI_MODEL', 'FAULTLINE_GEMINI_FALLBACK_MODEL'] as const;
+  const saved = Object.fromEntries(ENV.map((k) => [k, process.env[k]]));
+  afterEach(() => {
+    for (const k of ENV) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+    vi.resetModules();
+  });
+
+  it('records gemini-4-carbon in the usage leg and the served version in provenance', async () => {
+    process.env.FAULTLINE_GEMINI_MODEL = 'gemini-3.1-pro-preview';
+    process.env.FAULTLINE_GEMINI_FALLBACK_MODEL = 'gemini-4-carbon';
+    vi.resetModules();
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const service = await import('@nxtg/faultline/services/geminiService.js');
+    const sink = await import('@nxtg/faultline/lib/usage-sink.js');
+    expect(service.GEMINI_FALLBACK_MODEL).toBe('gemini-4-carbon');
+
+    const { result, legs } = await sink.captureUsage(() =>
+      service.verifyClaim({ id: 'c1', text: 'The Eiffel Tower is in Paris.', type: 'fact', importance: 3 }, 'test-key'));
+    expect(result.status).toBe('supported');
+    expect(result.provenance?.judgeFallback).toBe(true);
+    expect(result.provenance?.model).toBe(SERVED_CARBON);
+    expect(legs).toHaveLength(1);
+    expect(legs[0].model).toBe('gemini-4-carbon');
+
+    const usage = summarizeScanUsage(legs);
+    expect(usage.unratedCalls).toBe(0);
+    expect(usage.primaryModel).toBe('gemini-4-carbon');
+    // Tokens 90 x 4 + 20 x 20 = 760 per million, plus one grounding query at 0.014 (a grounded leg
+    // is charged max(1, searchQueries) queries).
+    expect(usage.costUsd).toBeCloseTo(760 / 1_000_000 + 0.014, 10);
+    // The served version has no row: a leg carrying it misses the carbon price.
+    expect(CONSENSUS_MODEL_RATES[SERVED_CARBON]).toBeUndefined();
+    const served = summarizeScanUsage([{ ...legs[0], model: SERVED_CARBON }]);
+    expect(served.primaryModel).toBe('gemini-2.5-flash');
+    expect(served.costUsd).not.toBeCloseTo(usage.costUsd, 6);
   });
 });
