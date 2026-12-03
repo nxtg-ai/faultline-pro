@@ -1,5 +1,6 @@
 // Validates: GoPMO 1.18.11.7.127 (ruling Dx3 15ff238e: judge gemini-3.1-pro-preview, fallback
-// gemini-4-argon, live before 2026-12-01). The Fly ops action that sets the Gemini models must
+// gemini-4-argon, live before 2026-12-01; ruling Dx3 58672083, re-based al:5dc8a0f50664ddec: fallback
+// gemini-4-carbon, since Google routes argon to carbon from 2026-12-15). The Fly ops action that sets the Gemini models must
 // accept only models the spend ledger prices at their own rate, and must refuse anything else
 // before flyctl runs. The step's own bash is run here with flyctl stubbed.
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
@@ -83,8 +84,15 @@ describe('fly-ops.yml: gemini-models-set', () => {
     ]);
   });
 
+  it('sets gemini-4-carbon as the fallback (the switch after the argon deprecation)', () => {
+    const r = runSet('gemini-3.1-pro-preview', 'gemini-4-carbon', 'gemini-3.5-flash-lite');
+    expect(r.code).toBe(0);
+    expect(r.calls).toHaveLength(1);
+    expect(r.calls![0]).toContain('FAULTLINE_GEMINI_FALLBACK_MODEL=gemini-4-carbon');
+  });
+
   it.each([
-    ['an unpriced model', 'gemini-4-carbon', 'gemini-4-argon', 'gemini-3.5-flash-lite'],
+    ['an unpriced model', 'gemini-4-neon', 'gemini-4-carbon', 'gemini-3.5-flash-lite'],
     ['an empty fallback', 'gemini-3.1-pro-preview', '', 'gemini-3.5-flash-lite'],
     ['an injection attempt', 'gemini-3.1-pro-preview', 'gemini-4-argon; echo pwned', 'gemini-3.5-flash-lite'],
     ['a fallback equal to the judge', 'gemini-4-argon', 'gemini-4-argon', 'gemini-3.5-flash-lite'],
@@ -116,6 +124,27 @@ describe('gemini-4-argon in the spend ledger', () => {
     ]);
     expect(usage.unratedCalls).toBe(0);
     // 3000 x 4 + 100 x 20 = 14,000 per million.
+    expect(usage.costUsd).toBeCloseTo(14_000 / 1_000_000, 10);
+  });
+});
+
+describe('gemini-4-carbon in the spend ledger', () => {
+  it('is priced at Carbon rates, 4.00 / 20.00 USD per million tokens (changelog 2026-12-01)', () => {
+    expect(CONSENSUS_MODEL_RATES['gemini-4-carbon']).toMatchObject({ inputPerM: 4.00, outputPerM: 20.00, groundingPerCall: 0, groundingPerQuery: 0.014 });
+  });
+
+  it('every model id in the fly-ops PRICED list has its own row in the rate table', () => {
+    const allowed = /PRICED="([^"]+)"/.exec(step('Gemini models set').run!)![1].split(' ');
+    expect(allowed).toContain('gemini-4-carbon');
+    const missing = allowed.filter((m) => !(m in CONSENSUS_MODEL_RATES));
+    expect(missing).toEqual([]);
+  });
+
+  it('prices a carbon fallback judge leg at its own rate', () => {
+    const usage = summarizeScanUsage([
+      { model: 'gemini-4-carbon', callType: 'grounded-verify:gemini', provider: 'gemini', inputTokens: 3_000, outputTokens: 100, isGrounding: false },
+    ]);
+    expect(usage.unratedCalls).toBe(0);
     expect(usage.costUsd).toBeCloseTo(14_000 / 1_000_000, 10);
   });
 });
