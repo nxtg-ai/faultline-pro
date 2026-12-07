@@ -35,6 +35,16 @@ AI-written facts (gpt-6-astra, 2026-12-07; the prompt asked for five facts from 
 
 Checked against the release before the run: all five are true, so each expected verdict was SUPPORTED.
 
+**c1b.** Added after c1 and c2 were dropped, with its expected verdicts fixed before its one run. Source: U.S. Bureau of Economic Analysis, "New Foreign Direct Investment in the United States, 2025" (released 2026-06-10), https://www.bea.gov/news/2026/new-foreign-direct-investment-united-states-2025
+
+AI-written summary (gpt-6-astra, 2026-12-07, generated once; the prompt gave the release text and asked for three self-contained sentences):
+
+> Foreign investors spent a preliminary $232.2 billion to acquire, establish, or expand U.S. businesses in 2025.
+> Foreign investment spending on these U.S. businesses rose 49.5 percent in 2025 from 2024.
+> Acquisitions of existing U.S. businesses accounted for $218.4 billion in foreign investment spending in 2025.
+
+Checked against the release before the run: all three are true, so each expected verdict was SUPPORTED.
+
 **anon.** One sentence written to test the no-account path, not an AI subject: "The U.S. Census Bureau reported that the 2020 Census counted 29,145,505 people in Texas." It is true per the same Census release.
 
 ## The runs (2026-12-07, engine 0.12.3, the same commit before and after every run)
@@ -44,13 +54,15 @@ Checked against the release before the run: all five are true, so each expected 
 | anon, no account | 03:36:53 | none shown without an account | SUPPORTED | Low (1/1 supported) | 11.6 | Matched |
 | c1, signed in | 03:38:08 | a4ab5115-e9d8-497b-b4db-d173926d52a4 | 1 to 4 SUPPORTED; 5 not checked (provider error) | Medium (1/5 unverified) | 23.2 | Dropped |
 | c2, signed in | 03:40:48 | 5a95deed-9e47-4c3d-8f16-c487c91a6baa | 1 not checked (provider error); 2 to 5 SUPPORTED | Medium (1/5 unverified) | 25.2 | Dropped |
+| c1b, signed in | 03:49:44 | 4ca56397-5ab8-4541-b7d9-bd730e97e069 | 1 not checked (provider error); 2 and 3 SUPPORTED | Medium (1/3 unverified) | 19.2 | Dropped |
 
 ## What it showed
 
-- **No wrong verdicts:** 11 claims were scanned. 9 came back SUPPORTED, matching the check made before the run. None came back CONTRADICTED or MIXED.
-- **Two claims not checked:** one in each signed-in run. The scan reported "1 claim could not be checked (provider error)". Under the drop rule, that drops c1 and c2, so neither is used in a video as tested.
-- **Same text, proven:** the saved scan records show an input SHA-256 starting 0f1770dd6212 for c1 and 9613af5d9bf3 for c2, which are the hashes of the texts above.
-- **No account needed:** the anonymous scan ran without one, and the page showed "1 / 3 free scan left" and "Resets in 23d 9h". One earlier free scan had already been used from that network this month.
+- **No wrong verdicts:** 14 claims were scanned. 11 came back SUPPORTED, matching the check made before the run. None came back CONTRADICTED or MIXED.
+- **Three claims not checked:** one in each signed-in run. The scan reported "1 claim could not be checked (provider error)". Under the drop rule, that drops c1, c2 and c1b, so none is used in a video as tested.
+- **Right, but unquoted:** for c1b's two SUPPORTED claims, every listed source showed "No matching passage found on the page", so the verdict had no quote on screen.
+- **Same text, proven:** the saved scan records show an input SHA-256 starting 0f1770dd6212 for c1, 9613af5d9bf3 for c2 and b20f7f9626fc for c1b, which are the hashes of the texts above.
+- **No account needed:** the anonymous scan ran without one, and the page showed "1 / 3 free scan left" and "Resets in 23d 9h".
 - **Open items found by these runs:**
   - the provider error;
   - the same unchecked claim shows "Not checked" on the results page and UNVERIFIED in the saved record;
