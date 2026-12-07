@@ -9,7 +9,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
-- Admin `GET /usage` reports `customerKeys`: `"open"` when a customer (non-admin) key would be issued now, `"closed"` when not (`FAULTLINE_CUSTOMER_KEYS`). It runs the same check as `POST /keys`, so the two cannot disagree, and it mints and writes nothing. Other keys do not get the field. A caller that sells keys can refuse payment while issuance is closed.
+- Admin `GET /usage` reports `customerKeys`: `"open"` when a customer (non-admin) key would be issued now, `"closed"` when not (`FAULTLINE_CUSTOMER_KEYS`). It runs the same issuance check as `POST /keys`, so for a well-formed request the two cannot disagree, and it mints and writes nothing. Other keys do not get the field. A caller that sells keys can refuse payment while issuance is closed.
 
 ### Docs
 
