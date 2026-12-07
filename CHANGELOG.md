@@ -7,6 +7,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Admin `GET /usage` reports `customerKeys`: `"open"` when a customer (non-admin) key would be issued now, `"closed"` when not (`FAULTLINE_CUSTOMER_KEYS`). It runs the same issuance check as `POST /keys`, so for a well-formed request the two cannot disagree, and it mints and writes nothing. Other keys do not get the field. A caller that sells keys can refuse payment while issuance is closed.
+
 ### Changed
 
 - **The judge rate-limit fallback moves from `gemini-4-argon` to `gemini-4-carbon`** (GoPMO 1.18.11.7.127). Google deprecated `gemini-4-argon` and from 2026-12-15 routes every argon request to `gemini-4-carbon` at Carbon rates. The spend ledger gains a `gemini-4-carbon` row (4.00 / 20.00 USD per million tokens) and `fly-ops.yml` `gemini-models-set` accepts it; the argon row stays so earlier ledger rows still price. Production changes when `gemini-models-set` runs with `fallback_model=gemini-4-carbon`. Docs: README, PROVIDERS, the operating runbook.
