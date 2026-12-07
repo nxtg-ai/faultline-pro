@@ -37,6 +37,17 @@ export function mayIssueKey(permissions: Permission[] | undefined): boolean {
 }
 
 /**
+ * Whether a non-admin (customer) key would be issued right now: 'open' or
+ * 'closed'. It is the same check the mint paths run, so the two cannot
+ * disagree, and it mints and writes nothing. Admin GET /usage reports it as
+ * `customerKeys`, so a caller can refuse to take payment for a key the engine
+ * would refuse to issue (faultline-web, GoPMO 1.18.11.7.10).
+ */
+export function customerKeysState(): 'open' | 'closed' {
+  return mayIssueKey(['scan']) ? 'open' : 'closed';
+}
+
+/**
  * Claim caps for issued non-admin keys. The price is 0.10 USD per billable
  * claim, so a cap of 100 to 10,000 claims is 10 to 1,000 USD a month and the
  * default of 1,000 claims is 100 USD a month. Admin keys are not bound by

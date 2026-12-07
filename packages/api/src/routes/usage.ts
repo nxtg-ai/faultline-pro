@@ -12,6 +12,7 @@ import { getFullScanJobStore } from '../store/full-scan-jobs.js';
 import { isMeteredKey } from '../lib/claim-meter.js';
 import { BILLED_VERDICTS, getClaimMeter, isClaimMeterEnabled } from '../store/claim-meter.js';
 import { getKeyStore } from '../store/keys.js';
+import { customerKeysState } from '../lib/key-issuance.js';
 import { currentMonth } from '../store/provider-spend.js';
 
 /** Every billed verdict at 0, so the shape is the same before the first claim. */
@@ -104,6 +105,10 @@ export async function usageRoutes(fastify: FastifyInstance): Promise<void> {
     // existed at startup but could not be read, so its keys do not authenticate.
     // `writeFailures` > 0: changes are held in memory only and a restart loses them.
     const keystore = isAdmin ? keystoreBlock() : undefined;
+    // Whether a customer (non-admin) key would be issued now, from the same check
+    // POST /keys runs. Admin only. faultline-web reads it before taking payment
+    // for a key (GoPMO 1.18.11.7.10); an absent field means closed to that reader.
+    const customerKeys = isAdmin ? customerKeysState() : undefined;
 
     return reply.status(200).send({
       keyId,
@@ -117,6 +122,7 @@ export async function usageRoutes(fastify: FastifyInstance): Promise<void> {
       ...(claimMeter ? { claimMeter } : {}),
       ...(usageRecords ? { usageRecords } : {}),
       ...(keystore ? { keystore } : {}),
+      ...(customerKeys ? { customerKeys } : {}),
     });
   });
 }
