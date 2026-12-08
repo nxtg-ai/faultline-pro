@@ -61,7 +61,7 @@ Checked against the release before the run: all three are true, so each expected
 - **No wrong verdicts:** 14 claims were scanned. 11 came back SUPPORTED, matching the check made before the run. None came back CONTRADICTED or MIXED.
 - **Three claims not checked:** one in each signed-in run. The scan reported "1 claim could not be checked (provider error)". Under the drop rule, that drops c1, c2 and c1b, so none is used in a video as tested.
 - **Right, but unquoted:** for c1b's two SUPPORTED claims, every listed source showed "No matching passage found on the page", so the verdict had no quote on screen. That is expected: Faultline quotes only a prose sentence (docs/INTEGRATION.md), and these figures sit in tables, so the verdict came from the retrieved excerpts instead.
-- **Cause of the unchecked claims:** the judge model sometimes wrapped its verdict in a one-element list, which the reader rejected. A fix is planned: accept that shape and require an object.
+- **Cause of the unchecked claims:** the judge model sometimes wrapped its verdict in a one-element list, which the reader rejected. Fixed in Faultline API 0.12.3, commit 2378892 (PR 183, live 2026-12-08): the reader accepts that shape and the judge is told to return a single object. fp's re-measure on the same three texts: 0 of 42 judge replies unreadable, against 2 of 15 before. That shows the failure is rare now, not that it cannot happen.
 - **Same text, proven:** the saved scan records show an input SHA-256 starting 0f1770dd6212 for c1, 9613af5d9bf3 for c2 and b20f7f9626fc for c1b, which are the hashes of the texts above.
 - **No account needed:** the anonymous scan ran without one, and the page showed "1 / 3 free scan left" and "Resets in 23d 9h".
 - **Open items found by these runs:**
