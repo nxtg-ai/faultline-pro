@@ -122,6 +122,24 @@ describe('hosted transport — 502 extraction_failed', () => {
   });
 });
 
+describe('hosted transport — 422 extraction_failed no_fact_claims (the CLI and the MCP bin on the hosted API)', () => {
+  it('says the text states no fact to check, nothing was verified, and it is not a verdict', async () => {
+    const fetchImpl = vi.fn(async () => new Response(
+      JSON.stringify({ error: 'extraction_failed', reason: 'no_fact_claims' }),
+      { status: 422, headers: { 'content-type': 'application/json' } },
+    )) as unknown as typeof fetch;
+
+    const err = await runScan(TEXT, undefined, { mode: 'hosted', apiUrl: 'https://api.example.test', apiKey: 'k' }, { fetchImpl })
+      .catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(HostedScanError);
+    expect((err as HostedScanError).status).toBe(422);
+    expect((err as HostedScanError).message).toContain('no factual claim was found in the text (422)');
+    expect((err as HostedScanError).message).toContain('Nothing was verified');
+    expect((err as HostedScanError).message).toContain('NOT a verdict');
+  });
+});
+
 describe('hosted transport — 502 extraction_failed, provider out of credits', () => {
   it('says the provider account is out of credits and a retry will not help', async () => {
     const fetchImpl = vi.fn(async () => new Response(

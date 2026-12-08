@@ -5,6 +5,7 @@ import { scan } from '@nxtg/faultline/cli/scan.js';
 import { scanInRequestMode } from '../lib/grounding.js';
 import { scanWithSpend } from '../lib/scan-spend.js';
 import { isExtractionError } from '@nxtg/faultline/providers/extraction-error.js';
+import { isFactlessInput } from '../lib/extraction-failure.js';
 import { getAnalyticsStore } from '../store/analytics.js';
 import type { RiskLevel } from '../store/analytics.js';
 import { fireWebhookEvent } from '../store/webhooks.js';
@@ -67,6 +68,9 @@ async function scanWithProvider(
       cb.recordSuccess(p);
       return result;
     } catch (err) {
+      // A factless input is the input's property, not the provider's: no breaker failure,
+      // no other provider tried.
+      if (isFactlessInput(err)) throw err;
       cb.recordFailure(p);
       lastError = err;
     }

@@ -29,7 +29,7 @@ import { resetRateLimiter } from '../src/store/ratelimit.js';
 import { resetUsageMeter } from '../src/store/usage.js';
 import { resetCache } from '../src/store/cache.js';
 import { resetProviderSpendLedger } from '../src/store/provider-spend.js';
-import { resetCircuitBreaker } from '../src/store/circuit-breaker.js';
+import { getCircuitBreaker, resetCircuitBreaker } from '../src/store/circuit-breaker.js';
 import { getFullScanJobStore, resetFullScanJobStore } from '../src/store/full-scan-jobs.js';
 import { resetFullScanEstimateLimiter } from '../src/routes/full-scan.js';
 import { getScanQueue, resetScanQueue } from '../src/store/scan-queue.js';
@@ -362,22 +362,89 @@ describe('b. the re-check count lives in the claim-meter ledger and is never a u
 // ── c. no fact claim is a failed extraction ─────────────────────────────────
 
 describe('c. an extraction with no fact claim is a failed extraction, not a scan of free re-checks', () => {
-  it('POST /scan answers 502 extraction_failed no_fact_claims and verifies nothing', async () => {
+  it('POST /scan answers 422 extraction_failed no_fact_claims and verifies nothing', async () => {
     control.mode = 'opinionsOnly';
     const key = customer(100);
     const res = await post('/scan', key.key, { text: sentences(4), provider: ENGINE_PROVIDER });
-    expect(res.statusCode).toBe(502);
+    expect(res.statusCode).toBe(422);
     expect(res.json()).toEqual({ error: 'extraction_failed', reason: 'no_fact_claims' });
     expect(control.verifyCalls).toBe(0);
     expect(usage(key.id)).toEqual({ used: 0, reserved: 0 });
   });
 
-  it('POST /scan/full/estimate answers 502 extraction_failed no_fact_claims', async () => {
+  it('POST /scan/full/estimate answers 422 extraction_failed no_fact_claims', async () => {
     control.mode = 'opinionsOnly';
     const key = customer(100);
     const res = await post('/scan/full/estimate', key.key, { text: sentences(4), provider: ENGINE_PROVIDER });
-    expect(res.statusCode).toBe(502);
+    expect(res.statusCode).toBe(422);
     expect(res.json()).toEqual({ error: 'extraction_failed', reason: 'no_fact_claims' });
+  });
+});
+
+describe('c. a factless input is a property of the input, not of the provider', () => {
+  // 422, not 502: the provider answered; the input states no fact to check, so no
+  // other provider is tried, no breaker failure is recorded, and a retry will not help.
+  const body = { error: 'extraction_failed', reason: 'no_fact_claims' };
+
+  it('POST /scan answers 422 once: no second provider is tried and no breaker failure is recorded', async () => {
+    control.mode = 'opinionsOnly';
+    const key = customer(100);
+    const res = await post('/scan', key.key, { text: sentences(3) });
+    expect([control.extractCalls, getCircuitBreaker().getStatus().gemini.consecutiveFailures]).toEqual([1, 0]);
+    expect(res.statusCode).toBe(422);
+    expect(res.json()).toEqual(body);
+    expect(control.verifyCalls).toBe(0);
+    expect(getCircuitBreaker().getStatus().gemini).toMatchObject({ down: false, consecutiveFailures: 0 });
+  });
+
+  it('five factless inputs in a row leave the provider up; the next factual scan runs on it', async () => {
+    control.mode = 'opinionsOnly';
+    const key = customer(100);
+    const statuses: number[] = [];
+    for (let i = 0; i < 5; i++) statuses.push((await post('/scan', key.key, { text: sentences(2) })).statusCode);
+    expect(getCircuitBreaker().getStatus().gemini).toMatchObject({ down: false, consecutiveFailures: 0 });
+    expect(control.extractCalls).toBe(5);
+    expect(statuses).toEqual([422, 422, 422, 422, 422]);
+    control.mode = 'every';
+    const ok = await post('/scan', key.key, { text: sentences(2) });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json().provider).toBe('Recheck fixture');
+    expect(getCircuitBreaker().getStatus().gemini.down).toBe(false);
+  });
+
+  it('POST /scan/batch reports the text as no_fact_claims after one extraction, breaker untouched', async () => {
+    control.mode = 'opinionsOnly';
+    const key = customer(100);
+    const res = await post('/scan/batch', key.key, { texts: [sentences(2)] });
+    expect(res.statusCode).toBe(200);
+    expect(JSON.stringify(res.json())).toContain('no_fact_claims');
+    expect(control.extractCalls).toBe(1);
+    expect(getCircuitBreaker().getStatus().gemini.consecutiveFailures).toBe(0);
+  });
+
+  it('POST /scan/deep answers 422 once, breaker untouched', async () => {
+    control.mode = 'opinionsOnly';
+    const key = customer(100);
+    const res = await post('/scan/deep', key.key, { text: sentences(2) });
+    expect([control.extractCalls, getCircuitBreaker().getStatus().gemini.consecutiveFailures]).toEqual([1, 0]);
+    expect(res.statusCode).toBe(422);
+    expect(res.json()).toEqual(body);
+  });
+
+  it('POST /scan/full/estimate answers 422 with the same body', async () => {
+    control.mode = 'opinionsOnly';
+    const key = customer(100);
+    const res = await post('/scan/full/estimate', key.key, { text: sentences(3), provider: ENGINE_PROVIDER });
+    expect(res.statusCode).toBe(422);
+    expect(res.json()).toEqual(body);
+  });
+
+  it('POST /scan/stream sends the same reason in its error event', async () => {
+    control.mode = 'opinionsOnly';
+    const key = customer(100);
+    const res = await post('/scan/stream', key.key, { text: sentences(2), provider: ENGINE_PROVIDER });
+    expect(res.body).toContain('"reason":"no_fact_claims"');
+    expect(control.verifyCalls).toBe(0);
   });
 });
 

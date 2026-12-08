@@ -694,7 +694,7 @@ describe('monthly scan quota admission', () => {
     });
     const { key, id } = capOne();
     const est = await estimate('Example Air allows refunds for all customers within 90 hours.', { key });
-    expect(est.statusCode).toBe(502);
+    expect(est.statusCode).toBe(422);
     expect(est.json).toEqual({ error: 'extraction_failed', reason: 'no_fact_claims' });
     expect(verifyClaim).toHaveBeenCalledTimes(0);
     expect(getUsageMeter().getMonthlyCount(id)).toBe(0);
