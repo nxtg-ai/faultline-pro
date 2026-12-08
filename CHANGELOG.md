@@ -15,6 +15,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - **The judge rate-limit fallback moves from `gemini-4-argon` to `gemini-4-carbon`** (GoPMO 1.18.11.7.127). Google deprecated `gemini-4-argon` and from 2026-12-15 routes every argon request to `gemini-4-carbon` at Carbon rates. The spend ledger gains a `gemini-4-carbon` row (4.00 / 20.00 USD per million tokens) and `fly-ops.yml` `gemini-models-set` accepts it; the argon row stays so earlier ledger rows still price. Production changes when `gemini-models-set` runs with `fallback_model=gemini-4-carbon`. Docs: README, PROVIDERS, the operating runbook.
 
+### Fixed
+
+- **About 3 in 100 claims came back unchecked as "the provider's reply could not be read" when the Gemini judge had in fact answered.** In JSON mode the judge sometimes wrapped its verdict in a one-element array (`[{"status":"supported","explanation":"..."}]`), and the reply reader rejected every array. The reader now takes a one-element array whose element is a verdict as that verdict; an empty array, two or more elements, a nested array or an element that is not a verdict is still unreadable (`provider_unparseable`). The reader is shared, so the same holds for Claude, OpenAI and Perplexity replies. The Gemini judge that runs without a search tool (`verifyClaimGrounded`: the `parallel` grounding mode and the Gemini consensus vote) now also sends a `responseSchema` for one object with `status`, `explanation` and, when the prompt asks for it, `sourcesAddressClaim`, in the prompt's order and all required. The Google-grounded judge (`verifyClaim`, with the `googleSearch` tool) sends no schema, as before: whether the models in use accept a schema alongside that tool has not been re-checked, and the reader fix covers it. Docs: `docs/grounding-providers.md`.
+
 ### Docs
 
 - `examples/ci-integration.yml` now uses the maintained action `nxtg-ai/faultline-action` (v1.1.4, pinned by commit SHA, as is `actions/checkout`) with a hosted `FAULTLINE_API_KEY` (scan and guard modes). It pinned `nxtg-ai/faultline-pro@v0.2.0`, which has no action, with inputs that action never took.

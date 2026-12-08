@@ -5,7 +5,7 @@ import type { Claim, VerificationResult } from '../types';
 import { sanitizeVerifyError } from './verify-error';
 import { recordUsage } from '../lib/usage-sink';
 import { ExtractionError, classifyApiError, isRateLimitError, parseExtractedClaims } from '../providers/extraction-error';
-import { readVerdictReply, truncatedVerdict, unparseableVerdict, SOURCES_ADDRESS_KEY, SOURCES_ADDRESS_RULE } from '../providers/verdict-reply';
+import { readVerdictReply, truncatedVerdict, unparseableVerdict, geminiVerdictSchema, SOURCES_ADDRESS_KEY, SOURCES_ADDRESS_RULE } from '../providers/verdict-reply';
 import { geminiCeilingConfig } from '../providers/call-ceilings';
 import { isGeminiTruncated, OutputTruncatedError } from '../providers/output-truncation';
 import type { RetrievalOutcome } from '../providers/base_provider';
@@ -313,7 +313,9 @@ export const verifyClaim = async (claim: Claim, apiKey: string): Promise<Verific
       config: {
         ...geminiCeilingConfig('verify'),
         tools: [{ googleSearch: {} }],
-        // responseMimeType cannot be used with googleSearch, so we rely on the prompt and cleanJson
+        // As before, no responseMimeType or responseSchema with the googleSearch tool;
+        // whether the models in use accept a schema with it has not been re-checked.
+        // We rely on the prompt and cleanJson; readVerdictReply takes a one-element array.
       }
     }), true);
 
@@ -633,8 +635,13 @@ ${sourcesRule ? `
       // JSON mode: this call has no search tool, so Gemini can be held to valid
       // JSON. Without it the judge sometimes quoted a source inside the
       // explanation without escaping the quotes, and the reply could not be read
-      // (1 in 40 in a local reproduction, 2026-11-06).
-      config: { ...geminiCeilingConfig('verifyGrounded'), responseMimeType: 'application/json' },
+      // (1 in 40 in a local reproduction, 2026-11-06). The schema holds the reply
+      // to one object: in JSON mode alone about 3 in 100 came back wrapped in an array.
+      config: {
+        ...geminiCeilingConfig('verifyGrounded'),
+        responseMimeType: 'application/json',
+        responseSchema: geminiVerdictSchema(sourcesRule),
+      },
     }), opts.rateLimitFallback === true);
 
     // Priced at the rates of the model that answered, the fallback included.
