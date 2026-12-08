@@ -267,6 +267,14 @@ export interface VerificationResult {
    */
   coverageRecheck?: boolean;
   /**
+   * Set on a coverage re-check that was NOT checked (status `skipped`, no
+   * provider call): `recheck_limit_reached` when the key's free re-checks for the
+   * month are used up, `recheck_not_recorded` when the re-check could not be
+   * recorded against the key (lib/recheck-allowance.ts). It is also the claim's
+   * unbilled reason.
+   */
+  recheckNotChecked?: 'recheck_limit_reached' | 'recheck_not_recorded';
+  /**
    * True when the judge said the sources do not address the claim at all
    * (`sourcesAddressClaim: false` in its reply, GoPMO 1.18.11.7.19): for
    * example a claim about the scanned text itself, whose sources are about

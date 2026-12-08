@@ -15,6 +15,7 @@
 import { DEFAULT_VERIFY_CAP } from '@nxtg/faultline/cli/verify-cap.js';
 import { isBillableVerdict } from '@nxtg/faultline/lib/verdict-guard.js';
 import type { VerificationResult } from '@nxtg/faultline/types.js';
+import type { RecheckAllowance } from '@nxtg/faultline/lib/recheck-allowance.js';
 import { getKeyStore, type ApiKey } from '../store/keys.js';
 import { getOrgStore } from '../store/orgs.js';
 import { MEASUREMENT_KEY_ID } from '../plugins/auth.js';
@@ -141,6 +142,28 @@ export function reserveClaimsFor(keyId: string | undefined, claims: number, now:
     return { ok: false, statusCode: 402, body: claimCapReachedBody(outcome) };
   }
   return outcome;
+}
+
+/**
+ * The bound on a key's free coverage re-checks. A re-check
+ * is never billed, so a metered key may take at most its monthly claim cap of
+ * them in a UTC month, counted in the claim-meter ledger (ClaimMeter.takeRecheck);
+ * past it a re-check is not checked and says `recheck_limit_reached`.
+ *
+ * Undefined (no bound) for every key the meter does not meter: the meter off, a
+ * key without `metered: true`, an admin key, the server key ('admin') and the
+ * measurement key. Those keys are billed for no claim at all, so a re-check costs
+ * them no more than any other verify; their spend is bounded as before, by the
+ * per-scan verify cap, the burst limit, the monthly scan quota and the fleet
+ * provider-spend cap. A metered key the meter refuses (revoked, no cap, no payer)
+ * runs no re-check.
+ */
+export function recheckAllowanceFor(keyId: string | undefined): RecheckAllowance | undefined {
+  const check = meterCheck(keyId);
+  if (check.kind === 'unmetered') return undefined;
+  if (check.kind === 'refused') return { take: () => 'recheck_not_recorded' };
+  const { id, claimCap } = check.key;
+  return { take: () => getClaimMeter().takeRecheck(id, claimCap) };
 }
 
 /** Thrown by `meteredScan` when the owner key may not reserve; no provider was called. */

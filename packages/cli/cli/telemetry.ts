@@ -125,6 +125,8 @@ const EXTRACTION_ERROR_CODES: Record<ExtractionErrorReason, ErrorCode> = {
   // No new code: the telemetry schema is fixed; a cut-off claim list is an unusable reply.
   output_truncated: 'PARSE_ERROR',
   provider_error: 'API_ERROR',
+  // No new code: the telemetry schema is fixed; a claim list with no fact claim is an unusable reply.
+  no_fact_claims: 'PARSE_ERROR',
 };
 
 export function classifyError(err: unknown): ErrorCode {

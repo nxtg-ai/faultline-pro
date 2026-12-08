@@ -175,12 +175,12 @@ describe('Property: guaranteeClaimPerSentence', () => {
         const result = guaranteeClaimPerSentence(text, claims);
         expect(result.slice(0, claims.length)).toEqual(claims);
         // The oracle: walk the sentences; one is held when a fact claim's text (or an
-        // earlier re-check's) contains all of it. The generated sentences carry no
+        // earlier re-check's) contains all of it, on word boundaries. The generated sentences carry no
         // figure or opinion word, so an opinion or interpretation claim never holds one.
         const holding = claims.filter(c => c.type === 'fact').map(c => oracleText(c.text));
         const expected: string[] = [];
         for (const s of sentences) {
-          if (holding.some(h => h.includes(oracleText(s)))) continue;
+          if (holding.some(h => ` ${h} `.includes(` ${oracleText(s)} `))) continue;
           expected.push(s);
           holding.push(oracleText(s));
         }

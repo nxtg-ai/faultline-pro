@@ -200,7 +200,9 @@ export interface BillingSummary {
 
 /**
  * Why `value` is not billable under isBillableVerdict. The first match wins:
- * 0. a coverage re-check (`coverageRecheck`): `coverage_recheck`, whatever its status;
+ * 0. a coverage re-check (`coverageRecheck`): `coverage_recheck`, whatever its status,
+ *    or, when the key's allowance refused it (`recheckNotChecked`), that code
+ *    (`recheck_limit_reached`, `recheck_not_recorded`): it was not checked;
  * 1. an API error: its `apiErrorReason` when set, else `provider_error`;
  * 2. `noSourceAbstain`: `no_source` (a definite verdict downgraded for having
  *    no source a reader can open);
@@ -219,7 +221,11 @@ function unbilledReason(value: unknown): string {
     status?: unknown; sources?: unknown; provenance?: unknown;
     apiError?: unknown; apiErrorReason?: unknown; noSourceAbstain?: unknown;
   };
-  if ((v as { coverageRecheck?: unknown }).coverageRecheck === true) return 'coverage_recheck';
+  if ((v as { coverageRecheck?: unknown }).coverageRecheck === true) {
+    // A re-check the key's allowance refused was not checked: say so, not just "re-check".
+    const refused = (v as { recheckNotChecked?: unknown }).recheckNotChecked;
+    return refused === 'recheck_limit_reached' || refused === 'recheck_not_recorded' ? refused : 'coverage_recheck';
+  }
   if (v.apiError === true) {
     return typeof v.apiErrorReason === 'string' && v.apiErrorReason.length > 0 ? v.apiErrorReason : 'provider_error';
   }

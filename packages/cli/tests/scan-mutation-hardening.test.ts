@@ -36,6 +36,13 @@ vi.mock('../providers/registry.js', () => ({
 
 import { scan, batchScan } from '../cli/scan.js';
 
+/**
+ * An extraction that returns one fact claim holding the whole text. An empty
+ * extraction of a text with a sentence to check is now a failed extraction
+ * (no_fact_claims, ruling Dx3 979a827f), so tests about other behaviour extract this.
+ */
+const claimHoldingText = async (text: string) => [{ id: 'c1', text, type: 'fact' as const, importance: 3 }];
+
 // ── Helpers ────────────────────────────────────────────────────────────────────
 
 // One source per verdict: the scan reports a sourceless definite verdict as unverified.
@@ -159,7 +166,7 @@ describe('scan — structural invariants', () => {
   // Kills mutant: `text.substring(0, 200)` → `text` (or 199/201 off-by-one)
   it('MH8: truncates result.input to exactly 200 characters', async () => {
     const longText = 'X'.repeat(300);
-    mockExtractClaims.mockResolvedValue([]);
+    mockExtractClaims.mockImplementation(claimHoldingText);
     const r = await scan(longText, 'mock');
     expect(r.input).toHaveLength(200);
     expect(r.input).toBe('X'.repeat(200));
@@ -168,7 +175,7 @@ describe('scan — structural invariants', () => {
   // MH9: short input is preserved verbatim
   it('MH9: preserves result.input unchanged when shorter than 200 chars', async () => {
     const shortText = 'Short verifiable claim text.';
-    mockExtractClaims.mockResolvedValue([]);
+    mockExtractClaims.mockImplementation(claimHoldingText);
     const r = await scan(shortText, 'mock');
     expect(r.input).toBe(shortText);
   });
@@ -214,7 +221,7 @@ describe('scan — structural invariants', () => {
     const orig = process.env['GEMINI_API_KEY'];
     delete process.env['GEMINI_API_KEY'];
     try {
-      mockExtractClaims.mockResolvedValue([]);
+      mockExtractClaims.mockImplementation(claimHoldingText);
       await expect(scan('Some text.', 'mock')).resolves.toMatchObject({ input: 'Some text.' });
     } finally {
       if (orig !== undefined) process.env['GEMINI_API_KEY'] = orig;

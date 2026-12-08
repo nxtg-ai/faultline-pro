@@ -38,6 +38,7 @@ vi.mock('@google/genai', () => ({
 import { scan, guaranteeClaimPerSentence, extractForFullScan, splitSentences, filterClaimsForVerification } from '../cli/scan';
 import { rankEligibleClaims } from '../cli/verify-cap';
 import { citationSpans, isInsideReferences } from '../lib/citation';
+import { withRecheckAllowance } from '../lib/recheck-allowance';
 import { isBillableVerdict, billableVerdictCount, billingSummary } from '../lib/verdict-guard';
 import type { Claim, VerificationResult } from '../types';
 
@@ -235,6 +236,27 @@ describe('lead d: a synthetic claim never pushes an extracted claim past the ver
   });
 });
 
+describe('coverage matches whole words (ruling Dx3 979a827f, item 2)', () => {
+  it('"Ice rose." is not covered by a claim about the price that rose', () => {
+    const out = guaranteeClaimPerSentence(`${FIRST} Ice rose.`, [claim('c1', FIRST), claim('c2', 'The price rose 5% in May.')]);
+    expect(out.filter((c) => c.coverageRecheck === true).map((c) => c.text)).toEqual(['Ice rose.']);
+  });
+
+  it('"Sales fell in May." is not covered by "Wholesales fell in May"', () => {
+    const out = guaranteeClaimPerSentence(`${FIRST} Sales fell in May.`, [claim('c1', FIRST), claim('c2', 'Wholesales fell in May')]);
+    expect(out.filter((c) => c.coverageRecheck === true).map((c) => c.text)).toEqual(['Sales fell in May.']);
+    // The same words, whole, still cover it.
+    expect(guaranteeClaimPerSentence(`${FIRST} Sales fell in May.`, [claim('c1', FIRST), claim('c2', 'Sales fell in May')]).map((c) => c.id)).toEqual(['c1', 'c2']);
+  });
+
+  it('a reference covers a sentence only on whole words: "Ice rose." is not inside "Why the price rose"', () => {
+    const ref = 'Doe, J. (2020). Why the price rose. Journal of Invented Results, 4(2), 1-9.';
+    const spans = citationSpans(ref, [{ id: 'c1', text: 'x', type: 'fact', importance: 3, citation: { title: 'Why the price rose', authors: 'Doe, J.', year: '2020', raw: ref } }]);
+    expect(isInsideReferences('Ice rose.', spans)).toBe(false);
+    expect(isInsideReferences('Why the price rose.', spans)).toBe(true);
+  });
+});
+
 describe('end to end through scan() and the full-scan estimate', () => {
   const mockFetch = vi.fn();
   const ENV = ['GEMINI_API_KEY', 'OPENAI_API_KEY', 'PARALLEL_API_KEY', 'FAULTLINE_GROUNDING', 'FAULTLINE_PARALLEL_MODE'];
@@ -282,9 +304,10 @@ describe('end to end through scan() and the full-scan estimate', () => {
     expect(billing.unbilled).toEqual([{ claimId: recheck!.id, reason: 'coverage_recheck' }]);
   });
 
-  it('extractForFullScan: the re-check is a fact claim to verify but not in the units quoted', async () => {
-    // Eight extracted facts that each begin like their sentence but change it: one unit,
-    // and eight re-checks that must not make it two.
+  it('extractForFullScan: the re-check is a fact claim to verify, and it counts in the units quoted', async () => {
+    // Eight extracted facts that each begin like their sentence but change it, and eight
+    // re-checks. Ruling Dx3 979a827f: a re-check is never billed but counts at admission
+    // (the quote) as if billable, so 16 fact claims quote 2 units (it was 1 before).
     const pairs = Array.from({ length: 8 }, (_, i) => [
       `We allow refunds for all customers travelling within ${i + 1}0 hours.`,
       `We allow refunds for all customers travelling within ${i + 1}0 days.`,
@@ -293,7 +316,7 @@ describe('end to end through scan() and the full-scan estimate', () => {
     const est = await extractForFullScan(pairs.map(([written]) => written).join(' '), 'gemini');
     expect(est.claims.filter((c) => c.coverageRecheck === true)).toHaveLength(8);
     expect(est.factClaims).toBe(16);
-    expect(est.units).toBe(1);
+    expect(est.units).toBe(2);
   });
 
   const judged = (): string[] => sdk.prompts.filter((p) => p.includes('Claim: "'));
@@ -332,14 +355,37 @@ describe('end to end through scan() and the full-scan estimate', () => {
     expect(result.verification).toEqual({ cap: 1, eligibleClaims: 2, verifiedClaims: 1, uncheckedClaims: 1, uncheckedClaimIds: ['s2'] });
   });
 
-  it('an empty extraction: every sentence is a re-check, the full scan is quoted at 0 units', async () => {
+  it('an extraction with no fact claim is a failed extraction, not a scan of free re-checks (ruling Dx3 979a827f)', async () => {
+    for (const extracted of [[], [{ id: 'c1', text: HOURS, type: 'opinion', importance: 3 }]]) {
+      sdk.extracted = extracted;
+      await expect(extractForFullScan(`${FIRST} ${HOURS}`, 'gemini')).rejects.toMatchObject({ name: 'ExtractionError', reason: 'no_fact_claims' });
+      await expect(scan(`${FIRST} ${HOURS}`, 'gemini', undefined, undefined, undefined, undefined, undefined, { grounding: 'parallel' }))
+        .rejects.toMatchObject({ name: 'ExtractionError', reason: 'no_fact_claims' });
+    }
+    expect(judged()).toHaveLength(0);
+  });
+
+  it('a re-check the allowance in scope refuses is not checked: no provider call, skipped, with its reason', async () => {
+    sdk.extracted = [
+      { id: 'c1', text: FIRST, type: 'fact', importance: 3 },
+      { id: 'c2', text: REWORDED, type: 'fact', importance: 4 },
+    ];
+    const asked: string[] = [];
+    const result = await withRecheckAllowance({ take: (c) => { asked.push(c.id); return 'recheck_limit_reached'; } },
+      () => scan(`${FIRST} ${HOURS}`, 'gemini', undefined, undefined, undefined, undefined, undefined, { grounding: 'parallel' }));
+    expect(asked).toEqual(['s3']);
+    expect(judged()).toHaveLength(2);
+    expect(judged().some((p) => p.includes(`Claim: "${HOURS}"`))).toBe(false);
+    expect(result.verifications.s3).toMatchObject({ status: 'skipped', sources: [], coverageRecheck: true, recheckNotChecked: 'recheck_limit_reached' });
+    expect(result.degraded).toBe(false);
+    expect(billingSummary(result.verifications)).toEqual({
+      billedClaims: 2, unbilledClaims: 1, unbilled: [{ claimId: 's3', reason: 'recheck_limit_reached' }],
+    });
+  });
+
+  it('a text with no sentence to check and no claim is still an empty scan, not an error', async () => {
     sdk.extracted = [];
-    const est = await extractForFullScan(`${FIRST} ${HOURS}`, 'gemini');
-    expect(est.claims).toEqual([
-      { id: 's1', text: FIRST, type: 'fact', importance: 3, coverageRecheck: true },
-      { id: 's2', text: HOURS, type: 'fact', importance: 3, coverageRecheck: true },
-    ]);
-    expect(est.factClaims).toBe(2);
-    expect(est.units).toBe(0);
+    const est = await extractForFullScan('Thanks!', 'gemini');
+    expect(est).toMatchObject({ claims: [], factClaims: 0, units: 0 });
   });
 });

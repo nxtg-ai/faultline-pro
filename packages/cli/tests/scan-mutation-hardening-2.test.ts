@@ -51,6 +51,13 @@ vi.mock('../providers/registry.js', () => ({
 
 import { scan, batchScan, guaranteeClaimPerSentence } from '../cli/scan.js';
 
+/**
+ * An extraction that returns one fact claim holding the whole text. An empty
+ * extraction of a text with a sentence to check is now a failed extraction
+ * (no_fact_claims, ruling Dx3 979a827f), so tests about other behaviour extract this.
+ */
+const claimHoldingText = async (text: string) => [{ id: 'c1', text, type: 'fact' as const, importance: 3 }];
+
 function vr(status: VerificationResult['status'], claimId: string): VerificationResult {
   return { claimId, status, explanation: `test:${status}`, sources: [] };
 }
@@ -161,7 +168,7 @@ describe('scan — onProgress callback messages', () => {
 
   // MH21: 'Extracting claims...' message is sent → kills NoCoverage StringLiteral line 121
   it('MH21: onProgress receives "Extracting claims..." at the start of scan', async () => {
-    mockExtractClaims.mockResolvedValue([]);
+    mockExtractClaims.mockImplementation(claimHoldingText);
     const messages: string[] = [];
     await scan('Some verifiable text here.', 'mock', undefined, undefined, (m) => messages.push(m));
     expect(messages).toContain('Extracting claims...');
@@ -182,7 +189,7 @@ describe('scan — onProgress callback messages', () => {
 
   // MH23: 'Generating report...' message is sent → kills NoCoverage StringLiteral line 132
   it('MH23: onProgress receives "Generating report..." after verification', async () => {
-    mockExtractClaims.mockResolvedValue([]);
+    mockExtractClaims.mockImplementation(claimHoldingText);
     const messages: string[] = [];
     await scan('Text for report generation.', 'mock', undefined, undefined, (m) => messages.push(m));
     expect(messages).toContain('Generating report...');
@@ -213,7 +220,7 @@ describe('scan — default provider fallback', () => {
 describe('batchScan — collectFiles filesystem traversal', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mockExtractClaims.mockResolvedValue([]);
+    mockExtractClaims.mockImplementation(claimHoldingText);
     // With no claim extracted, each document's sentences are re-checked as written
     // (Option A), so the verifier answers instead of throwing into the retry ladder.
     mockVerifyClaim.mockResolvedValue(vr('unverified', 'x'));

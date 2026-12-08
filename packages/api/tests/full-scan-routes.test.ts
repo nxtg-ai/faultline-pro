@@ -676,7 +676,9 @@ describe('monthly scan quota admission', () => {
     expect(getUsageMeter().getMonthlyCount(id)).toBe(1);
   });
 
-  it('a job quoted at 0 units (its only facts are coverage re-checks) uses no scan of the quota (codex P2 on df6c239)', async () => {
+  // Ruling Dx3 979a827f (1c) replaces the 0-unit job this test pinned (codex P2 on df6c239): a
+  // text whose only fact claims would be coverage re-checks is a failed extraction, not a free job.
+  it('an extraction with no fact claim fails the estimate (no_fact_claims): nothing is verified or counted', async () => {
     const verifyClaim = vi.fn(async (c: Claim) => supported(c));
     control.provider = () => ({
       name: 'Fixture Provider',
@@ -692,12 +694,9 @@ describe('monthly scan quota admission', () => {
     });
     const { key, id } = capOne();
     const est = await estimate('Example Air allows refunds for all customers within 90 hours.', { key });
-    expect(est.statusCode).toBe(200);
-    expect(est.json).toMatchObject({ factClaims: 1, units: 0 });
-    const started = await start(est.json.estimateId, 'idem-zero-units', { key });
-    expect(started.statusCode).toBe(202);
-    await untilTerminal(started.json.jobId, { key });
-    expect(verifyClaim).toHaveBeenCalledTimes(1);
+    expect(est.statusCode).toBe(502);
+    expect(est.json).toEqual({ error: 'extraction_failed', reason: 'no_fact_claims' });
+    expect(verifyClaim).toHaveBeenCalledTimes(0);
     expect(getUsageMeter().getMonthlyCount(id)).toBe(0);
     // The key's one scan of quota is still there for a job that bills.
     useFixtureProvider(async (c) => supported(c));
@@ -1238,7 +1237,7 @@ describe('GET /usage fullScanRefunds (admin)', () => {
       unitsRefunded: 1,
       refundRate: 0.1,
       alert: false,
-      reasons: { rate_limited: 11, provider_out_of_credits: 2, provider_unavailable: 0, timeout: 0, provider_error: 0, provider_unparseable: 0, output_truncated: 0, no_sourced_verdict: 0, not_attempted: 0, provider_budget_exhausted: 0, key_revoked: 0, ledger_unavailable: 0 },
+      reasons: { rate_limited: 11, provider_out_of_credits: 2, provider_unavailable: 0, timeout: 0, provider_error: 0, provider_unparseable: 0, output_truncated: 0, no_sourced_verdict: 0, not_attempted: 0, provider_budget_exhausted: 0, key_revoked: 0, ledger_unavailable: 0, recheck_limit_reached: 0, recheck_not_recorded: 0 },
       ledgerWriteFailures: 0,
       admissionClosed: false,
     });

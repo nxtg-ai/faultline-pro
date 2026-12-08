@@ -23,6 +23,7 @@ import { abstainWithoutSource, guardVerdict, isNotCheckable, referenceNotFoundVe
 import { attachEvidence, type EvidenceOptions } from '../evidence/passage.js';
 import { attachIndependentEvidence, type IndependentEvidenceOptions } from '../evidence/independent.js';
 import { checkCitationDoi, DOI_RETRIEVER, resolveDoiCheck, type DoiCheckOptions } from '../evidence/doi.js';
+import { recheckRefusalText, takeRecheck } from '../lib/recheck-allowance.js';
 
 /** Claims verified at the same time within one scan. */
 export const VERIFY_CONCURRENCY = 8;
@@ -700,6 +701,21 @@ export async function runVerification(
       // entry makes the whole result a provider error. Only a well-formed verdict then has
       // its unopenable sources dropped, and is reported as unverified when none remain
       // (abstainWithoutSource), before anything reads or bills it.
+      // A coverage re-check is never billed, so the caller may bound how many run
+      // (lib/recheck-allowance.ts). A refused one makes no provider call and says why.
+      if (claims[i].coverageRecheck === true) {
+        const granted = takeRecheck(claims[i]);
+        if (granted !== true) {
+          const refused: VerificationResult = {
+            claimId: claims[i].id, status: 'skipped', explanation: recheckRefusalText(granted), sources: [],
+            coverageRecheck: true, recheckNotChecked: granted,
+          };
+          verifications[claims[i].id] = refused;
+          results[i] = refused;
+          onClaimVerified?.(claims[i], refused, i, claims.length);
+          continue;
+        }
+      }
       const checked = abstainWithoutSource(guardVerdict(await verifyOneClaim(claims[i], verifier, flagExhaustedRetries, doi), claims[i].id));
       // A DOI verdict's sources are registry records, not pages: no passage fetch and no second search runs on it.
       const fromDoi = checked.provenance?.retriever === DOI_RETRIEVER;
