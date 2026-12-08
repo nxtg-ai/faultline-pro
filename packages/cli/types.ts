@@ -15,11 +15,11 @@ export interface Claim {
    */
   citation?: CitationRef;
   /**
-   * Set on a claim guaranteeClaimPerSentence added because no extracted claim
-   * held the whole input sentence, though one began like it (the old 40-character
-   * match). The sentence is checked again as written, so a detail an extracted
-   * claim changed after character 40 is not lost; the check is never billed and
-   * is ranked after every extracted claim under the verify cap.
+   * Set on every claim guaranteeClaimPerSentence adds: no claim held the whole
+   * input sentence (a claim may have reworded it, changed a detail, been typed
+   * opinion, or not been extracted at all), single- or multi-sentence input.
+   * The sentence is checked again as written; the check is never billed and is
+   * ranked after every extracted claim under the verify cap.
    */
   coverageRecheck?: boolean;
   // P-08b NOTE (TQ-003): Add `dependencies?: string[]` — array of claim IDs that this

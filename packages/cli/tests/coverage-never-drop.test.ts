@@ -35,8 +35,9 @@ vi.mock('@google/genai', () => ({
   },
 }));
 
-import { scan, guaranteeClaimPerSentence, extractForFullScan } from '../cli/scan';
+import { scan, guaranteeClaimPerSentence, extractForFullScan, splitSentences, filterClaimsForVerification } from '../cli/scan';
 import { rankEligibleClaims } from '../cli/verify-cap';
+import { citationSpans, isInsideReferences } from '../lib/citation';
 import { isBillableVerdict, billableVerdictCount, billingSummary } from '../lib/verdict-guard';
 import type { Claim, VerificationResult } from '../types';
 
@@ -60,11 +61,12 @@ describe('a sentence is covered only by a claim that holds all of it', () => {
     expect(out.map((c) => c.id)).toEqual(['c1', 'c2']);
   });
 
-  it('a sentence no claim relates to is still added as an ordinary claim, billed as before', () => {
+  it('Option A: a sentence no claim relates to is a coverage re-check too, never an ordinary billed claim', () => {
+    // Before Option A (emma-soul ruling, item 3) this sentence became an ordinary
+    // importance-3 claim, billed like an extracted one.
     const out = guaranteeClaimPerSentence(`${FIRST} ${HOURS}`, [claim('c1', FIRST)]);
     expect(out).toHaveLength(2);
-    expect(out[1]).toMatchObject({ text: HOURS, importance: 3 });
-    expect('coverageRecheck' in out[1]).toBe(false);
+    expect(out[1]).toEqual({ id: 's2', text: HOURS, type: 'fact', importance: 3, coverageRecheck: true });
   });
 
   it('the re-check keeps the importance of the claim that began like it, at least 2, so it stays eligible', () => {
@@ -137,6 +139,102 @@ describe('a re-check verdict is never billed', () => {
   });
 });
 
+// ── Option A follow-up (emma-soul ruling Dx3 96ddf9f6, item 3) ───────────────
+// One rule: any input sentence that no claim holds in full is checked again as
+// written and never billed, single or multi. The four leads below apply it.
+
+/** Says the same thing as HOURS but does not begin like it (no 40-character match either way). */
+const REWORDED = 'Customers travelling within 90 days can get a refund.';
+
+describe('Option A: single-sentence input', () => {
+  it('a reworded one-sentence input is re-checked as written', () => {
+    const out = guaranteeClaimPerSentence(HOURS, [claim('c1', REWORDED)]);
+    expect(out).toEqual([
+      claim('c1', REWORDED),
+      { id: 's2', text: HOURS, type: 'fact', importance: 3, coverageRecheck: true },
+    ]);
+  });
+
+  it('a one-sentence input no claim was extracted for is re-checked as written', () => {
+    expect(guaranteeClaimPerSentence(HOURS, [])).toEqual([
+      { id: 's1', text: HOURS, type: 'fact', importance: 3, coverageRecheck: true },
+    ]);
+  });
+});
+
+describe('lead a: a claim typed opinion (or interpretation) does not cover a factual sentence', () => {
+  const FACT = 'Example Air carried 4.2 million passengers in 2025.';
+
+  it('a factual sentence held only by an opinion claim is re-checked as written', () => {
+    for (const type of ['opinion', 'interpretation'] as const) {
+      const out = guaranteeClaimPerSentence(`${FIRST} ${FACT}`, [claim('c1', FIRST), { ...claim('c2', FACT), type }]);
+      expect(out.filter((c) => c.coverageRecheck === true)).toEqual([
+        { id: 's3', text: FACT, type: 'fact', importance: 3, coverageRecheck: true },
+      ]);
+    }
+  });
+
+  it('a view that holds a figure is factual: "I believe ... 4.2 million ... in 2025" is re-checked', () => {
+    const view = 'I believe Example Air carried 4.2 million passengers in 2025.';
+    const out = guaranteeClaimPerSentence(`${FIRST} ${view}`, [claim('c1', FIRST), { ...claim('c2', view), type: 'opinion' }]);
+    expect(out.filter((c) => c.coverageRecheck === true).map((c) => c.text)).toEqual([view]);
+  });
+
+  it('a sentence that is only an opinion stays covered by its opinion claim (no re-check)', () => {
+    for (const view of ['I think the new cabin design is lovely.', 'In my opinion Paris is lovely.']) {
+      const out = guaranteeClaimPerSentence(`${FIRST} ${view}`, [claim('c1', FIRST), { ...claim('c2', view), type: 'opinion' }]);
+      expect(out.map((c) => c.id)).toEqual(['c1', 'c2']);
+    }
+  });
+});
+
+describe('lead b: a short sentence is considered when it carries a checkable fact, not by word count', () => {
+  it('splitSentences keeps a two-word statement and drops pure fragments', () => {
+    expect(splitSentences('Sales doubled. Yes. Thank you. Step 1. Table 2. Founded 1998. Okay.'))
+      .toEqual(['Sales doubled.', 'Founded 1998.']);
+  });
+
+  it('a two-word factual sentence no claim holds is re-checked; "Yes." and "Table 2." are not', () => {
+    const out = guaranteeClaimPerSentence(`${FIRST} Sales doubled. Yes. Table 2.`, [claim('c1', FIRST)]);
+    expect(out.filter((c) => c.coverageRecheck === true)).toEqual([
+      { id: 's2', text: 'Sales doubled.', type: 'fact', importance: 3, coverageRecheck: true },
+    ]);
+  });
+});
+
+describe('lead c: a citation reference is matched whole, not on its first 40 characters', () => {
+  const REF = 'Roe, J., & Doe, A. (2021). Synthetic benchmarks for imaginary tasks. Journal of Invented Results, 12(3), 45-67.';
+  // Its first 40 normalised characters are exactly the cited title.
+  const BODY = 'Synthetic benchmarks for imaginary tasks cut evaluation costs by 90 percent.';
+  const cite: Claim = {
+    id: 'c1', text: 'The work "Synthetic benchmarks for imaginary tasks" by Roe, J., & Doe, A. (2021) exists as cited.',
+    type: 'fact', importance: 3,
+    citation: { title: 'Synthetic benchmarks for imaginary tasks', authors: 'Roe, J., & Doe, A.', year: '2021', raw: REF },
+  };
+
+  it('isInsideReferences: a body sentence that only begins like a reference is not inside it', () => {
+    const spans = citationSpans(`${BODY}\n${REF}`, [cite]);
+    expect(spans).toHaveLength(1);
+    expect(isInsideReferences(BODY, spans)).toBe(false);
+    // Every fragment of the reference itself still is.
+    expect(isInsideReferences('Synthetic benchmarks for imaginary tasks.', spans)).toBe(true);
+  });
+
+  it('the body sentence is re-checked as written; the reference adds no field claims', () => {
+    const out = guaranteeClaimPerSentence(`${BODY}\n${REF}`, [cite]);
+    expect(out.slice(1)).toEqual([{ id: 's2', text: BODY, type: 'fact', importance: 3, coverageRecheck: true }]);
+  });
+});
+
+describe('lead d: a synthetic claim never pushes an extracted claim past the verify cap', () => {
+  it('an extracted importance-2 claim is verified first under a cap of 1', () => {
+    const claims = guaranteeClaimPerSentence(`${FIRST} ${HOURS}`, [claim('c1', FIRST, 2)]);
+    expect(claims.map((c) => c.id)).toEqual(['c1', 's2']);
+    expect(filterClaimsForVerification(claims, 1).map((c) => c.id)).toEqual(['c1']);
+    expect(rankEligibleClaims(claims).map((c) => c.id)).toEqual(['c1', 's2']);
+  });
+});
+
 describe('end to end through scan() and the full-scan estimate', () => {
   const mockFetch = vi.fn();
   const ENV = ['GEMINI_API_KEY', 'OPENAI_API_KEY', 'PARALLEL_API_KEY', 'FAULTLINE_GROUNDING', 'FAULTLINE_PARALLEL_MODE'];
@@ -196,5 +294,52 @@ describe('end to end through scan() and the full-scan estimate', () => {
     expect(est.claims.filter((c) => c.coverageRecheck === true)).toHaveLength(8);
     expect(est.factClaims).toBe(16);
     expect(est.units).toBe(1);
+  });
+
+  const judged = (): string[] => sdk.prompts.filter((p) => p.includes('Claim: "'));
+
+  it('Option A ends the double charge: a reworded claim and the sentence as written are billed once, not twice', async () => {
+    // On main the sentence became an ordinary importance-3 claim, so the reworded
+    // claim c2 and the added claim were both billed for the one sentence.
+    sdk.extracted = [
+      { id: 'c1', text: FIRST, type: 'fact', importance: 3 },
+      { id: 'c2', text: REWORDED, type: 'fact', importance: 4 },
+    ];
+    const result = await scan(`${FIRST} ${HOURS}`, 'gemini', undefined, undefined, undefined, undefined, undefined, { grounding: 'parallel' });
+    expect(billingSummary(result.verifications)).toEqual({
+      billedClaims: 2, unbilledClaims: 1, unbilled: [{ claimId: 's3', reason: 'coverage_recheck' }],
+    });
+    expect(result.claims.map((c) => [c.id, c.coverageRecheck === true])).toEqual([['c1', false], ['c2', false], ['s3', true]]);
+    expect(Object.keys(result.verifications).sort()).toEqual(['c1', 'c2', 's3']);
+    expect(judged()).toHaveLength(3);
+  });
+
+  it('Option A, single sentence: a reworded one-sentence input is verified as written, unbilled', async () => {
+    sdk.extracted = [{ id: 'c1', text: REWORDED, type: 'fact', importance: 4 }];
+    const result = await scan(HOURS, 'gemini', undefined, undefined, undefined, undefined, undefined, { grounding: 'parallel' });
+    expect(result.claims.map((c) => c.id)).toEqual(['c1', 's2']);
+    expect(result.verifications.s2?.coverageRecheck).toBe(true);
+    expect(judged().some((p) => p.includes(`Claim: "${HOURS}"`))).toBe(true);
+    expect(billingSummary(result.verifications)).toEqual({
+      billedClaims: 1, unbilledClaims: 1, unbilled: [{ claimId: 's2', reason: 'coverage_recheck' }],
+    });
+  });
+
+  it('lead d end to end: under a cap of 1 the extracted importance-2 claim is verified, the re-check is listed unchecked', async () => {
+    sdk.extracted = [{ id: 'c1', text: FIRST, type: 'fact', importance: 2 }];
+    const result = await scan(`${FIRST} ${HOURS}`, 'gemini', undefined, undefined, undefined, undefined, undefined, { grounding: 'parallel', verifyCap: 1 });
+    expect(Object.keys(result.verifications)).toEqual(['c1']);
+    expect(result.verification).toEqual({ cap: 1, eligibleClaims: 2, verifiedClaims: 1, uncheckedClaims: 1, uncheckedClaimIds: ['s2'] });
+  });
+
+  it('an empty extraction: every sentence is a re-check, the full scan is quoted at 0 units', async () => {
+    sdk.extracted = [];
+    const est = await extractForFullScan(`${FIRST} ${HOURS}`, 'gemini');
+    expect(est.claims).toEqual([
+      { id: 's1', text: FIRST, type: 'fact', importance: 3, coverageRecheck: true },
+      { id: 's2', text: HOURS, type: 'fact', importance: 3, coverageRecheck: true },
+    ]);
+    expect(est.factClaims).toBe(2);
+    expect(est.units).toBe(0);
   });
 });

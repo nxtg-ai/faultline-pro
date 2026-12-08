@@ -249,7 +249,9 @@ function isSentenceBoundary(lastWord: string, punct: string, next: string): bool
 
 /**
  * Split text into independently verifiable sentence candidates.
- * Filters out fragments shorter than 3 words (not verifiable on their own).
+ * Keeps every sentence of 3 or more words, and a shorter one only when it
+ * carries a checkable fact (carriesCheckableFact): "Sales doubled." is kept,
+ * "Yes.", "Thank you." and "Table 2." are not.
  */
 export function splitSentences(text: string): string[] {
   const sentences: string[] = [];
@@ -275,7 +277,54 @@ export function splitSentences(text: string): string[] {
   sentences.push(text.slice(start));
   return sentences
     .map(s => s.trim())
-    .filter(s => s.length > 0 && /[a-zA-Z]/.test(s) && s.split(/\s+/).length >= 3);
+    .filter(s => s.length > 0 && /[a-zA-Z]/.test(s) && (s.split(/\s+/).length >= 3 || carriesCheckableFact(s)));
+}
+
+/**
+ * Words that make a short sentence a reply, a courtesy or a reaction, not a
+ * statement: a sentence of only these ("Yes.", "Thank you.", "Great question!")
+ * says nothing checkable.
+ */
+const DISCOURSE_WORDS: ReadonlySet<string> = new Set([
+  'yes', 'yeah', 'yep', 'no', 'nope', 'ok', 'okay', 'sure', 'right', 'correct', 'exactly', 'indeed', 'agreed',
+  'absolutely', 'certainly', 'definitely', 'of', 'course', 'thanks', 'thank', 'you', 'please', 'sorry', 'hello',
+  'hi', 'hey', 'welcome', 'well', 'wow', 'great', 'good', 'nice', 'cool', 'awesome', 'perfect', 'fine', 'done',
+  'noted', 'understood', 'question', 'point', 'luck', 'cheers', 'i', 'agree', 'disagree', 'see', 'maybe', 'perhaps',
+]);
+
+/** First words of a label that numbers a part of the text ("Table 2.", "Step 1.", "Part IV."): a heading, not a fact. */
+const LABEL_WORDS: ReadonlySet<string> = new Set([
+  'table', 'figure', 'fig', 'step', 'section', 'chapter', 'part', 'item', 'note', 'page', 'appendix', 'exhibit',
+  'slide', 'question', 'example', 'option', 'case', 'line', 'phase', 'stage', 'round', 'version', 'level', 'answer',
+]);
+
+/** Words that make a sentence the writer's view ("I think ...", "In my opinion ..."). */
+const OPINION_MARKER = /\b(?:i|we)\s+(?:think|believe|feel|love|like|hate|prefer|guess|suppose|reckon|hope|wish|find)\b|\bin\s+my\s+(?:opinion|view)\b|\bpersonally\b/i;
+
+/**
+ * True when `sentence` states something a source could confirm or contradict.
+ * The rule, in order:
+ * - one word is never a statement ("Yes.", "Agreed.");
+ * - two words are a statement unless both are reply or courtesy words
+ *   ("Thank you.", "Great question!") or they are a numbered label ("Table 2.",
+ *   "Step 1."), so "Sales doubled." and "Founded 1998." are statements;
+ * - a sentence that gives the writer's view ("I think ...", "In my opinion ...")
+ *   carries a checkable fact only when it also holds a figure (a digit): "I think
+ *   revenue grew 40% in 2025." does, "In my opinion Paris is lovely." does not;
+ * - any other sentence is a statement.
+ * splitSentences uses it for sentences under 3 words; guaranteeClaimPerSentence
+ * uses it to decide whether a claim typed opinion or interpretation may account
+ * for a sentence.
+ */
+export function carriesCheckableFact(sentence: string): boolean {
+  const words = sentence.split(/\s+/).filter(w => /[A-Za-z0-9]/.test(w));
+  if (words.length < 2) return false;
+  const bare = words.map(w => w.toLowerCase().replace(/[^a-z0-9]/g, ''));
+  if (words.length === 2) {
+    if (bare.every(w => DISCOURSE_WORDS.has(w))) return false;
+    if (LABEL_WORDS.has(bare[0]!) && /^(?:\d+[a-z]?|[ivxlc]+)$/.test(bare[1]!)) return false;
+  }
+  return !OPINION_MARKER.test(sentence) || /\d/.test(sentence);
 }
 
 function normalizeSentence(s: string): string {
@@ -313,6 +362,18 @@ function holdsWholeSentence(claim: string, sentence: string): boolean {
 }
 
 /**
+ * True when `claim` accounts for `sentence`: it holds the whole sentence, and it
+ * is a claim that gets checked (type `fact`), unless the sentence carries no
+ * checkable fact. A claim typed opinion or interpretation is never verified, so
+ * it cannot stand in for a factual sentence ("Example Air carried 4.2 million
+ * passengers in 2025." typed opinion), only for a sentence that is itself a
+ * view ("I think the new cabin design is lovely.").
+ */
+function accountsForSentence(claim: Claim, sentence: string, factual: boolean): boolean {
+  return (claim.type === 'fact' || !factual) && holdsWholeSentence(claim.text, sentence);
+}
+
+/**
  * Guarantee that every independently verifiable sentence in the input text
  * is represented by at least one claim.
  *
@@ -330,13 +391,14 @@ function holdsWholeSentence(claim: string, sentence: string): boolean {
  * citation, not a separate assertion (N-237).
  */
 export function guaranteeClaimPerSentence(text: string, claims: Claim[]): Claim[] {
-  // A one-sentence input gets the re-check too: before 2026-11-23 it returned the
-  // claims as they were, so a claim that changed a detail left the sentence
-  // unchecked. It is not given an ordinary added claim when no claim relates to it,
-  // which is how it was billed before; only the unbilled re-check is new.
+  // One rule, single- or multi-sentence input (Option A): any sentence no claim
+  // holds in full is checked again as written and never billed. Before it, a
+  // sentence no claim related to became an ordinary billed claim in a
+  // multi-sentence input, so a reworded extracted claim and the added claim were
+  // both billed for one sentence; and a reworded one-sentence input was not
+  // checked as written at all.
   const sentences = splitSentences(text);
   if (sentences.length === 0) return claims;
-  const single = sentences.length === 1;
 
   const result = [...claims];
   // A synthetic id never reuses one already in the scan (a model may itself
@@ -356,26 +418,26 @@ export function guaranteeClaimPerSentence(text: string, claims: Claim[]): Claim[
     const normSentence = normalizeSentence(sentence);
     if (!normSentence) continue;
 
-    // Use the first 40 normalised chars as a fingerprint to detect coverage.
+    // The first 40 normalised chars: only sets a re-check's importance (below).
     const fingerprint = normSentence.slice(0, 40);
     if (isInsideReferences(sentence, references)) continue;
-    // Covered only when a claim holds the whole sentence. A claim that merely
-    // begins like it (the 40-character match this function used alone before
-    // 2026-11-23) may have changed a detail later in the sentence ("within 90
-    // hours" checked as "within 90 days"), so the sentence is checked again as
-    // written: a coverage re-check, never billed. Never drop a sentence from
-    // checking: a duplicate costs a little, a dropped sentence hides an error.
-    if (result.some(c => holdsWholeSentence(c.text, sentence))) continue;
+    // Covered only when a claim accounts for the whole sentence. A claim that
+    // merely begins like it, rewords it, or was typed opinion may have changed or
+    // skipped a detail ("within 90 hours" checked as "within 90 days"), so the
+    // sentence is checked again as written: a coverage re-check, never billed,
+    // ranked after every extracted claim under the verify cap. Never drop a
+    // sentence from checking: a duplicate costs a little, a dropped sentence
+    // hides an error.
+    const factual = carriesCheckableFact(sentence);
+    if (result.some(c => accountsForSentence(c, sentence, factual))) continue;
+    // The re-check keeps the importance of a claim that begins like the sentence
+    // (the 40-character fingerprint), at least 2 so it stays eligible; else 3.
     const startsLike = result.find(c => {
       const nc = normalizeSentence(c.text);
       return nc.includes(fingerprint) || normSentence.includes(nc.slice(0, 40));
     });
-
-    if (startsLike) {
-      result.push({ id: nextSyntheticId(), text: sentence, type: 'fact', importance: Math.max(2, startsLike.importance), coverageRecheck: true });
-    } else if (!single) {
-      result.push({ id: nextSyntheticId(), text: sentence, type: 'fact', importance: 3 });
-    }
+    const importance = startsLike ? Math.max(2, startsLike.importance) : 3;
+    result.push({ id: nextSyntheticId(), text: sentence, type: 'fact', importance, coverageRecheck: true });
   }
 
   return result;

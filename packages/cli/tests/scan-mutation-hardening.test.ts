@@ -52,6 +52,14 @@ function makeClaims(n: number, importance = 3) {
   }));
 }
 
+/**
+ * The scanned text: the claims' own sentences, so the per-sentence guarantee
+ * adds no coverage re-check and only the mocked verdicts are verified.
+ */
+function textOf(claims: Array<{ text: string }>): string {
+  return claims.map((c) => c.text).join(' ');
+}
+
 // ── calculateRisk() boundary tests (MH1–MH7) ─────────────────────────────────
 //
 // All tests call scan() with 'mock' providerName (skips API-key guard).
@@ -68,7 +76,7 @@ describe('scan — calculateRisk boundaries', () => {
       .mockResolvedValueOnce(vr('contradicted', 'c1'))
       .mockResolvedValueOnce(vr('contradicted', 'c2'))
       .mockResolvedValueOnce(vr('contradicted', 'c3'));
-    const r = await scan('Three contradicted claims.', 'mock');
+    const r = await scan(textOf(makeClaims(3)), 'mock');
     expect(r.overallRisk).toBe('critical');
   });
 
@@ -80,7 +88,7 @@ describe('scan — calculateRisk boundaries', () => {
       .mockResolvedValueOnce(vr('contradicted', 'c1'))
       .mockResolvedValueOnce(vr('contradicted', 'c2'))
       .mockResolvedValueOnce(vr('supported',    'c3'));
-    const r = await scan('Two contradicted one supported.', 'mock');
+    const r = await scan(textOf(makeClaims(3)), 'mock');
     expect(r.overallRisk).toBe('high');
   });
 
@@ -91,7 +99,7 @@ describe('scan — calculateRisk boundaries', () => {
     mockVerifyClaim
       .mockResolvedValueOnce(vr('contradicted', 'c1'))
       .mockResolvedValueOnce(vr('supported',    'c2'));
-    const r = await scan('One contradicted claim.', 'mock');
+    const r = await scan(textOf(makeClaims(2)), 'mock');
     expect(r.overallRisk).toBe('high');
   });
 
@@ -103,7 +111,7 @@ describe('scan — calculateRisk boundaries', () => {
       .mockResolvedValueOnce(vr('mixed', 'c1'))
       .mockResolvedValueOnce(vr('mixed', 'c2'))
       .mockResolvedValueOnce(vr('mixed', 'c3'));
-    const r = await scan('Three mixed claims.', 'mock');
+    const r = await scan(textOf(makeClaims(3)), 'mock');
     expect(r.overallRisk).toBe('high');
   });
 
@@ -115,7 +123,7 @@ describe('scan — calculateRisk boundaries', () => {
       .mockResolvedValueOnce(vr('mixed',     'c1'))
       .mockResolvedValueOnce(vr('mixed',     'c2'))
       .mockResolvedValueOnce(vr('supported', 'c3'));
-    const r = await scan('Two mixed claims.', 'mock');
+    const r = await scan(textOf(makeClaims(3)), 'mock');
     expect(r.overallRisk).toBe('medium');
   });
 
@@ -126,7 +134,7 @@ describe('scan — calculateRisk boundaries', () => {
     mockVerifyClaim
       .mockResolvedValueOnce(vr('mixed',     'c1'))
       .mockResolvedValueOnce(vr('supported', 'c2'));
-    const r = await scan('One mixed claim.', 'mock');
+    const r = await scan(textOf(makeClaims(2)), 'mock');
     expect(r.overallRisk).toBe('medium');
   });
 
@@ -137,7 +145,7 @@ describe('scan — calculateRisk boundaries', () => {
     mockVerifyClaim
       .mockResolvedValueOnce(vr('supported', 'c1'))
       .mockResolvedValueOnce(vr('supported', 'c2'));
-    const r = await scan('Two supported claims.', 'mock');
+    const r = await scan(textOf(makeClaims(2)), 'mock');
     expect(r.overallRisk).toBe('low');
   });
 });
@@ -170,7 +178,7 @@ describe('scan — structural invariants', () => {
   it('MH10: records a verification entry for every filtered claim', async () => {
     mockExtractClaims.mockResolvedValue(makeClaims(5));
     mockVerifyClaim.mockResolvedValue(vr('supported', 'cx'));
-    const r = await scan('Five claims.', 'mock');
+    const r = await scan(textOf(makeClaims(5)), 'mock');
     expect(Object.keys(r.verifications)).toHaveLength(5);
     for (let i = 1; i <= 5; i++) {
       expect(r.verifications[`c${i}`]).toHaveProperty('status');
@@ -183,7 +191,7 @@ describe('scan — structural invariants', () => {
     mockVerifyClaim
       .mockResolvedValueOnce(vr('supported',    'c1'))
       .mockResolvedValueOnce(vr('contradicted', 'c2'));
-    const r = await scan('Two claims.', 'mock');
+    const r = await scan(textOf(makeClaims(2)), 'mock');
     expect(r.verifications['c1'].status).toBe('supported');
     expect(r.verifications['c2'].status).toBe('contradicted');
   });
