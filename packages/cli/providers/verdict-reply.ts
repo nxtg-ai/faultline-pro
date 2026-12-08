@@ -11,8 +11,9 @@
  */
 import type { ClaimStatus, VerificationResult } from '../types';
 
-/** The statuses the verify prompts allow a provider to return. */
-const REPLY_STATUSES: ReadonlySet<string> = new Set(['supported', 'contradicted', 'mixed', 'unverified']);
+/** The statuses the verify prompts allow a provider to return, in the prompts' order. */
+export const REPLY_STATUS_VALUES = ['supported', 'contradicted', 'mixed', 'unverified'] as const;
+const REPLY_STATUSES: ReadonlySet<string> = new Set(REPLY_STATUS_VALUES);
 
 /**
  * The judge's answer to "do the sources address this claim?" (GoPMO 1.18.11.7.19).
@@ -41,8 +42,31 @@ export interface ReplyVerdict {
 }
 
 /**
+ * Gemini's responseSchema for one verdict reply, so JSON mode returns one object.
+ * Structured output drops any property the schema does not declare, so this
+ * declares every field readVerdictReply reads: `status`, `explanation`, and the
+ * sources key when the prompt asks for it. The order is the prompt's.
+ */
+export function geminiVerdictSchema(withSourcesKey: boolean) {
+  const order = withSourcesKey ? ['status', SOURCES_ADDRESS_KEY, 'explanation'] : ['status', 'explanation'];
+  return {
+    type: 'OBJECT',
+    properties: {
+      status: { type: 'STRING', enum: [...REPLY_STATUS_VALUES] },
+      ...(withSourcesKey ? { [SOURCES_ADDRESS_KEY]: { type: 'BOOLEAN' } } : {}),
+      explanation: { type: 'STRING' },
+    },
+    required: order,
+    propertyOrdering: order,
+  };
+}
+
+/**
  * The verdict in `text`, or null when there is none: the text is not JSON, is
- * not an object, or carries no status from the prompt's list.
+ * not an object, or carries no status from the prompt's list. A one-element
+ * array whose element is a verdict is read as that verdict: the Gemini judge in
+ * JSON mode wrapped about 3 in 100 replies that way. An empty array, two or more
+ * elements, or a nested array is still not a verdict.
  */
 export function readVerdictReply(text: string | undefined | null): ReplyVerdict | null {
   if (typeof text !== 'string' || text.trim() === '') return null;
@@ -51,6 +75,10 @@ export function readVerdictReply(text: string | undefined | null): ReplyVerdict 
     parsed = JSON.parse(text);
   } catch {
     return null;
+  }
+  if (Array.isArray(parsed)) {
+    if (parsed.length !== 1) return null;
+    parsed = parsed[0];
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
   const { status, explanation } = parsed as { status?: unknown; explanation?: unknown };
