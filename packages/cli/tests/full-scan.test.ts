@@ -53,8 +53,12 @@ import {
  */
 const ENGINE_PROVIDER = 'gemini';
 
-/** One sentence, so the per-sentence guarantee adds no synthetic claim. */
-const ONE_SENTENCE = 'Full scan fixture input text.';
+/**
+ * One word, so the text holds no sentence that carries a checkable fact and the
+ * per-sentence guarantee adds no coverage re-check: each test counts only the
+ * claims its extractor mock returns. (Any sentence no claim holds is re-checked.)
+ */
+const ONE_SENTENCE = 'Fixture.';
 
 const ids = (claims: Claim[]): string[] => claims.map((c) => c.id);
 

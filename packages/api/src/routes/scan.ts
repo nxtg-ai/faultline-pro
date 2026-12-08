@@ -34,7 +34,7 @@ import { notifyScanFailed } from '../store/notifications.js';
 import { buildEuComplianceReport, evaluateComplianceGate } from '@nxtg/faultline/cli/compliance-report.js';
 import { resolveVerifyPolicy, withVerificationTier } from '../plugins/verify-cap.js';
 import { isExtractionError, type ExtractionError } from '@nxtg/faultline/providers/extraction-error.js';
-import { sendExtractionFailed } from '../lib/extraction-failure.js';
+import { extractionFailedStatus, isFactlessInput, sendExtractionFailed } from '../lib/extraction-failure.js';
 import { commitClaims, planVerifyCap, reserveClaims } from '../plugins/claim-meter.js';
 import { cacheHitOr, type CacheLookup } from '../lib/cache-billing.js';
 import { isClaimLedgerUnavailable } from '../store/claim-meter.js';
@@ -354,6 +354,14 @@ export async function scanRoutes(fastify: FastifyInstance): Promise<void> {
           // None is a provider failure: no failover to another paid provider (a committed
           // scan is billed; a second provider would bill it again).
           if (isInvalidVerdictError(err) || isClaimLedgerUnavailable(err) || committed) throw err;
+          // A factless input is the input's property, not the provider's: no breaker
+          // failure, no other provider tried (it would spend an extraction to say the same).
+          if (isFactlessInput(err)) {
+            attempted.push(p);
+            lastFailure = err;
+            lastError = err.message;
+            break;
+          }
           cb.recordFailure(p);
           attempted.push(p);
           lastFailure = err;
@@ -376,7 +384,7 @@ export async function scanRoutes(fastify: FastifyInstance): Promise<void> {
         latencyMs:   Date.now() - startTime,
         inputLength: text.length,
         cacheHit:    false,
-        errorCode:   extractionFailed ? 502 : 500,
+        errorCode:   extractionFailed ? extractionFailedStatus(lastFailure as ExtractionError) : 500,
       });
       fireWebhookEvent('scan.failed', { error: lastError }, requestOwner(request));
       void notifyScanFailed(keyId, lastError, attempted[attempted.length - 1] ?? effectiveProvider);

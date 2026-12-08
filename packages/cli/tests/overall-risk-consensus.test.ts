@@ -60,7 +60,8 @@ describe('consensus scan — unverified is never low', () => {
     }));
 
     const r = await scan(
-      'Two factual claims about the subject matter.',
+      // The claims' own sentences, so the per-sentence guarantee adds no coverage re-check.
+      claims(2).map((c) => c.text).join(' '),
       'gemini',
       undefined, undefined, undefined, undefined,
       { consensus: true, consensusProviders: ['gemini', 'openai', 'claude'] },

@@ -44,9 +44,19 @@ vi.mock('../providers/registry.js', () => ({
     verifyClaim:               mockVerifyClaim,
     generateCritiqueAndPrompt: vi.fn().mockResolvedValue({ critique: '', improvedPrompt: '' }),
   })),
+  // The verify runner reads it for every verdict; without it each verify threw
+  // into the retry ladder (1 s + 2 s of backoff per claim).
+  builtInProviderIdOf: vi.fn(() => undefined),
 }));
 
 import { scan, batchScan, guaranteeClaimPerSentence } from '../cli/scan.js';
+
+/**
+ * An extraction that returns one fact claim holding the whole text. An empty
+ * extraction of a text with a sentence to check is now a failed extraction
+ * (no_fact_claims, ruling Dx3 979a827f), so tests about other behaviour extract this.
+ */
+const claimHoldingText = async (text: string) => [{ id: 'c1', text, type: 'fact' as const, importance: 3 }];
 
 function vr(status: VerificationResult['status'], claimId: string): VerificationResult {
   return { claimId, status, explanation: `test:${status}`, sources: [] };
@@ -116,33 +126,35 @@ describe('guaranteeClaimPerSentence — logical operator in filter', () => {
 // ── splitSentences regex variants in word-count split (MH19–MH20) ─────────────
 
 describe('guaranteeClaimPerSentence — word-count split regex', () => {
-  // MH19: sentence with 2 real words but double-space → kills `split(/\s+/)` → `split(/\s/)`
-  // "Foo  bar." split(/\s+/) = ["Foo", "bar."] → length 2 → EXCLUDED
-  // "Foo  bar." split(/\s/)  = ["Foo", "", "bar."] → length 3 → INCLUDED with mutant
+  // MH19: a 2-word reply with a double space → kills `split(/\s+/)` → `split(/\s/)`
+  // Since 2026-12 a 2-word sentence that carries a checkable fact is kept ("Sales doubled.",
+  // carriesCheckableFact), so the pinned fragment is a reply, "Thank  you.", which never is.
+  // "Thank  you." split(/\s+/) = ["Thank", "you."] → length 2, a reply → EXCLUDED
+  // "Thank  you." split(/\s/)  = ["Thank", "", "you."] → length 3 → INCLUDED with mutant
   // Need 2 valid sentences so we bypass the `sentences.length < 2` early return.
   it('MH19: double-space 2-word sentence is excluded from synthetic claims', () => {
     const result = guaranteeClaimPerSentence(
-      'Foo  bar. AI is verifying claims today. GPT confirms data accuracy always.',
+      'Thank  you. AI is verifying claims today. GPT confirms data accuracy always.',
       [],
     );
-    // "Foo  bar." must NOT be added as a synthetic claim
-    expect(result.every(c => !c.text.trim().startsWith('Foo'))).toBe(true);
+    // "Thank  you." must NOT be added as a synthetic claim
+    expect(result.every(c => !c.text.trim().startsWith('Thank'))).toBe(true);
     // Both valid sentences MUST be added
     expect(result.some(c => c.text.includes('AI is verifying'))).toBe(true);
     expect(result.some(c => c.text.includes('GPT confirms'))).toBe(true);
   });
 
-  // MH20: plain 2-word sentence excluded → kills `split(/\s+/)` → `split(/\S+/)`
-  // "Foo bar." split(/\s+/) = ["Foo", "bar."] → length 2 → EXCLUDED
-  // "Foo bar." split(/\S+/) = ["", " ", ""] → length 3 → INCLUDED with mutant
+  // MH20: plain 2-word reply excluded → kills `split(/\s+/)` → `split(/\S+/)`
+  // "Thank you." split(/\s+/) = ["Thank", "you."] → length 2, a reply → EXCLUDED
+  // "Thank you." split(/\S+/) = ["", " ", ""] → length 3 → INCLUDED with mutant
   // Need 2 valid sentences to bypass the `sentences.length < 2` early return.
   it('MH20: plain 2-word sentence is not added as a synthetic claim', () => {
     const result = guaranteeClaimPerSentence(
-      'Foo bar. GPT-5 achieves high accuracy on benchmarks. Climate models confirm rising temperatures.',
+      'Thank you. GPT-5 achieves high accuracy on benchmarks. Climate models confirm rising temperatures.',
       [],
     );
-    // "Foo bar." has only 2 words → must not appear as synthetic
-    expect(result.every(c => !c.text.trim().startsWith('Foo bar'))).toBe(true);
+    // "Thank you." is a 2-word reply → must not appear as synthetic
+    expect(result.every(c => !c.text.trim().startsWith('Thank you'))).toBe(true);
     // Both valid sentences must appear
     expect(result.some(c => c.text.includes('GPT-5 achieves'))).toBe(true);
     expect(result.some(c => c.text.includes('Climate models confirm'))).toBe(true);
@@ -156,7 +168,7 @@ describe('scan — onProgress callback messages', () => {
 
   // MH21: 'Extracting claims...' message is sent → kills NoCoverage StringLiteral line 121
   it('MH21: onProgress receives "Extracting claims..." at the start of scan', async () => {
-    mockExtractClaims.mockResolvedValue([]);
+    mockExtractClaims.mockImplementation(claimHoldingText);
     const messages: string[] = [];
     await scan('Some verifiable text here.', 'mock', undefined, undefined, (m) => messages.push(m));
     expect(messages).toContain('Extracting claims...');
@@ -167,7 +179,8 @@ describe('scan — onProgress callback messages', () => {
     mockExtractClaims.mockResolvedValue(makeClaims(2));
     mockVerifyClaim.mockResolvedValue(vr('supported', 'cx'));
     const messages: string[] = [];
-    await scan('Two claims text here now.', 'mock', undefined, undefined, (m) => messages.push(m));
+    // The text is the two claims, so the per-sentence guarantee adds no re-check (Option A).
+    await scan(makeClaims(2).map(c => c.text).join(' '), 'mock', undefined, undefined, (m) => messages.push(m));
     // 1-based: claim 1/2 then claim 2/2 — with i-1 mutant: "claim 0/2" and "claim 1/2"
     expect(messages.some(m => m.includes('Verifying claim 1/2'))).toBe(true);
     expect(messages.some(m => m.includes('Verifying claim 2/2'))).toBe(true);
@@ -176,7 +189,7 @@ describe('scan — onProgress callback messages', () => {
 
   // MH23: 'Generating report...' message is sent → kills NoCoverage StringLiteral line 132
   it('MH23: onProgress receives "Generating report..." after verification', async () => {
-    mockExtractClaims.mockResolvedValue([]);
+    mockExtractClaims.mockImplementation(claimHoldingText);
     const messages: string[] = [];
     await scan('Text for report generation.', 'mock', undefined, undefined, (m) => messages.push(m));
     expect(messages).toContain('Generating report...');
@@ -207,7 +220,10 @@ describe('scan — default provider fallback', () => {
 describe('batchScan — collectFiles filesystem traversal', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mockExtractClaims.mockResolvedValue([]);
+    mockExtractClaims.mockImplementation(claimHoldingText);
+    // With no claim extracted, each document's sentences are re-checked as written
+    // (Option A), so the verifier answers instead of throwing into the retry ladder.
+    mockVerifyClaim.mockResolvedValue(vr('unverified', 'x'));
   });
 
   // MH25: walk recurses into subdirectory → kills BlockStatement on isDirectory branch (line 181)

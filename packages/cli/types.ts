@@ -15,11 +15,11 @@ export interface Claim {
    */
   citation?: CitationRef;
   /**
-   * Set on a claim guaranteeClaimPerSentence added because no extracted claim
-   * held the whole input sentence, though one began like it (the old 40-character
-   * match). The sentence is checked again as written, so a detail an extracted
-   * claim changed after character 40 is not lost; the check is never billed and
-   * is ranked after every extracted claim under the verify cap.
+   * Set on every claim guaranteeClaimPerSentence adds: no claim held the whole
+   * input sentence (a claim may have reworded it, changed a detail, been typed
+   * opinion, or not been extracted at all), single- or multi-sentence input.
+   * The sentence is checked again as written; the check is never billed and is
+   * ranked after every extracted claim under the verify cap.
    */
   coverageRecheck?: boolean;
   // P-08b NOTE (TQ-003): Add `dependencies?: string[]` — array of claim IDs that this
@@ -266,6 +266,14 @@ export interface VerificationResult {
    * billed (unbilled reason `coverage_recheck`), never counted as served.
    */
   coverageRecheck?: boolean;
+  /**
+   * Set on a coverage re-check that was NOT checked (status `skipped`, no
+   * provider call): `recheck_limit_reached` when the key's free re-checks for the
+   * month are used up, `recheck_not_recorded` when the re-check could not be
+   * recorded against the key (lib/recheck-allowance.ts). It is also the claim's
+   * unbilled reason.
+   */
+  recheckNotChecked?: 'recheck_limit_reached' | 'recheck_not_recorded';
   /**
    * True when the judge said the sources do not address the claim at all
    * (`sourcesAddressClaim: false` in its reply, GoPMO 1.18.11.7.19): for

@@ -68,13 +68,22 @@ describe('scan() after a failed extraction', () => {
     expect(onClaim).not.toHaveBeenCalled();
   });
 
-  it('control: a valid empty extraction still completes, with sentence-guarantee claims', async () => {
+  // Ruling Dx3 979a827f (1c): an empty extraction of a text that has sentences to check
+  // used to complete as a scan of synthetic claims; every one is now an unbilled re-check,
+  // so it is a failed extraction (no_fact_claims) instead, and nothing is verified.
+  it('a valid empty extraction of a text with sentences is a failed extraction (no_fact_claims), not a scan of free re-checks', async () => {
     mockExtractClaims.mockResolvedValueOnce([]);
 
-    const result = await scan(THREE_SENTENCES, 'mock');
-    expect(result.claims.length).toBe(3);
-    expect(result.claims.every((c) => c.id.startsWith('s'))).toBe(true);
-    expect(mockVerifyClaim).toHaveBeenCalled();
+    await expect(scan(THREE_SENTENCES, 'mock')).rejects.toMatchObject({ name: 'ExtractionError', reason: 'no_fact_claims' });
+    expect(mockVerifyClaim).not.toHaveBeenCalled();
+  });
+
+  it('control: a valid empty extraction of a text with no sentence to check still completes, empty', async () => {
+    mockExtractClaims.mockResolvedValueOnce([]);
+
+    const result = await scan('Thanks!', 'mock');
+    expect(result.claims).toEqual([]);
+    expect(mockVerifyClaim).not.toHaveBeenCalled();
   });
 });
 

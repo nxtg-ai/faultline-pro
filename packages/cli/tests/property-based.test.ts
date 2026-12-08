@@ -14,7 +14,7 @@
  */
 import { describe, it, expect } from 'vitest';
 import * as fc from 'fast-check';
-import { guaranteeClaimPerSentence } from '../cli/scan.js';
+import { guaranteeClaimPerSentence, splitSentences } from '../cli/scan.js';
 import { mapClaimToRiskCategory } from '../compliance/eu_ai_act.js';
 import { generateComplianceReport } from '../compliance/report_generator.js';
 import type { Claim, VerificationResult } from '../types.js';
@@ -48,15 +48,57 @@ const verificationArb = (claimId: string): fc.Arbitrary<VerificationResult> =>
     ),
   });
 
+// Words the sentence splitter does not end a sentence on ("Inc.", "Jan.") and
+// negating words (a claim with more of them than the sentence denies it): kept
+// out so the generated sentences split exactly where the generator put a period.
+const NOT_GENERATED = new Set([
+  'v', 'vs', 'inc', 'corp', 'co', 'ltd', 'llc', 'llp', 'plc', 'cir', 'fed', 'supp', 'app', 'cal', 'ct',
+  'no', 'nos', 'cf', 'al', 'mr', 'mrs', 'ms', 'dr', 'prof', 'st', 'jr', 'sr', 'gen', 'gov', 'sen', 'rep',
+  'jan', 'feb', 'mar', 'apr', 'jun', 'jul', 'aug', 'sep', 'sept', 'oct', 'nov', 'dec',
+  'dept', 'univ', 'vol', 'pp', 'para', 'art', 'sec', 'ch', 'fig', 'approx',
+  'not', 'never', 'none', 'nor', 'neither', 'nothing', 'nobody', 'cannot', 'false', 'untrue',
+  // Opinion markers ("we think", "in my view", "personally"): a generated sentence is never only a view.
+  'we', 'my', 'personally',
+]);
+
 // Word-like strings — only lowercase letters, no punctuation, so sentence splitting is predictable
-const wordArb: fc.Arbitrary<string> = fc.stringMatching(/^[a-z]{2,8}$/);
+const wordArb: fc.Arbitrary<string> = fc.stringMatching(/^[a-z]{2,8}$/).filter(w => !NOT_GENERATED.has(w));
+
+/** One sentence of 3-6 words, capitalised (the splitter only ends a sentence before a capital) and ending in a period. */
+const sentenceArb: fc.Arbitrary<string> = fc.array(wordArb, { minLength: 3, maxLength: 6 })
+  .map(ws => `${ws.join(' ')}.`)
+  .map(s => s[0]!.toUpperCase() + s.slice(1));
 
 /** Generate a text with N clearly separated sentences (≥3 words each). */
 const multiSentenceTextArb = (n: number): fc.Arbitrary<string> =>
-  fc.array(
-    fc.array(wordArb, { minLength: 3, maxLength: 6 }).map(ws => ws.join(' ')),
-    { minLength: n, maxLength: n },
-  ).map(sentences => sentences.join('. ') + '.');
+  fc.array(sentenceArb, { minLength: n, maxLength: n }).map(sentences => sentences.join(' '));
+
+/** Lower-case letters and single spaces: how the coverage oracle compares a claim with a sentence. */
+const oracleText = (s: string): string => s.toLowerCase().replace(/[^a-z ]/g, ' ').replace(/\s+/g, ' ').trim();
+
+/**
+ * What one extracted claim says about one generated sentence: the sentence verbatim
+ * (typed fact, or typed opinion), the sentence with its last word changed (a reworded
+ * detail), an unrelated sentence, or no claim at all.
+ */
+const claimForSentenceArb = (sentence: string): fc.Arbitrary<Claim[]> => fc.oneof(
+  fc.constant([] as Claim[]),
+  fc.record({ id: claimIdArb, importance: fc.integer({ min: 1, max: 5 }) })
+    .map(({ id, importance }) => [{ id, text: sentence, type: 'fact' as const, importance }]),
+  fc.record({ id: claimIdArb, importance: fc.integer({ min: 1, max: 5 }), type: fc.constantFrom('opinion', 'interpretation') as fc.Arbitrary<Claim['type']> })
+    .map(({ id, importance, type }) => [{ id, text: sentence, type, importance }]),
+  fc.record({ id: claimIdArb, importance: fc.integer({ min: 1, max: 5 }), last: wordArb })
+    .filter(({ last }) => !sentence.toLowerCase().endsWith(` ${last}.`))
+    .map(({ id, importance, last }) => [{ id, text: sentence.replace(/\s\S+$/, ` ${last}.`), type: 'fact' as const, importance }]),
+  fc.record({ id: claimIdArb, importance: fc.integer({ min: 1, max: 5 }), text: sentenceArb })
+    .map(({ id, importance, text }) => [{ id, text, type: 'fact' as const, importance }]),
+);
+
+/** 1-4 sentences and, for each, the claims an extractor might have returned for it. */
+const textWithClaimsArb: fc.Arbitrary<{ sentences: string[]; claims: Claim[] }> = fc
+  .array(sentenceArb, { minLength: 1, maxLength: 4 })
+  .chain(sentences => fc.tuple(...sentences.map(claimForSentenceArb))
+    .map(perSentence => ({ sentences, claims: perSentence.flat() })));
 
 // ── 1. guaranteeClaimPerSentence properties ───────────────────────────────────
 
@@ -89,15 +131,18 @@ describe('Property: guaranteeClaimPerSentence', () => {
     ), { numRuns: 200 });
   });
 
-  it('synthetic claims always have type "fact" and importance 3 (required for verification threshold)', () => {
+  it('synthetic claims always have type "fact", importance 3 (required for verification threshold) and are coverage re-checks', () => {
     fc.assert(fc.property(
       multiSentenceTextArb(3),
       (text) => {
         const result = guaranteeClaimPerSentence(text, []);
-        const synthetic = result.filter(c => c.id.startsWith('s'));
-        for (const c of synthetic) {
+        // One per distinct sentence (a repeated sentence is held by the first one's re-check).
+        expect(result.length).toBeGreaterThanOrEqual(1);
+        for (const c of result) {
+          expect(c.id.startsWith('s')).toBe(true);
           expect(c.type).toBe('fact');
           expect(c.importance).toBe(3);
+          expect(c.coverageRecheck).toBe(true);
         }
       },
     ), { numRuns: 100 });
@@ -116,21 +161,37 @@ describe('Property: guaranteeClaimPerSentence', () => {
     ), { numRuns: 100 });
   });
 
-  it('single-sentence input adds at most one claim, and only an unbilled coverage re-check of that sentence', () => {
+  // Option A (emma-soul ruling Dx3 96ddf9f6, item 3): any input sentence that no claim
+  // holds in full is checked again as written and never billed, single or multi.
+  // The generator makes 1-4 sentence inputs whose claims hold, reword, miss or only
+  // opine on each sentence, so this property can fail (its predecessor generated one
+  // sentence only and could not).
+  it('every sentence no fact claim holds in full gets exactly one unbilled coverage re-check, as written; nothing else is added', () => {
     fc.assert(fc.property(
-      // Single sentence: 3–10 alpha words joined by spaces, ending in period — no interior punctuation
-      fc.array(wordArb, { minLength: 3, maxLength: 10 }).map(ws => ws.join(' ') + '.'),
-      fc.array(claimArb, { minLength: 1, maxLength: 5 }),
-      (text, claims) => {
+      textWithClaimsArb,
+      ({ sentences, claims }) => {
+        const text = sentences.join(' ');
+        expect(splitSentences(text)).toEqual(sentences);
         const result = guaranteeClaimPerSentence(text, claims);
-        // Since 2026-11-23 (never drop a sentence): a one-sentence input that a claim only
-        // begins like is re-checked as written; it never gets an ordinary (billed) claim.
         expect(result.slice(0, claims.length)).toEqual(claims);
+        // The oracle: walk the sentences; one is held when a fact claim's text (or an
+        // earlier re-check's) contains all of it, on word boundaries. The generated sentences carry no
+        // figure or opinion word, so an opinion or interpretation claim never holds one.
+        const holding = claims.filter(c => c.type === 'fact').map(c => oracleText(c.text));
+        const expected: string[] = [];
+        for (const s of sentences) {
+          if (holding.some(h => ` ${h} `.includes(` ${oracleText(s)} `))) continue;
+          expected.push(s);
+          holding.push(oracleText(s));
+        }
         const added = result.slice(claims.length);
-        expect(added.length).toBeLessThanOrEqual(1);
-        for (const c of added) expect(c).toMatchObject({ text: text.trim(), coverageRecheck: true });
+        expect(added.map(c => c.text)).toEqual(expected);
+        for (const c of added) {
+          expect(c).toMatchObject({ type: 'fact', coverageRecheck: true });
+          expect(c.importance).toBeGreaterThanOrEqual(2);
+        }
       },
-    ), { numRuns: 150 });
+    ), { numRuns: 300 });
   });
 
   it('N-sentence input with empty claims produces at least N results', () => {

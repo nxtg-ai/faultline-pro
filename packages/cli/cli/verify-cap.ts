@@ -42,9 +42,10 @@ export function isEligibleForVerification(claim: Claim): boolean {
  */
 export function rankEligibleClaims(claims: Claim[]): Claim[] {
   const citationRank = (c: Claim): number => (isCitationClaim(c) ? 1 : 0);
-  // A coverage re-check (guaranteeClaimPerSentence) is ranked after every
-  // extracted claim, so under the cap it never displaces one; past the cap it
-  // is listed with the other unchecked claims, not dropped silently.
+  // A coverage re-check (every claim guaranteeClaimPerSentence adds) is ranked
+  // after every extracted claim, so under the cap no added claim displaces an
+  // extracted one, whatever their importance; past the cap it is listed with the
+  // other unchecked claims, not dropped silently.
   const recheckRank = (c: Claim): number => (c.coverageRecheck === true ? 1 : 0);
   return claims
     .filter(isEligibleForVerification)

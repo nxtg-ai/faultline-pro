@@ -10,7 +10,7 @@ import { generateComplianceReport, type ComplianceReport } from '../compliance/r
 import { calculateRisk } from '../lib/overall-risk.js';
 import { citationSpans, isInsideReferences } from '../lib/citation.js';
 import { runAllRules, runRules, type Finding } from '../rules/index.js';
-import { isExtractionError, type ExtractionErrorReason } from '../providers/extraction-error.js';
+import { ExtractionError, isExtractionError, type ExtractionErrorReason } from '../providers/extraction-error.js';
 import {
   DEFAULT_VERIFY_CAP,
   resolveVerifyCap,
@@ -249,7 +249,9 @@ function isSentenceBoundary(lastWord: string, punct: string, next: string): bool
 
 /**
  * Split text into independently verifiable sentence candidates.
- * Filters out fragments shorter than 3 words (not verifiable on their own).
+ * Keeps every sentence of 3 or more words, and a shorter one only when it
+ * carries a checkable fact (carriesCheckableFact): "Sales doubled." is kept,
+ * "Yes.", "Thank you." and "Table 2." are not.
  */
 export function splitSentences(text: string): string[] {
   const sentences: string[] = [];
@@ -275,7 +277,59 @@ export function splitSentences(text: string): string[] {
   sentences.push(text.slice(start));
   return sentences
     .map(s => s.trim())
-    .filter(s => s.length > 0 && /[a-zA-Z]/.test(s) && s.split(/\s+/).length >= 3);
+    .filter(s => s.length > 0 && /[a-zA-Z]/.test(s) && (s.split(/\s+/).length >= 3 || carriesCheckableFact(s)));
+}
+
+/**
+ * Words that make a short sentence a reply, a courtesy or a reaction, not a
+ * statement: a sentence of only these ("Yes.", "Thank you.", "Great question!")
+ * says nothing checkable.
+ */
+const DISCOURSE_WORDS: ReadonlySet<string> = new Set([
+  'yes', 'yeah', 'yep', 'no', 'nope', 'ok', 'okay', 'sure', 'right', 'correct', 'exactly', 'indeed', 'agreed',
+  'absolutely', 'certainly', 'definitely', 'of', 'course', 'thanks', 'thank', 'you', 'please', 'sorry', 'hello',
+  'hi', 'hey', 'welcome', 'well', 'wow', 'great', 'good', 'nice', 'cool', 'awesome', 'perfect', 'fine', 'done',
+  'noted', 'understood', 'question', 'point', 'luck', 'cheers', 'i', 'agree', 'disagree', 'see', 'maybe', 'perhaps',
+]);
+
+/** First words of a label that numbers a part of the text ("Table 2.", "Step 1.", "Part IV."): a heading, not a fact. */
+const LABEL_WORDS: ReadonlySet<string> = new Set([
+  'table', 'figure', 'fig', 'step', 'section', 'chapter', 'part', 'item', 'note', 'page', 'appendix', 'exhibit',
+  'slide', 'question', 'example', 'option', 'case', 'line', 'phase', 'stage', 'round', 'version', 'level', 'answer',
+  'references', 'reference', 'bibliography', 'sources', 'source', 'notes', 'footnote', 'footnotes',
+]);
+
+/** Words that make a sentence the writer's view ("I think ...", "In my opinion ..."). */
+const OPINION_MARKER = /\b(?:i|we)\s+(?:think|believe|feel|love|like|hate|prefer|guess|suppose|reckon|hope|wish|find)\b|\bin\s+my\s+(?:opinion|view)\b|\bpersonally\b/i;
+
+/**
+ * True when `sentence` states something a source could confirm or contradict.
+ * The rule, in order:
+ * - one word is never a statement ("Yes.", "Agreed.");
+ * - two words are a statement unless both are reply or courtesy words
+ *   ("Thank you.", "Great question!"), they are a numbered label ("Table 2.",
+ *   "Step 1.", "References 1."), or they sit on two lines (a heading and the
+ *   next line's list number), so "Sales doubled." and "Founded 1998." are statements;
+ * - a sentence that gives the writer's view ("I think ...", "In my opinion ...")
+ *   carries a checkable fact only when it also holds a figure (a digit): "I think
+ *   revenue grew 40% in 2025." does, "In my opinion Paris is lovely." does not;
+ * - any other sentence is a statement.
+ * splitSentences uses it for sentences under 3 words; guaranteeClaimPerSentence
+ * uses it to decide whether a claim typed opinion or interpretation may account
+ * for a sentence.
+ */
+export function carriesCheckableFact(sentence: string): boolean {
+  const words = sentence.split(/\s+/).filter(w => /[A-Za-z0-9]/.test(w));
+  if (words.length < 2) return false;
+  const bare = words.map(w => w.toLowerCase().replace(/[^a-z0-9]/g, ''));
+  if (words.length === 2) {
+    // Two words on two lines are a heading and the next line's list number
+    // ("References\n1."), not a statement.
+    if (/[\r\n]/.test(sentence.trim())) return false;
+    if (bare.every(w => DISCOURSE_WORDS.has(w))) return false;
+    if (LABEL_WORDS.has(bare[0]!) && /^(?:\d+[a-z]?|[ivxlc]+)$/.test(bare[1]!)) return false;
+  }
+  return !OPINION_MARKER.test(sentence) || /\d/.test(sentence);
 }
 
 function normalizeSentence(s: string): string {
@@ -308,8 +362,35 @@ function negationCount(s: string): number {
  * claim has no more negating words than the sentence ("It is not true that X"
  * holds X but denies it).
  */
-function holdsWholeSentence(claim: string, sentence: string): boolean {
-  return coverageText(claim).includes(coverageText(sentence)) && negationCount(claim) <= negationCount(sentence);
+function holdsWholeSentence(claim: CoverageForm, sentence: CoverageForm): boolean {
+  // Whole words only: padded with a space each side, so "ice rose" is not found
+  // inside "the price rose" and "sales fell" not inside "wholesales fell".
+  return claim.padded.includes(sentence.padded) && claim.negations <= sentence.negations;
+}
+
+/** A text as the coverage test reads it, computed once per text. */
+interface CoverageForm {
+  /** coverageText, with a space each side (whole-word matching). */
+  padded: string;
+  negations: number;
+  /** normalizeSentence (the 40-character fingerprint's form). */
+  normalized: string;
+}
+
+function coverageForm(text: string): CoverageForm {
+  return { padded: ` ${coverageText(text)} `, negations: negationCount(text), normalized: normalizeSentence(text) };
+}
+
+/**
+ * True when `claim` accounts for `sentence`: it holds the whole sentence, and it
+ * is a claim that gets checked (type `fact`), unless the sentence carries no
+ * checkable fact. A claim typed opinion or interpretation is never verified, so
+ * it cannot stand in for a factual sentence ("Example Air carried 4.2 million
+ * passengers in 2025." typed opinion), only for a sentence that is itself a
+ * view ("I think the new cabin design is lovely.").
+ */
+function accountsForSentence(claim: Claim, form: CoverageForm, sentence: CoverageForm, factual: boolean): boolean {
+  return (claim.type === 'fact' || !factual) && holdsWholeSentence(form, sentence);
 }
 
 /**
@@ -330,13 +411,14 @@ function holdsWholeSentence(claim: string, sentence: string): boolean {
  * citation, not a separate assertion (N-237).
  */
 export function guaranteeClaimPerSentence(text: string, claims: Claim[]): Claim[] {
-  // A one-sentence input gets the re-check too: before 2026-11-23 it returned the
-  // claims as they were, so a claim that changed a detail left the sentence
-  // unchecked. It is not given an ordinary added claim when no claim relates to it,
-  // which is how it was billed before; only the unbilled re-check is new.
+  // One rule, single- or multi-sentence input (Option A): any sentence no claim
+  // holds in full is checked again as written and never billed. Before it, a
+  // sentence no claim related to became an ordinary billed claim in a
+  // multi-sentence input, so a reworded extracted claim and the added claim were
+  // both billed for one sentence; and a reworded one-sentence input was not
+  // checked as written at all.
   const sentences = splitSentences(text);
   if (sentences.length === 0) return claims;
-  const single = sentences.length === 1;
 
   const result = [...claims];
   // A synthetic id never reuses one already in the scan (a model may itself
@@ -351,34 +433,64 @@ export function guaranteeClaimPerSentence(text: string, claims: Claim[]): Claim[
   };
 
   const references = citationSpans(text, claims);
+  // Each claim's text is normalised once, not once per sentence (the loop compares
+  // every sentence with every claim so far).
+  const forms = new Map<Claim, CoverageForm>();
+  const formOf = (c: Claim): CoverageForm => {
+    let form = forms.get(c);
+    if (form === undefined) {
+      form = coverageForm(c.text);
+      forms.set(c, form);
+    }
+    return form;
+  };
 
   for (const sentence of sentences) {
     const normSentence = normalizeSentence(sentence);
     if (!normSentence) continue;
 
-    // Use the first 40 normalised chars as a fingerprint to detect coverage.
+    // The first 40 normalised chars: only sets a re-check's importance (below).
     const fingerprint = normSentence.slice(0, 40);
     if (isInsideReferences(sentence, references)) continue;
-    // Covered only when a claim holds the whole sentence. A claim that merely
-    // begins like it (the 40-character match this function used alone before
-    // 2026-11-23) may have changed a detail later in the sentence ("within 90
-    // hours" checked as "within 90 days"), so the sentence is checked again as
-    // written: a coverage re-check, never billed. Never drop a sentence from
-    // checking: a duplicate costs a little, a dropped sentence hides an error.
-    if (result.some(c => holdsWholeSentence(c.text, sentence))) continue;
+    // Covered only when a claim accounts for the whole sentence. A claim that
+    // merely begins like it, rewords it, or was typed opinion may have changed or
+    // skipped a detail ("within 90 hours" checked as "within 90 days"), so the
+    // sentence is checked again as written: a coverage re-check, never billed,
+    // ranked after every extracted claim under the verify cap. Never drop a
+    // sentence from checking: a duplicate costs a little, a dropped sentence
+    // hides an error.
+    const factual = carriesCheckableFact(sentence);
+    const sentenceForm = coverageForm(sentence);
+    if (result.some(c => accountsForSentence(c, formOf(c), sentenceForm, factual))) continue;
+    // The re-check keeps the importance of a claim that begins like the sentence
+    // (the 40-character fingerprint), at least 2 so it stays eligible; else 3.
     const startsLike = result.find(c => {
-      const nc = normalizeSentence(c.text);
+      const nc = formOf(c).normalized;
       return nc.includes(fingerprint) || normSentence.includes(nc.slice(0, 40));
     });
-
-    if (startsLike) {
-      result.push({ id: nextSyntheticId(), text: sentence, type: 'fact', importance: Math.max(2, startsLike.importance), coverageRecheck: true });
-    } else if (!single) {
-      result.push({ id: nextSyntheticId(), text: sentence, type: 'fact', importance: 3 });
-    }
+    const importance = startsLike ? Math.max(2, startsLike.importance) : 3;
+    const recheck: Claim = { id: nextSyntheticId(), text: sentence, type: 'fact', importance, coverageRecheck: true };
+    forms.set(recheck, sentenceForm);
+    result.push(recheck);
   }
 
   return result;
+}
+
+/**
+ * guaranteeClaimPerSentence for a scan: an extraction with no fact claim, on a
+ * text that has a sentence to check, is a failed extraction (ExtractionError
+ * `no_fact_claims`), not a scan of free re-checks. Every sentence would be an
+ * unbilled re-check, so a reply of no claims (or of opinions only) would buy a
+ * free check of the whole text. A text with no sentence to check ("Thanks!")
+ * and no claim is still an empty scan.
+ */
+export function guaranteeFactCoverage(text: string, extracted: Claim[]): Claim[] {
+  const claims = guaranteeClaimPerSentence(text, extracted);
+  if (!extracted.some((c) => c.type === 'fact') && claims.some((c) => c.coverageRecheck === true)) {
+    throw new ExtractionError('no_fact_claims');
+  }
+  return claims;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -421,7 +533,7 @@ export async function scan(
 
   onProgress?.('Extracting claims...');
   const rawClaims = await extractionProvider.extractClaims(text);
-  const claims = guaranteeClaimPerSentence(text, rawClaims);
+  const claims = guaranteeFactCoverage(text, rawClaims);
 
   if (options?.mode === 'full') {
     return runFullVerification(claims, verifier, {
@@ -477,13 +589,16 @@ export async function extractForFullScan(
   pipelineConfig?: PipelineConfig,
 ): Promise<FullScanEstimate> {
   const extractionProvider = resolveExtractionProvider(providerName, pipelineConfig);
-  const claims = guaranteeClaimPerSentence(text, await extractionProvider.extractClaims(text));
+  const claims = guaranteeFactCoverage(text, await extractionProvider.extractClaims(text));
   const { facts, notCheckable } = partitionForFullScan(claims);
   return {
     claims,
     factClaims: facts.length,
     notCheckable: notCheckable.length,
-    units: unitsForFullScan(facts.filter((c) => c.coverageRecheck !== true).length),
+    // Every fact claim, coverage re-checks included: a re-check is never billed, but it
+    // counts at admission as if billable (the quote, the claim-cap hold, the monthly
+    // scan check), so a text cannot buy unbounded free checks; its unit is refunded.
+    units: unitsForFullScan(facts.length),
   };
 }
 
