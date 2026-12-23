@@ -237,6 +237,19 @@ describe('grounding — verdicts without evidence must not read as evidence', ()
     expect(out.summary).not.toMatch(/model knowledge/);
   });
 
+  it('hosted: reads the provider that ran, not the one that was named', async () => {
+    // Below Enterprise the API runs Gemini whatever provider the caller names.
+    const reply = scanResult({ provider: 'Google Gemini' });
+    const out = await verifyClaims({ text: 'x', provider: 'openai' }, {
+      transport: { mode: 'hosted', apiUrl: 'https://api.example', apiKey: 'k' },
+      fetchImpl: (async () => new Response(JSON.stringify(reply), { status: 200, headers: { 'content-type': 'application/json' } })) as typeof fetch,
+      audit: false,
+    });
+    expect(out.provider).toBe('Google Gemini');
+    expect(out.grounded).toBe(true);
+    expect(out.summary).not.toMatch(/NOT GROUNDED/);
+  });
+
   it('counts real verdicts that carry no source URL', async () => {
     const out = await verifyClaims({ text: 'x', provider: 'gemini' }, { scanFn: async () =>
       scanResult({ provider: 'Google Gemini' }) },

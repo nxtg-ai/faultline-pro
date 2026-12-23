@@ -275,7 +275,9 @@ export async function verifyClaims(
     risk_score: realVerdictCount === 0 ? null : toRiskScore(result.overallRisk),
     overall_risk: result.overallRisk,
     provider: result.provider ?? provider ?? 'default',
-    grounded: isGrounded(provider),
+    // The hosted API may run another provider than the one named (below Enterprise it runs
+    // Gemini), so a hosted result is judged by the provider it says it ran.
+    grounded: isGrounded(transport.mode === 'hosted' ? result.provider ?? provider : provider),
     mode: transport.mode,
     unsourced_count: unsourcedCount,
     claims,

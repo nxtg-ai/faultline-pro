@@ -58,6 +58,15 @@ describe('guard warning', () => {
     expect(written).not.toMatch(NO_EVIDENCE);
   });
 
+  it.each([['Google Gemini', false], ['OpenAI', true]])('hosted: speaks about the provider that ran (%s)', async (ran, warned) => {
+    vi.stubEnv('FAULTLINE_API_KEY', 'k');
+    const reply = { claims: [], verifications: {}, overallRisk: 'low', provider: ran };
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(reply), { status: 200, headers: { 'content-type': 'application/json' } })));
+    await main(['guard', '--provider', 'openai']);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(NO_EVIDENCE.test(written)).toBe(warned);
+  });
+
   it('still tells an OpenAI user', async () => {
     await main(['guard', '--provider', 'openai']);
     expect(written).toContain('provider "openai" does not retrieve sources');

@@ -674,6 +674,13 @@ export async function main(args: string[]): Promise<{ exitCode: number; output: 
         return failOn ? { exitCode: 1, output: noKey.output } : noKey;
       }
 
+      const warnUngrounded = (name: string | undefined): void => {
+        process.stderr.write(
+          `faultline guard: provider "${name}" does not retrieve sources — verdicts ` +
+            'will carry no evidence. Use gemini for source-backed verification.\n',
+        );
+      };
+
       const guardText = (await readStdin()).trim();
       if (!guardText) {
         return {
@@ -691,11 +698,8 @@ export async function main(args: string[]): Promise<{ exitCode: number; output: 
           'faultline guard: --provider mock returns SYNTHETIC results and verifies nothing. ' +
             'Use it for CI wiring only.\n',
         );
-      } else if (!isGrounded(guardProvider)) {
-        process.stderr.write(
-          `faultline guard: provider "${guardProvider}" does not retrieve sources — verdicts ` +
-            'will carry no evidence. Use gemini for source-backed verification.\n',
-        );
+      } else if (guardTransport.mode === 'local' && !isGrounded(guardProvider)) {
+        warnUngrounded(guardProvider);
       }
 
       let guardResult;
@@ -711,6 +715,11 @@ export async function main(args: string[]): Promise<{ exitCode: number; output: 
             `faultline guard: verification could not run — ${detail}\n` +
             'No claims were checked. This is not a pass and not a failure of the text.',
         };
+      }
+
+      // The hosted API may run another provider than the one named, so its warning waits for the reply.
+      if (guardTransport.mode === 'hosted' && !isGrounded(guardResult.provider ?? guardProvider)) {
+        warnUngrounded(guardResult.provider ?? guardProvider);
       }
 
       const guardReport = evaluateGuard(guardResult, failOn);

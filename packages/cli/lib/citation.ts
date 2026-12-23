@@ -177,8 +177,8 @@ const escapeRegExp = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\
 
 const ET_AL = /,? ?\bet ?al\b\.?/i;
 
-/** Words that open a sentence with a capital letter before a name. */
-const OPENERS = 'As|In|On|At|By|For|From|To|With|When|While|Where|Since|After|Before|Because|Although|Though|If|But|And|Or|So|See|Like|Unlike|Both|Here|Later|Recently|Then|Also|Cf';
+/** Words that stand with a capital letter before a name and are not part of it. */
+const OPENERS = 'As|In|On|At|By|For|From|To|With|When|While|Where|Since|After|Before|Because|Although|Though|If|But|And|Or|So|See|Like|Unlike|Both|Here|Later|Recently|Then|Also|Cf|Per|Following|Yet|Professor|Prof|Dr';
 
 /** A word that makes a name an organisation's, not a person's. */
 const ORGANISATION = /\b(?:organi[sz]ation|institute?|university|college|school|agency|association|foundation|group|society|council|commission|committee|department|ministry|office|bureau|cent(?:er|re)|company|corporation|inc|ltd|bank|fund|press|times|post|journal|news|review|union|board|trust|authority|service|network|project|team)\b/i;
@@ -202,12 +202,12 @@ function groundedAuthors(authors: string, text: string): { authors: string; form
     const lastFirst = [parts.at(-1), ...parts.slice(0, -1)].join(' ');
     return [name, lastFirst].flatMap((form) => [form, form.toUpperCase()]).find((form) => held.includes(` ${form} `));
   };
-  /** The last name of a person's name, when the text gives it with no capitalised word before it. */
+  /** The last name of a person's name, when the text gives it with no capitalised word before or after it. */
   const lastNameOf = (name: string): string | undefined => {
     if (ORGANISATION.test(name) || !/^(?!The )\p{Lu}[\p{L}-]*(?: \p{Lu}[\p{L}-]*){1,2}$/u.test(name)) return undefined;
     const last = name.split(' ').at(-1)!;
-    // "Jones Smith" is someone else; "As Smith (2016) argues" is not a longer name.
-    const alone = new RegExp(`(?<!(?!(?:${OPENERS}) )\\b\\p{Lu}[\\p{L}-]{0,40} )(?<![\\p{L}\\p{N}])${escapeRegExp(last)}(?![\\p{L}\\p{N}])`, 'u');
+    // "Jones Smith" and "Smith Barney" are someone else; "As Smith (2016) argues" is not a longer name.
+    const alone = new RegExp(`(?<!(?!(?:${OPENERS}) )\\b\\p{Lu}[\\p{L}-]{0,40} )(?<![\\p{L}\\p{N}])${escapeRegExp(last)}(?![\\p{L}\\p{N}])(?! \\p{Lu}[\\p{L}-]{0,40}\\p{Ll})`, 'u');
     return alone.test(text) ? last : undefined;
   };
   const line = authors.replace(/\s+/g, ' ').trim();
@@ -271,12 +271,13 @@ function withReferenceYears(text: string): string {
 function yearFollowsName(text: string, names: readonly string[], year: string): boolean {
   return names.some((name) => {
     const body = name.split(' ').map(escapeRegExp).join('[^\\p{L}\\p{N}]{1,3}(?:\\p{Lu}[^\\p{L}\\p{N}]{1,3}){0,3}');
-    const pattern = new RegExp(`(?<![\\p{L}\\p{N}])${body}((?:,? ?\\p{Lu}\\.?(?!\\p{L})){0,3})(,? ?et ?al\\b\\.?)?,? ?(?:([(\\[]) ?|\\[\\d{4}\\] ?)?${escapeRegExp(year)}(?![\\p{L}\\p{N}])`, 'gu');
+    const pattern = new RegExp(`(?<![\\p{L}\\p{N}])${body}((?:,? ?\\p{Lu}\\.?){0,3}(?!\\p{L}))(,? ?et ?al\\b\\.?)?,? ?(?:([(\\[]) ?|\\[\\d{4}\\] ?)?${escapeRegExp(year)}(?![\\p{L}\\p{N}])`, 'gu');
     return [...text.matchAll(pattern)].some((m) => {
       const [whole, initialsBefore, etAl, bracket] = m;
       if (etAl !== undefined || bracket !== undefined) return true;
-      // "Pollan, M 2006, The dilemma": initials before the year and punctuation after it.
-      if (initialsBefore !== '' && /^[,.;)]/.test(text.slice(m.index + whole.length))) return true;
+      // "Pollan, M 2006, The dilemma": a comma and initials before the year, punctuation or a
+      // quoted title after it. "Pope Leo X 1521, a Medici" has no such comma.
+      if (initialsBefore!.startsWith(',') && /^(?:[,.;)]| ?["'\u2018\u201c*_])/.test(text.slice(m.index + whole.length))) return true;
       const before = text.slice(Math.max(0, m.index - 200), m.index);
       const inBrackets = Math.max(before.lastIndexOf('('), before.lastIndexOf('[')) > Math.max(before.lastIndexOf(')'), before.lastIndexOf(']'));
       return inBrackets || (names.length > 1 && /(?:\band|&) $/.test(before));
