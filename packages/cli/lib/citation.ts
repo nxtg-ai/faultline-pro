@@ -167,17 +167,25 @@ const ET_AL = /[\s,]*\bet\s*al\b\.?/i;
  * gives none. Each name must be in the text as written: its words next to each
  * other, with their capital letters (or in all capitals), so "The New York Times"
  * is not found in "The new tariff". An initial must stand in the text as a letter
- * of its own. "et al." stays only when the text says it. When every part is in the
- * text the string is returned as it is.
+ * of its own. A name the text writes last name first ("LeCun, Yann") is the same
+ * name. When the text gives only a person's last name, that is what is kept.
+ * "et al." stays only when the text says it. When every part is in the text the
+ * string is returned as it is. `forms` are the names as the text writes them.
  */
-function groundedAuthors(authors: string, text: string): string | undefined {
+function groundedAuthors(authors: string, text: string): { authors: string; forms: string[] } | undefined {
   const held = ` ${nameWords(text)} `;
   const initials = new Set(text.normalize('NFKD').match(/(?<!\p{L})\p{Lu}(?![\p{L}\p{M}'’])/gu) ?? []);
-  const holdsName = (name: string): boolean => held.includes(` ${name} `) || held.includes(` ${name.toUpperCase()} `);
+  /** `name` as the text writes it (first or last name first, any of it in capitals), or undefined. */
+  const formOf = (name: string): string | undefined => {
+    const parts = name.split(' ');
+    const lastFirst = [parts.at(-1), ...parts.slice(0, -1)].join(' ');
+    return [name, lastFirst].flatMap((form) => [form, form.toUpperCase()]).find((form) => held.includes(` ${form} `));
+  };
   const givesEtAl = ET_AL.test(text);
   const saysEtAl = ET_AL.test(authors);
   let whole = !saysEtAl || givesEtAl;
   const kept: string[] = [];
+  const forms: string[] = [];
   let lastKept = false;
   for (const part of authors.replace(ET_AL, '').split(/\s*(?:[,;&]|\band\b)\s*/i).map((p) => p.trim()).filter((p) => p !== '')) {
     const name = nameWords(part);
@@ -189,17 +197,37 @@ function groundedAuthors(authors: string, text: string): string | undefined {
       else whole = false;
       continue;
     }
-    lastKept = holdsName(name);
-    if (lastKept) kept.push(initialsHeld ? part : name);
-    if (!lastKept || !initialsHeld) whole = false;
+    const form = formOf(name);
+    const lastName = form === undefined && /^(?!The )\p{Lu}[\p{L}-]*(?: \p{Lu}[\p{L}-]*){1,2}$/u.test(name) ? name.split(' ').at(-1) : undefined;
+    const shown = form !== undefined ? (initialsHeld ? part : name) : lastName !== undefined && formOf(lastName) !== undefined ? lastName : undefined;
+    lastKept = shown !== undefined;
+    if (shown !== undefined) {
+      kept.push(shown);
+      forms.push(form ?? formOf(lastName!)!);
+    }
+    if (form === undefined || !initialsHeld) whole = false;
   }
   if (kept.length === 0) return undefined;
-  if (whole) return authors;
-  return `${kept.join(', ')}${saysEtAl && givesEtAl ? ' et al.' : ''}`;
+  return { authors: whole ? authors : `${kept.join(', ')}${saysEtAl && givesEtAl ? ' et al.' : ''}`, forms };
 }
 
 /** The furthest apart, in characters of plain text, a title, its authors and its year may stand and still be one reference. */
 const SAME_REFERENCE_CHARS = 200;
+
+/**
+ * `text` with every year that is not written as a reference's taken out, each by
+ * letters of the same length so places do not move. A reference's year stands
+ * between punctuation: "(2017)", ", 2017.", "(May 2019,". "In May 2024 sales
+ * rose" and "rose in 2024." do not.
+ */
+function withReferenceYears(text: string): string {
+  return text.replace(/(?<![\p{L}\p{N}])\d{4}[a-z]?(?![\p{L}\p{N}])/gu, (year, at: number) => {
+    const before = text.slice(Math.max(0, at - 24), at);
+    const after = text.slice(at + year.length, at + year.length + 2);
+    const opened = /(?:^|[(\[,.;:/&"'\u201d\u2019*_-])\s*(?:\d{1,2}\s+)?(?:(?:\p{Lu}\p{L}{2,8})\.?\s+(?:\d{1,2},?\s+)?)?$/u.test(before);
+    return opened && /^\s*(?:$|[)\],.;:/"'\u201d\u2019*_-])/u.test(after) ? year : 'y'.repeat(year.length);
+  });
+}
 
 /** Every place `needle` stands in ` ${words} ` as whole words: [start, end]. */
 function places(words: string, needle: string): Array<[number, number]> {
@@ -236,7 +264,8 @@ function isMarkedTitle(title: string, text: string): boolean {
  *   A title with no author, year or DOI beside it must also be marked as one
  *   (isMarkedTitle): the words of an ordinary link or sentence are not a work;
  * - authors: name by name (groundedAuthors), and near the title when there is one;
- * - year: four digits (with an optional letter, "2021a"), in the input near the title or an author;
+ * - year: four digits (with an optional letter, "2021a"), written as a reference's
+ *   year (withReferenceYears) near the title or an author;
  * - venue: its words appear in the input;
  * - doi: it is written anywhere in the input, addresses included (a DOI is often given as a link).
  * A model may otherwise turn a linked source into a work with a title from the
@@ -252,14 +281,14 @@ export function groundCitation(citation: CitationRef, input: string): CitationRe
   if (titleAt.length === 0) delete out.title;
 
   const authors = out.authors === undefined ? undefined : groundedAuthors(out.authors, text);
-  const authorsAt = authors === undefined ? [] : authors.replace(ET_AL, '').split(/\s*(?:[,;&]|\band\b)\s*/i).flatMap((name) => (nameWords(name) === '' ? [] : at(name)));
+  const authorsAt = (authors?.forms ?? []).flatMap((name) => { const whole = at(name); return whole.length > 0 ? whole : at(name.split(' ').at(-1)!); });
   if (authors === undefined || (titleAt.length > 0 && !together(titleAt, authorsAt))) delete out.authors;
-  else out.authors = authors;
+  else out.authors = authors.authors;
 
   if (out.year !== undefined) {
     const year = out.year.trim();
     const anchors = [...titleAt, ...(out.authors ? authorsAt : [])];
-    if (!/^\d{4}[a-z]?$/i.test(year) || !together(at(year), anchors)) delete out.year;
+    if (!/^\d{4}[a-z]?$/i.test(year) || !together(places(plainWords(withReferenceYears(text)), plainWords(year)), anchors)) delete out.year;
   }
   if (out.venue !== undefined && at(out.venue).length === 0) delete out.venue;
   if (out.doi !== undefined && !input.toLowerCase().includes(out.doi) && !decodePercent(input).toLowerCase().includes(out.doi)) delete out.doi;

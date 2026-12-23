@@ -29,9 +29,9 @@ const SPELLED: ReadonlyMap<string, string> = new Map([
   ])),
 ]);
 
-/** Size words, with the short forms a text may use for them ("4.2M"). "5 million" is not in a text that says "5 billion". */
+/** Size and share words, with the short forms a text may write right after a figure ("4.2M"). "5 million" is not in a text that says "5 billion". */
 const MAGNITUDES: ReadonlyMap<string, readonly string[]> = new Map([
-  ['half', []], ['dozen', []], ['hundred', []],
+  ['half', []], ['quarter', []], ['third', []], ['majority', []], ['dozen', []], ['hundred', []],
   ['thousand', ['k']], ['million', ['m', 'mn', 'mm', 'mio']], ['billion', ['b', 'bn']], ['trillion', ['t', 'tn']],
 ]);
 
@@ -57,21 +57,40 @@ const trimZeros = (n: string): string => (/^\d+\.\d+$/.test(n) ? n.replace(/\.?0
 const NOT_LATIN = /^[^\p{Script=Latin}\d]+$/u;
 
 /** What the input holds, for looking a claim's words up. */
-interface InputForms { words: Set<string>; notLatin: string[] }
+interface InputForms {
+  words: Set<string>;
+  /** The words the input writes with a capital letter, lowercased. */
+  names: Set<string>;
+  /** Each word with the word after it, lowercased. */
+  pairs: Set<string>;
+  /** The short size words written right after a figure ("4.2M", "$5 bn"). */
+  sizes: Set<string>;
+  notLatin: string[];
+}
+
+const singular = (word: string): string => word.replace(/s$/, '');
 
 /** Every word (lowercased, a trailing s dropped) and number the input holds, spelled numbers also as digits. */
 function inputForms(text: string): InputForms {
-  const list = tokens(text).map((t) => (NUMBER.test(t) ? trimZeros(t) : t.toLowerCase()));
+  const asWritten = tokens(text);
+  const list = asWritten.map((t) => (NUMBER.test(t) ? trimZeros(t) : t.toLowerCase()));
   const words = new Set<string>();
+  const names = new Set<string>();
+  const pairs = new Set<string>();
+  asWritten.forEach((t, i) => {
+    if (/^\p{Lu}/u.test(t)) { names.add(list[i]!); names.add(singular(list[i]!)); }
+    if (i + 1 < list.length) pairs.add(`${singular(list[i]!)} ${singular(list[i + 1]!)}`);
+  });
+  const sizes = new Set([...text.matchAll(/\d\s?(k|mn|mm|mio|m|bn|b|tn|t)(?![\p{L}\p{N}])/giu)].map((m) => m[1]!.toLowerCase()));
   list.forEach((t, i) => {
     words.add(t);
-    if (!NUMBER.test(t)) words.add(t.replace(/s$/, ''));
+    if (!NUMBER.test(t)) words.add(singular(t));
     const pair = i + 1 < list.length ? SPELLED.get(`${t} ${list[i + 1]}`) : undefined;
     const single = SPELLED.get(t);
     if (pair !== undefined) words.add(pair);
     if (single !== undefined) words.add(single);
   });
-  return { words, notLatin: [...words].filter((w) => NOT_LATIN.test(w)) };
+  return { words, names, pairs, sizes, notLatin: [...words].filter((w) => NOT_LATIN.test(w)) };
 }
 
 /** How much of a word's end may change with its case in a language that inflects names ("Москва", "Москве"). */
@@ -84,8 +103,21 @@ function sharesStem(a: string, b: string): boolean {
 }
 
 function holdsWord(held: InputForms, word: string): boolean {
-  if (held.words.has(word) || held.words.has(word.replace(/s$/, ''))) return true;
+  if (held.words.has(word) || held.words.has(singular(word))) return true;
   return NOT_LATIN.test(word) && held.notLatin.some((w) => sharesStem(w, word));
+}
+
+/**
+ * True when a capitalised word of a claim is the text's own: the text writes it
+ * with a capital, or it is the claim's first word and the text has it, in lower
+ * case, before the same next word ("Revenue grew" from "its revenue grew").
+ * "Target missed its sales" is not in "missed its sales target": there the word
+ * is a name the model made of an ordinary one.
+ */
+function holdsCapitalised(held: InputForms, word: string, next: string | undefined, first: boolean): boolean {
+  if (NOT_LATIN.test(word)) return holdsWord(held, word);
+  if (held.names.has(word) || held.names.has(singular(word))) return true;
+  return first && holdsWord(held, word) && (next === undefined || held.pairs.has(`${singular(word)} ${singular(next)}`));
 }
 
 /** Capitalised words a model may put at a claim's start or add as grammar, which name nothing. */
@@ -99,8 +131,8 @@ const NOT_NAMES: ReadonlySet<string> = new Set([
 
 /**
  * The names, numbers and addresses in `claim` that `input` does not hold. A name
- * is a word with a capital letter, the first word included: that is where a model
- * puts the name it takes a pronoun to mean. A number is a run of digits in any
+ * is a word with a capital letter (holdsCapitalised), the first word included: that
+ * is where a model puts the name it takes a pronoun to mean. A number is a run of digits in any
  * script, a spelled number or a size word (MAGNITUDES). Spelled numbers in the
  * input count as their digits.
  */
@@ -121,12 +153,12 @@ export function inventedTokens(claim: string, input: string): string[] {
       if (Number(digits) > 1 && !held.words.has(digits)) out.push(t);
       return;
     }
-    const short = MAGNITUDES.get(word.replace(/s$/, ''));
+    const short = MAGNITUDES.get(singular(word));
     if (short !== undefined) {
-      if (!holdsWord(held, word) && !short.some((s) => held.words.has(s))) out.push(t);
+      if (!holdsWord(held, word) && !short.some((s) => held.sizes.has(s))) out.push(t);
       return;
     }
-    if (/^\p{Lu}/u.test(t) && !NOT_NAMES.has(word) && !holdsWord(held, word)) out.push(t);
+    if (/^\p{Lu}/u.test(t) && !NOT_NAMES.has(word) && !holdsCapitalised(held, word, list[i + 1]?.toLowerCase(), i === 0)) out.push(t);
   });
   return out;
 }
@@ -174,7 +206,7 @@ function segmentsOf(text: string): string[] {
  *   comes from that sentence, it is dropped instead: the coverage guarantee
  *   (cli/scan.ts guaranteeClaimPerSentence) then checks the sentence unbilled. A
  *   claim that shares nothing with any sentence is dropped.
- * `sentences` are the scan's own (splitSentences). Order and other ids are unchanged.
+ * `sentences` are the scan's own, headings included. Order and other ids are unchanged.
  */
 export function groundClaims(input: string, claims: Claim[], sentences: readonly string[]): Claim[] {
   const checked = claims.map((claim): Claim | 'invented' | undefined => {
@@ -193,26 +225,33 @@ export function groundClaims(input: string, claims: Claim[], sentences: readonly
     if (c && c !== 'invented' && c.type === 'fact' && !isCitationClaim(c)) taken.add(sentenceOf(tellingWords(c.text), words));
   }
   let others: { text: string[]; words: Array<Set<string>> } | undefined;
-  const used = new Set<string>();
-  const out: Claim[] = [];
-  checked.forEach((c, i) => {
-    if (c === undefined) return;
-    if (c !== 'invented') { out.push(c); return; }
-    const claim = claims[i]!;
+  /** The sentence a claim is replaced by, or undefined when a kept claim already comes from it or none fits. */
+  const replacement = (claim: Claim): string | undefined => {
     const own = tellingWords(claim.text);
-    let text: string | undefined;
     const at = sentenceOf(own, words);
-    if (at >= 0) {
-      if (taken.has(at)) return;
-      text = readable[at];
-    } else {
-      if (others === undefined) { const t = segmentsOf(input).filter((s) => !/\p{Script=Latin}{3}/u.test(s)); others = { text: t, words: t.map(tellingWords) }; }
-      const found = sentenceOf(own, others.words);
-      text = found >= 0 ? others.text[found] : undefined;
+    if (at >= 0) return taken.has(at) ? undefined : readable[at];
+    if (others === undefined) {
+      const segments = segmentsOf(input).filter((segment) => !/\p{Script=Latin}{3}/u.test(segment));
+      others = { text: segments, words: segments.map(tellingWords) };
     }
-    if (text === undefined || used.has(text)) return;
-    used.add(text);
-    out.push({ ...claim, text });
+    const found = sentenceOf(own, others.words);
+    return found >= 0 ? others.text[found] : undefined;
+  };
+  // Facts choose first: an opinion or interpretation from the same sentence never takes the place of the fact that gets checked.
+  const used = new Set<string>();
+  const texts = new Map<number, string>();
+  for (const facts of [true, false]) {
+    checked.forEach((c, i) => {
+      if (c !== 'invented' || (claims[i]!.type === 'fact') !== facts) return;
+      const text = replacement(claims[i]!);
+      if (text === undefined || used.has(text)) return;
+      used.add(text);
+      texts.set(i, text);
+    });
+  }
+  return checked.flatMap((c, i): Claim[] => {
+    if (c !== 'invented') return c ? [c] : [];
+    const text = texts.get(i);
+    return text === undefined ? [] : [{ ...claims[i]!, text }];
   });
-  return out;
 }

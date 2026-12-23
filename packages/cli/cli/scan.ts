@@ -11,7 +11,7 @@ import { calculateRisk } from '../lib/overall-risk.js';
 import { citationSpans, isInsideReferences } from '../lib/citation.js';
 import { groundClaims } from '../lib/claim-grounding.js';
 import { stripAiMarkup } from '../lib/ai-markup.js';
-import { checkContextFields, contentTokens, contentWords, contextShapeOf, hasFirstPersonWord, holdsOwnLink, needsContext, withoutLinks, withoutUrls } from '../lib/claim-context.js';
+import { checkContextFields, contentTokens, contentWords, contextShapeOf, hasFirstPersonWord, holdsOwnLink, linksOf, needsContext, withoutLinks, withoutUrls } from '../lib/claim-context.js';
 import type { LLMProvider } from '../providers/base_provider.js';
 import { runAllRules, runRules, type Finding } from '../rules/index.js';
 import { ExtractionError, isExtractionError, type ExtractionErrorReason } from '../providers/extraction-error.js';
@@ -239,13 +239,18 @@ const NON_TERMINAL_ABBREVIATIONS = new Set([
   'dept', 'univ', 'vol', 'pp', 'para', 'art', 'sec', 'ch', 'fig', 'approx',
 ]);
 
-/** True when the text ending in `lastWord` + punctuation really ends a sentence before `next`. */
-function isSentenceBoundary(lastWord: string, punct: string, next: string): boolean {
+/** A month name (English, German, Dutch, Scandinavian, and their short forms) at the start of a string. */
+const MONTH = /^(?:jan(?:uar[yi]?)?|feb(?:ruar[yi]?)?|mar(?:ch|ts)?|märz|maart|apr(?:il)?|may|mai|maj|mei|june?|juni|july?|juli|aug(?:ust(?:us|i)?)?|sept?(?:ember)?|o[ck]t(?:ober)?|nov(?:ember)?|de[czs](?:ember)?)(?!\p{L})/iu;
+
+/** True when the text ending in `lastWord` + punctuation really ends a sentence before `next`; `rest` is the text from `next` on. */
+function isSentenceBoundary(lastWord: string, punct: string, next: string, rest: string): boolean {
   // A sentence starts with a capital letter (or a quote/bracket before one). A lower-case
   // word or a digit after the period continues the sentence ("Cir. 2020)").
   if (!/^[A-Z]/.test(next)) return false;
   if (!punct.startsWith('.')) return true;
   const word = lastWord.replace(/^[("'\[\u201c\u2018]+/, '');
+  // An ordinal day before its month: "endet am 31. Dezember 2024", "1. January 2025".
+  if (/^\d{1,2}$/.test(word) && Number(word) >= 1 && Number(word) <= 31 && MONTH.test(rest)) return false;
   if (/^[A-Z]$/.test(word)) return false;                    // an initial: "John F. Kennedy"
   if (/^(?:[A-Za-z]\.)+[A-Za-z]$/.test(word)) return false;  // "U.S", "e.g", "i.e"
   return !NON_TERMINAL_ABBREVIATIONS.has(word.toLowerCase());
@@ -258,57 +263,108 @@ function isSentenceBoundary(lastWord: string, punct: string, next: string): bool
  * "Yes.", "Thank you." and "Table 2." are not.
  */
 export function splitSentences(text: string): string[] {
-  const blocks = blocksOf(text);
-  return blocks.flatMap((block) => sentencesOfBlock(block).filter((s) => blocks.length === 1 || !isHeading(s)));
+  return sentencesOf(text).filter((s) => !s.heading).map((s) => s.text);
 }
 
-/** A list item's mark at the start of a line: "- ", "* ", "• ", "1. ", "2) ". */
-const LIST_MARK = /^[ \t]*(?:[-*+•‣◦▪–—]|\d{1,3}[.)])[ \t]+/;
+/** Every sentence of the text in order, headings included and marked. */
+function sentencesOf(text: string): Array<{ text: string; heading: boolean }> {
+  const blocks = blocksOf(text);
+  return blocks.flatMap((block, i) => sentencesOfBlock(block.text).map((s) => ({ text: s, heading: blocks.length > 1 && isHeading(s, block, blocks[i + 1]) })));
+}
+
+/** A list item's mark at the start of a line: "- ", "* ", "• ", "1. ", "2) ". The digits are its number. */
+const LIST_MARK = /^[ \t]*(?:[-*+•‣◦▪–—]|(\d{1,3})[.)])[ \t]+/;
 /** A markdown heading line. */
 const HEADING_MARK = /^[ \t]*#{1,6}[ \t]+/;
 
+/** A stretch of the text that no sentence crosses, an exact slice of it. */
+interface Block { text: string; kind: 'item' | 'heading' | 'prose' }
+
 /**
- * The text's blocks, each an exact slice of it: a blank line, a list item and a
- * markdown heading each start a new one, so a heading, a link in a list or a line
- * with no full stop is never joined to the sentence after it. A block starts after
- * its own mark. Any other line break is inside a sentence (hard-wrapped text).
+ * For each line, the length of its list mark, or 0. A mark is a list's only when
+ * the text is laid out as one, since hard-wrapped prose may break a line before a
+ * dash or a number ("fell to\n- 40 degrees", "endet am\n31. Dezember"). A dash or
+ * bullet needs another such line next to it, or a line before it that is blank, is
+ * the start of the text, or ends in punctuation (and then no digit after it: that
+ * dash may be a minus sign). A number needs the number before or after it on the
+ * next such line.
  */
-function blocksOf(text: string): string[] {
-  const blocks: string[] = [];
+function listMarks(lines: readonly string[]): number[] {
+  const marks = lines.map((line) => LIST_MARK.exec(line));
+  const filled = lines.flatMap((line, i) => (line.trim() === '' ? [] : [i]));
+  const out = lines.map(() => 0);
+  filled.forEach((at, k) => {
+    const mark = marks[at];
+    if (!mark) return;
+    const around = [filled[k - 1], filled[k + 1]].map((i) => (i === undefined ? null : marks[i]));
+    let isItem: boolean;
+    if (mark[1] !== undefined) {
+      isItem = around.some((other) => other?.[1] !== undefined && Math.abs(Number(other[1]) - Number(mark[1])) === 1);
+    } else {
+      const before = at === 0 ? '' : lines[at - 1]!.trim();
+      isItem = around.some((other) => other && other[1] === undefined)
+        || ((before === '' || /[.!?:;…]["”’)\]]*$/.test(before)) && !/^\d/.test(lines[at]!.slice(mark[0].length)));
+    }
+    if (isItem) out[at] = mark[0].length;
+  });
+  return out;
+}
+
+/**
+ * The text's blocks: a blank line, a list item (listMarks) and a markdown heading
+ * each start a new one, so a heading, a link in a list or a line with no full stop
+ * is never joined to the sentence after it. A block starts after its own mark. Any
+ * other line break is inside a sentence (hard-wrapped text).
+ */
+function blocksOf(text: string): Block[] {
+  const lines = text.split(/(?<=\n)/);
+  const items = listMarks(lines);
+  const blocks: Block[] = [];
   let start = 0;
   let at = 0;
+  let kind: Block['kind'] = 'prose';
   const close = (end: number): void => {
-    if (text.slice(start, end).trim() !== '') blocks.push(text.slice(start, end));
+    if (text.slice(start, end).trim() !== '') blocks.push({ text: text.slice(start, end), kind });
   };
-  let afterHeading = false;
-  for (const line of text.split(/(?<=\n)/)) {
-    const mark = LIST_MARK.exec(line) ?? HEADING_MARK.exec(line);
-    const blank = line.trim() === '';
-    if (mark || blank || afterHeading) {
+  lines.forEach((line, i) => {
+    const heading = HEADING_MARK.exec(line);
+    if (heading || items[i]! > 0 || line.trim() === '' || kind === 'heading') {
       close(at);
-      start = at + (mark?.[0].length ?? 0);
+      start = at + (heading?.[0].length ?? items[i]!);
+      kind = heading ? 'heading' : items[i]! > 0 ? 'item' : 'prose';
     }
-    afterHeading = HEADING_MARK.test(line);
     at += line.length;
-  }
+  });
   close(text.length);
   return blocks;
 }
 
-/** A verb form that makes an unpunctuated line a statement. */
-const STATES = /\b(?:is|are|was|were|has|have|had|will|can|could|did|does|says?|said|shows?|found|made|built|rose|fell|grew|became|led|won|sold|\p{L}{2,}ed)\b(?=.*\p{L})/iu;
+const LINKING_WORDS = 'of|for|from|in|on|at|to|and|or|by|with|as|about|between|versus|vs|under|over|per|that|which';
+/**
+ * Words that make an unpunctuated line a statement: a common verb, a past tense, or
+ * a word in -s with a word after it that does not link nouns ("Aspirin prevents
+ * cancer", "Vaccines cause autism"). A noun group ("Key findings for the region")
+ * has none of them.
+ */
+const STATES = new RegExp(`(?<![\\p{L}\\p{N}])(?:(?:is|are|was|were|be|has|have|had|will|can|could|did|does|do|must|should|may|not|says?|said|shows?|found|made|built|rose|fell|grew|became|leads?|led|won|sold|cut|costs?|hit|lost|\\p{L}{2,40}ed)(?![\\p{L}\\p{N}])|\\p{L}{2,40}s\\s+(?!(?:${LINKING_WORDS})(?![\\p{L}\\p{N}]))\\p{L})`, 'u');
+const HEADING_WORDS = 8;
+const LABEL_ITEM_WORDS = 3;
 
 /**
- * True when a sentence of a text with several blocks is a heading or a topic
- * label, not a statement: one line, no closing punctuation, at most 12 words, no figure other than a
- * year, and no verb that states something ("Key findings from the survey",
- * "Supply chain visibility", "Outlook 2026"). "Revenue grew 40%" and "Founded by
- * two engineers" are statements.
+ * True when a sentence is a heading or a topic label, not a statement. It must be
+ * one line with no closing punctuation, no figure other than a year and no word that
+ * states something (STATES), and be placed like one: a markdown heading; a line of
+ * at most 8 words with a blank line after it and more text to come; or a list item
+ * of at most 3 words ("Supply chain visibility"). Anything else is checked: a
+ * heading checked by mistake costs one verdict, a statement passed over hides an
+ * error.
  */
-function isHeading(sentence: string): boolean {
-  if (/[.!?;…"”'’)\]]$/.test(sentence) || /[\r\n]/.test(sentence) || /[$€£¥%]/.test(sentence)) return false;
-  const words = sentence.split(/\s+/);
-  if (words.length > 12 || STATES.test(sentence)) return false;
+function isHeading(sentence: string, block: Block, next: Block | undefined): boolean {
+  if (sentence !== block.text.trim() || /[.!?;…"”'’)\]]$/.test(sentence) || /[\r\n]/.test(sentence) || /[$€£¥%]/.test(sentence)) return false;
+  const words = sentence.split(/\s+/).length;
+  if (block.kind === 'prose' && (words > HEADING_WORDS || next === undefined)) return false;
+  if (block.kind === 'item' && words > LABEL_ITEM_WORDS) return false;
+  if (STATES.test(sentence)) return false;
   return !(sentence.match(/\d[\d.,]*/g) ?? []).some((n) => !/^(?:1[5-9]|20)\d\d$/.test(n.replace(/[.,]$/, '')));
 }
 
@@ -324,7 +380,7 @@ function sentencesOfBlock(text: string): string[] {
     let wordStart = head.length;
     while (wordStart > 0 && !/\s/.test(head[wordStart - 1]!)) wordStart--;
     const lastWord = head.slice(wordStart);
-    if (!isSentenceBoundary(lastWord, m[1]!, m[4] ?? '')) {
+    if (!isSentenceBoundary(lastWord, m[1]!, m[4] ?? '', text.slice(boundary.lastIndex - (m[4]?.length ?? 0), boundary.lastIndex + 14))) {
       boundary.lastIndex = m.index + m[1]!.length; // keep scanning past this period
       continue;
     }
@@ -353,11 +409,11 @@ const TITLE_SMALL_WORDS: ReadonlySet<string> = new Set(['a', 'an', 'the', 'of', 
  */
 export function isSourceLabel(sentence: string): boolean {
   if (!holdsOwnLink(sentence)) return false;
-  const around = sentence.replace(/\[[^\]\n]*\]\(\s*[^)\s]+[^)\n]*\)/g, ' ').replace(/(?:https?:\/\/|www\.)[^\s<>()]+/gi, ' ');
+  const { labels, around } = linksOf(sentence);
   // Taken out, then tested: one pattern for "only these words and punctuation" backtracks without end on a list of links.
   if (/[\p{L}\p{N}]/u.test(around.replace(/(?<![\p{L}\p{N}])(?:sources?|references?|links?|see|via|read\s+more|and)(?![\p{L}\p{N}])/giu, ' '))) return false;
-  return [...sentence.matchAll(/\[([^\]\n]*)\]\(/g)].every(([, label]) => {
-    const name = (label ?? '').replace(/[*_`]/g, '').trim();
+  return labels.every((label) => {
+    const name = label.replace(/[*_`]/g, '').trim();
     if (/[.!?]$/.test(name)) return false;
     // A figure other than a year is a statement in headline style ("Apple Acquires Beats for $9 Billion").
     if (/[$€£¥%]/.test(name) || (name.match(/\d[\d.,]*/g) ?? []).some((n) => !/^(?:1[5-9]|20)\d\d$/.test(n))) return false;
@@ -814,7 +870,7 @@ async function claimsOfText(input: string, provider: Pick<LLMProvider, 'extractC
   // AI-tool leftovers (citation codes, invisible characters) are not the writer's words: no model and no sentence sees them.
   const text = stripAiMarkup(input);
   const extracted = await provider.extractClaims(text);
-  const covered = guaranteeFactCoverage(text, groundClaims(text, extracted, splitSentences(text)));
+  const covered = guaranteeFactCoverage(text, groundClaims(text, extracted, sentencesOf(text).map((s) => s.text)));
   return markSourceSentences(text, markFirstPersonSources(text, markOwnLinks(text, await addClaimContext(text, covered, provider))));
 }
 

@@ -28,7 +28,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - **Nothing is checked that the text does not say.** A claim holding a name, a number, a size word or an address that is not in the submitted text is replaced by the sentence it came from, word for word (or left out when a kept claim already comes from that sentence, which is then re-checked unbilled). A citation keeps only the title, authors, year and venue the text itself gives, outside link addresses, with the year and authors near the title.
 - **AI-tool citation codes and invisible characters are removed before extraction.** ChatGPT's citation spans, `citeturn...`, `genui{...}`, `oaicite` and `【n†source】` marks, private-use and zero-width characters. Joiners that shape a word (Persian, Hindi, joined emoji) stay.
 - **A blank line, a list item and a markdown heading end a sentence.** A list of links, a heading or a line with no full stop was joined to the next sentence and checked with it. Headings and bare source names are not checked.
-- **The context call also covers** he, she, his, her; a sentence with no subject ("Opened in 1937"); a common noun for one ("The bridge opened in 1937"); and a share with no group ("Three in four expect growth"). "Our planet" and "we know that ..." no longer count as the writer speaking about themselves.
+- **The context call also covers** he, she, his, her; a sentence with no subject ("Opened in 1937"); a common noun for one ("The bridge opened in 1937"); and a share with no group ("Three in four expect growth"). "Our planet has ..." and "we all know ..." no longer count as the writer speaking about themselves.
+- Link, label and marker patterns are read in linear time, so a text of brackets or a long list of links cannot hold a scan up.
 - `claim_verified` events of a streamed scan no longer carry the internal `sourceSentences` field.
 
 ### Docs

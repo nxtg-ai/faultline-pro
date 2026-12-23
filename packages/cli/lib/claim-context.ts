@@ -137,21 +137,25 @@ const NUMERAL_I_AFTER: ReadonlySet<string> = new Set([
   'schedule', 'article', 'section', 'appendix', 'war', 'category', 'step', 'figure', 'table', 'division', 'league', 'act', 'book',
 ]);
 
+/** What may follow a noun that ends its phrase: punctuation, a verb or a linking word. */
+const PHRASE_END = '(?=\\s*(?:$|[.,;:!?)"\u2019\u201d])|\\s+(?:is|are|was|were|has|have|had|will|can|uses?|contains?|orbits?|formed|spins?|rotates?|weighs?|makes?|in|of|and|from|to|with|by|at|as|on|for|that|which)(?![\\p{L}\\p{N}_]))';
 /**
  * First-person words that speak of everyone, not of the writer: "our planet",
- * "our solar system", "we know (that)", "as we know it", "we humans". A sentence
- * with no other first-person word is a general fact, so it is judged like any
- * other and is not labelled as the writer's own account.
+ * "our solar system", "we all know", "as we know it". A sentence with no other
+ * first-person word is a general fact, so it is judged like any other and is not
+ * labelled as the writer's own account. The noun must end its phrase: "our planet
+ * has" speaks of everyone, "our Earth observation satellites" and "our body shop"
+ * are the writer's own.
  */
 const EVERYONE: readonly RegExp[] = [
-  /(?<![\p{L}\p{N}_])our\s+(?:(?:own|entire|whole|home|early|human)\s+)?(?:planet|world|earth|sun|moon|solar\s+system|galaxy|universe|species|ancestors|atmosphere|oceans?|climate|bod(?:y|ies)|brains?|lifetimes?|civili[sz]ation)(?![\p{L}\p{N}_])/giu,
-  /(?<![\p{L}\p{N}_])we\s+(?:(?:all|now|already|still|today)\s+){0,2}(?:know|humans)(?![\p{L}\p{N}_])/giu,
+  new RegExp(`(?<![\\p{L}\\p{N}_])our\\s+(?:(?:own|entire|whole|home)\\s+)?(?:planet|world|earth|sun|moon|solar\\s+system|galaxy|universe|species|ancestors|atmosphere|oceans|climate|bod(?:y|ies)|brains?|civili[sz]ation)${PHRASE_END}`, 'giu'),
+  /(?<![\p{L}\p{N}_])(?:we\s+all\s+know|as\s+we\s+know\s+it)(?![\p{L}\p{N}_])/giu,
 ];
 
 /**
  * True when `text` has a first-person word (FIRST_PERSON_WORDS, whole words,
  * any case) outside quotation marks and outside URLs (withoutUrls). Not counted:
- * words that speak of everyone (EVERYONE: "our planet", "we know"), "US" and "ME" written in
+ * words that speak of everyone (EVERYONE: "our planet has", "we all know"), "US" and "ME" written in
  * capitals (the country, the state), a one-letter "i" right before or after a
  * period (an initial or abbreviation: "Polosukhin, I.", "A.I.", "i.e."), and a
  * capital "I" that is a numeral, after a word such as Phase, Type or War, or
@@ -283,11 +287,19 @@ export function ownLinkJudgeLine(claim: Pick<Claim, 'ownLink'>, indent: string):
   return claim.ownLink === true ? `\n\n${indent}${OWN_LINK_RULE}` : '';
 }
 
-/** A markdown link ([text](url)) or a bare http(s) or www. URL. */
-const MARKDOWN_LINK = /\[([^\]\n]*)\]\(\s*[^)\s]+[^)\n]*\)/g;
-const BARE_URL = /(?<![\p{L}\p{N}_])(?:https?:\/\/|www\.)[^\s<>()]+/giu;
-/** A markdown link target with no link text before it: "](...)". */
-const LINK_TARGET = /\]\(\s*[^)\s]*[^)\n]*\)/g;
+/**
+ * A markdown link ([text](url)), a bare http(s) or www. URL, and a link target
+ * with no link text before it ("](...)"). A target may hold one level of brackets
+ * ("Acme_(UK)_Report"). Every repeat has a limit and no two parts can match the
+ * same character, so a text of brackets alone is read in linear time. An address
+ * ends at full-width or CJK punctuation: Chinese text follows it with no space.
+ */
+const TARGET = '(?:[^()\\n]|\\([^()\\n]{0,500}\\)){0,2048}\\)';
+const MARKDOWN_LINK = new RegExp(`\\[([^\\[\\]\\n]{0,1000})\\]\\((?=\\s{0,20}[^)\\s])${TARGET}`, 'g');
+const LINK_TARGET = new RegExp(`\\]\\(${TARGET}`, 'g');
+const BARE_URL = /(?<![\p{L}\p{N}_])(?:https?:\/\/|www\.)[^\s<>()\u3000-\u303f\uff00-\uffef]+/giu;
+/** A bare URL with any brackets inside it, to its last character. */
+const WHOLE_URL = /(?<![\p{L}\p{N}_])(?:https?:\/\/|www\.)[^\s<>\u3000-\u303f\uff00-\uffef]+/giu;
 
 /** True when `sentence` holds a markdown link or a bare URL. */
 export function holdsOwnLink(sentence: string): boolean {
@@ -411,7 +423,7 @@ export function contextJudgeBlock(claim: Pick<Claim, 'text' | 'context'>, indent
 }
 
 /** An address written without http or www: a domain, and any path after it ("example.com/reports/2025/a-title"). */
-const PLAIN_ADDRESS = /(?<![\p{L}\p{N}@.])((?:[\p{L}\p{N}-]{1,63}\.){1,8}\p{Ll}{2,12})(?![\p{L}\p{N}])(\/\S*)?/gu;
+const PLAIN_ADDRESS = /(?<![\p{L}\p{N}@.])((?:[\p{L}\p{N}-]{1,63}\.){1,8}\p{Ll}{2,12})(?![\p{L}\p{N}])(\/[^\s\u3000-\u303f\uff00-\uffef]*)?/gu;
 
 /**
  * `text` with every address out, for the "is it in the text" checks: links and
@@ -420,8 +432,15 @@ const PLAIN_ADDRESS = /(?<![\p{L}\p{N}@.])((?:[\p{L}\p{N}-]{1,63}\.){1,8}\p{Ll}{
  * `keepDomain`, since a reader sees it as a name; a title may never come from it.
  */
 export function withoutAddresses(text: string, keepDomain = false): string {
-  return withoutUrls(text.replace(MARKDOWN_LINK, '$1').replace(/(?<![\p{L}\p{N}_])(?:https?:\/\/|www\.)[^\s<>\u3000-\u303f]+/giu, ' '))
+  return withoutUrls(text.replace(MARKDOWN_LINK, '$1').replace(LINK_TARGET, ' ').replace(WHOLE_URL, ' '))
     .replace(PLAIN_ADDRESS, (_whole, domain: string) => (keepDomain ? domain : ' '));
+}
+
+/** The link texts of `sentence`, and what is left of it with every link and address out. */
+export function linksOf(sentence: string): { labels: string[]; around: string } {
+  // matchAll starts where the last test() on the shared pattern stopped (holdsOwnLink).
+  MARKDOWN_LINK.lastIndex = 0;
+  return { labels: [...sentence.matchAll(MARKDOWN_LINK)].map((m) => m[1] ?? ''), around: sentence.replace(MARKDOWN_LINK, ' ').replace(BARE_URL, ' ') };
 }
 
 /** Every full address in `text` (http, https or www), closing punctuation left out. */

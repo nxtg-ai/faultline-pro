@@ -27,7 +27,7 @@ export interface SourceSentence {
 
 export function normaliseForCopy(s: string): string {
   return (s || '')
-    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\[\]]{0,1000})\]\([^)]{0,2048}\)/g, '$1')
     .replace(/https?:\/\/\S+|www\.\S+/g, ' ')
     .replace(/[‘’‚‛]/g, "'")
     .replace(/[“”„‟]/g, '"')

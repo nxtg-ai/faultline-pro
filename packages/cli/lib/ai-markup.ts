@@ -3,15 +3,15 @@
  * and the invisible characters around them. They are not the writer's words, so
  * they are taken out before the text is split into sentences or sent to a model.
  * Seen in the 2026-12-15 founder session: a line holding only a source link and
- * "genui{...}" was checked as a claim and came back supported.
+ * "\uE200genui\uE202{...}\uE201" was checked as a claim and came back supported.
  *
  * Everything here is code only: no model call, and a text without such leftovers
  * is returned as the same string, so its requests are unchanged.
  */
 
-const OPEN = '';
-const CLOSE = '';
-const SEP = '';
+const OPEN = '\uE200';
+const CLOSE = '\uE201';
+const SEP = '\uE202';
 
 /** One ChatGPT span: open mark, kind, then its parts, up to the close mark. Never crosses a line break. */
 const SPAN = `${OPEN}([^${OPEN}${CLOSE}\\r\\n]*)${CLOSE}`;
@@ -79,9 +79,9 @@ function withoutWidgets(text: string): string {
 }
 
 /** Private-use, zero-width space, word-joiner, direction, soft-hyphen and byte-order characters: nothing a reader sees. */
-const INVISIBLE = /[-​‎‏‪-‮⁠-⁤⁦-⁯﻿­]/g;
+const INVISIBLE = /[\uE000-\uF8FF\u200B\u200E\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF\u00AD]/g;
 /** A zero-width joiner or non-joiner beside a Latin letter, a digit, a space or the text's edge. Elsewhere they shape the word (Persian, Hindi, joined emoji) and stay. */
-const STRAY_JOINER = /(?<=^|[\p{Script=Latin}\d\s])[‌‍]+|[‌‍]+(?=[\p{Script=Latin}\d\s]|$)/gu;
+const STRAY_JOINER = /(?<=^|[\p{Script=Latin}\d\s])[\u200C\u200D]+|(?<![\u200C\u200D])[\u200C\u200D]+(?=[\p{Script=Latin}\d\s]|$)/gu;
 
 /**
  * `text` without AI-tool leftovers. A span is replaced by the words it shows, if

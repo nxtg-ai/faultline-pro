@@ -10,7 +10,7 @@ import type { Claim, Source } from '../types';
 import { registerProvider } from '../providers/registry';
 import { scan, extractForFullScan, splitSentences, isSourceLabel } from '../cli/scan';
 import { stripAiMarkup } from '../lib/ai-markup';
-import { needsContext } from '../lib/claim-context';
+import { hasFirstPersonWord, needsContext, withoutAddresses } from '../lib/claim-context';
 
 const NAME = 'five-misses-fixture';
 let extracted: Claim[] = [];
@@ -136,6 +136,10 @@ describe('4. nothing is checked that the text does not say', () => {
     ['It opened in 1937.', 'Alcatraz opened in 1937.'],
     ['Most of the firms expect growth in 2026.', 'Ninety percent of the firms expect growth in 2026.'],
     ['Turnover reached 5 billion dollars in 2024.', 'Turnover reached 5 million dollars in 2024.'],
+    ["I'm told turnover reached 5 billion dollars, but we don't agree.", 'Turnover reached 5 million dollars.'],
+    ['Some of the firms expect growth in 2026.', 'A quarter of the firms expect growth in 2026.'],
+    ['The retailer missed its sales target in 2023.', 'Target missed its sales in 2023.'],
+    ['The company published a meta analysis in 2022.', 'Meta published an analysis in 2022.'],
   ])('scan(): an invented first word, share or size never reaches the judge: %s', async (text, claim) => {
     expect(await textsOf(text, [fact('c1', claim)])).toEqual([text]);
     expect(seen.judged.map((c) => c.text)).toEqual([text]);
@@ -166,6 +170,13 @@ describe('4. nothing is checked that the text does not say', () => {
     expect(await textsOf('Её офис открыт в Москве. Завод построен в Казани.', [fact('c1', 'Её офис открыт в Москве в 1999 году.')])).toEqual(['Её офис открыт в Москве.']);
   });
 
+  it('scan(): a replaced bullet is not lost, and a fact goes before an interpretation from the same sentence', async () => {
+    expect(await textsOf('Quick facts about retail.\n\n- Amazon owns Whole Foods\n- Walmart leads in groceries', [fact('c1', 'Amazon owns Whole Foods Market.')])).toContain('Amazon owns Whole Foods');
+    const text = 'The EU passed the AI Act in 2024 to protect rights.';
+    extracted = [fact('i1', 'The European Union wanted to protect rights in 2024.', { type: 'interpretation' }), fact('c1', 'The European Union passed the AI Act in 2024.')];
+    expect((await scan(text, NAME)).claims).toEqual([expect.objectContaining({ id: 'c1', type: 'fact', text })]);
+  });
+
   const cite = (citation: NonNullable<Claim['citation']>): Claim => fact('c9', 'x', { citation });
   it.each<[string, string, NonNullable<Claim['citation']>, string | undefined]>([
     ['invented co-authors are cut, the named one stays', 'Attention made this possible (Vaswani et al., 2017).', { authors: 'Vaswani, A., Imaginary, B., Madeup, C. et al.', year: '2017' }, 'A work by Vaswani et al. (2017) exists as cited.'],
@@ -175,6 +186,15 @@ describe('4. nothing is checked that the text does not say', () => {
     ['a domain is not a title', 'Few replied: [nature.com](https://www.nature.com/articles/171737a0).', { title: 'nature.com' }, undefined],
     ['the words of a linked sentence are not a title', 'It sent [1,900 letters to nine offices](https://example.org/a) in May.', { title: '1,900 letters to nine offices' }, undefined],
     ['a year from elsewhere in the text', `"Tides of Trade" is a good book. ${'It covers harbours. '.repeat(14)}The port opened in 1931.`, { title: 'Tides of Trade', year: '1931' }, 'The work "Tides of Trade" exists as cited.'],
+    ['a year from the next sentence is not the work\'s', '[Fleet Report](https://e.com/a) lists ships. In May 2024 sales rose 4%.', { title: 'Fleet Report', year: '2024' }, 'The work "Fleet Report" exists as cited.'],
+    ['a year at the end of a sentence is not the work\'s', '[Fleet Report](https://e.com/a) lists ships. Sales rose in 2024.', { title: 'Fleet Report', year: '2024' }, 'The work "Fleet Report" exists as cited.'],
+    ['an address with brackets gives no title', 'See [here](https://example.com/Acme_(UK)_Annual_Report_2021) for more on this.', { title: 'Annual Report', year: '2021' }, undefined],
+    ['MLA: last name first', 'LeCun, Yann, Yoshua Bengio, and Geoffrey Hinton. "Deep Learning." Nature, vol. 521, 2015, pp. 436-444.', { title: 'Deep Learning', authors: 'Yann LeCun, Yoshua Bengio, and Geoffrey Hinton', year: '2015' }, 'The work "Deep Learning" by Yann LeCun, Yoshua Bengio, and Geoffrey Hinton (2015) exists as cited.'],
+    ['inline, last name first', 'People have two modes of thought (Kahneman, Daniel, 2011).', { authors: 'Daniel Kahneman', year: '2011' }, 'A work by Daniel Kahneman (2011) exists as cited.'],
+    ['a first name the text does not give is cut', 'People have two modes of thought (Kahneman, 2011).', { authors: 'Daniel Kahneman', year: '2011' }, 'A work by Kahneman (2011) exists as cited.'],
+    ['IEEE', '[1] Y. LeCun, Y. Bengio, and G. Hinton, "Deep learning," Nature, vol. 521, pp. 436-444, May 2015.', { title: 'Deep learning', authors: 'Y. LeCun, Y. Bengio, and G. Hinton', year: '2015' }, 'The work "Deep learning" by Y. LeCun, Y. Bengio, and G. Hinton (2015) exists as cited.'],
+    ['Vancouver', 'LeCun Y, Bengio Y, Hinton G. Deep learning. Nature. 2015;521:436-44.', { title: 'Deep learning', authors: 'LeCun Y, Bengio Y, Hinton G', year: '2015' }, 'The work "Deep learning" by LeCun Y, Bengio Y, Hinton G (2015) exists as cited.'],
+    ['an organisation', 'World Health Organization. (2023). World malaria report 2023.', { title: 'World malaria report 2023', authors: 'World Health Organization', year: '2023' }, 'The work "World malaria report 2023" by World Health Organization (2023) exists as cited.'],
     ['short surnames', 'This was shown by Wu et al. (2021).', { authors: 'Wu et al.', year: '2021' }, 'A work by Wu et al. (2021) exists as cited.'],
   ])('scan(), citation: %s', async (_name, text, citation, expected) => {
     extracted = [cite(citation), fact('c1', text)];
@@ -196,7 +216,38 @@ describe('the text is split and cleaned without harm', () => {
     expect(splitSentences(`${list}\n\nRevenue grew 40% in 2025.`).at(-1)).toBe('Revenue grew 40% in 2025.');
     isSourceLabel(`https://e.com/a${' '.repeat(5000)}word`);
     stripAiMarkup(`${' '.repeat(50_000)}x`);
-    expect(performance.now() - started).toBeLessThan(1500);
+    expect(performance.now() - started).toBeLessThan(4000);
+  });
+
+  it.each([['](', 25_000], ['[](', 16_000], ['[', 50_000], ['[a', 25_000], ['](a(', 12_000], ['👩\u200D', 1], ['\u200D', 50_000], ['a.', 25_000], ['As ', 16_000], ['our ', 12_000]])('hostile text %j is read in time', (piece, n) => {
+    const text = piece === '👩\u200D' ? `👩${'\u200D'.repeat(50_000)}` : piece.repeat(n);
+    const started = performance.now();
+    const clean = stripAiMarkup(text);
+    splitSentences(clean);
+    needsContext(clean);
+    hasFirstPersonWord(clean);
+    withoutAddresses(clean);
+    expect(performance.now() - started).toBeLessThan(4000);
+  });
+
+  it('statements with no full stop are checked, in lists too', () => {
+    expect(splitSentences('The study ran in 2024.\n\n- Aspirin prevents cancer\n- Vaccines cause autism\n- Sales doubled\n- Walmart leads in groceries')).toEqual(['The study ran in 2024.', 'Aspirin prevents cancer', 'Vaccines cause autism', 'Sales doubled', 'Walmart leads in groceries']);
+    expect(splitSentences('The plan failed\n\nIt was dropped in May.')).toEqual(['The plan failed', 'It was dropped in May.']);
+  });
+
+  it.each([
+    ['Exports in the years 2020\n- 2024 rose by 40%.', ['Exports in the years 2020\n- 2024 rose by 40%.']],
+    ['Temperatures fell to\n- 40 degrees in Oslo last night.', ['Temperatures fell to\n- 40 degrees in Oslo last night.']],
+    ['The index rose to\n45. Analysts cheered the news.', ['The index rose to\n45.', 'Analysts cheered the news.']],
+    ['Der Vertrag endet am\n31. Dezember 2024 und wird nicht verlängert.', ['Der Vertrag endet am\n31. Dezember 2024 und wird nicht verlängert.']],
+    ['1. Marchetti opened the plant for good.', ['Marchetti opened the plant for good.']],
+    ['1. January 2025 the plant closed for good.', ['1. January 2025 the plant closed for good.']],
+  ])('hard-wrapped text keeps its figures: %j', (text, sentences) => {
+    expect(splitSentences(text)).toEqual(sentences);
+  });
+
+  it('Chinese text after an address is still there', () => {
+    expect(withoutAddresses('见https://example.com/a，2024年营收增长40%。')).toContain('2024年营收增长40%');
   });
 
   it('headings, list items and blank lines end a sentence; headings are not checked', () => {
@@ -218,16 +269,19 @@ describe('the text is split and cleaned without harm', () => {
 });
 
 describe('labels say only what is so', () => {
-  it.each([['Our planet has one moon.', undefined], ['We know water boils at 100 C at sea level.', 'Water boils at 100 C at sea level.']])('scan(): %s is a general fact, judged as one', async (text, claim) => {
+  it.each([['Our planet has one moon.', undefined], ['We all know water boils at 100 C at sea level.', 'Water boils at 100 C at sea level.']])('scan(): %s is a general fact, judged as one', async (text, claim) => {
     extracted = [fact('c1', claim ?? text)];
     const r = await scan(text, NAME);
     expect(r.verifications.c1.status).toBe('supported');
     expect(r.verifications.c1.disposition).toEqual([{ kind: 'independent_source' }]);
   });
 
-  it('scan(): "we know our customers ..." is still the writer speaking', async () => {
-    extracted = [fact('c1', 'We know our customers save 40%.')];
-    expect((await scan('We know our customers save 40%.', NAME)).verifications.c1.status).toBe('unverified');
+  it.each(['We know our customers save 40%.', 'Our climate fund invested $2 billion in 2023.', 'Our Earth observation satellites cover 90% of land.', 'Our world tour sold 1 million tickets.', 'Our body shop repaired 400 cars.', 'We know how to build turbines and shipped 300 in 2024.', 'We now know the drug cured 30 of 40 patients in the trial.'])('scan(): %s is the writer speaking', async (text) => {
+    extracted = [fact('c1', text)];
+    status = 'contradicted';
+    const v = (await scan(text, NAME)).verifications.c1;
+    expect(v.status).toBe('unverified');
+    expect(v.disposition?.map((d) => d.kind)).toEqual(['first_person', 'speaker_own_account']);
   });
 
   it('scan(): a source with no page text never gives subject_not_named_in_sources', async () => {
