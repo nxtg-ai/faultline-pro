@@ -47,8 +47,9 @@ COPY packages/cli/package.json ./packages/cli/
 COPY packages/mcp/package.json ./packages/mcp/
 
 RUN npm ci --omit=dev --ignore-scripts && \
-    # Re-install tsx (devDep, needed at runtime since we run TS source directly)
-    npm install --ignore-scripts tsx@^4.21.0
+    # Re-install tsx (devDep, needed at runtime since we run TS source directly),
+    # at the version package-lock.json holds, so a build cannot pick up a newer one
+    npm install --ignore-scripts "tsx@$(node -p "require('./package-lock.json').packages['node_modules/tsx'].version")"
 
 # Copy source from builder (no node_modules — already installed above)
 COPY --from=builder /build/packages ./packages
