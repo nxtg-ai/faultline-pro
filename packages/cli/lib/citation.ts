@@ -154,15 +154,28 @@ function plainWords(text: string): string {
   return text.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 }
 
-/** Letters and digits as written (case kept), accents folded, single spaces; a letter standing alone (an initial) is left out. */
-function nameWords(text: string): string {
-  return text.normalize('NFKD').replace(/\p{M}/gu, '').replace(/['’](?=\p{L})/gu, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
-    .split(' ').filter((w) => !/^\p{L}$/u.test(w)).join(' ');
+/**
+ * Text as names, titles and years are looked up in it, the same for the input and
+ * for the citation's own fields: full-width forms as plain ones, accents folded, a
+ * possessive 's left out ("Kahneman's (2011)"), an apostrophe inside a name closed up
+ * ("O'Neil" and "O’Neil" are one name), and every run of white space one space, so
+ * no pattern below ever meets a long one.
+ */
+function forLookup(text: string): string {
+  return text.normalize('NFKD').replace(/\p{M}/gu, '')
+    .replace(/(?<=\p{L})['\u2019]s(?![\p{L}\p{N}])/giu, '').replace(/(?<=\p{L})['\u2019](?=\p{L})/gu, '')
+    .replace(/\s+/g, ' ').trim();
 }
 
+/** Letters and digits of a forLookup text as written (case kept), single spaces; a letter standing alone (an initial) is left out. */
+function nameWords(text: string): string {
+  return text.replace(/[^\p{L}\p{N}]+/gu, ' ').trim().split(' ').filter((w) => !/^\p{L}$/u.test(w)).join(' ');
+}
+
+const INITIAL = /(?<!\p{L})\p{Lu}(?!\p{L})/gu;
 const escapeRegExp = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-const ET_AL = /[\s,]*\bet\s*al\b\.?/i;
+const ET_AL = /,? ?\bet ?al\b\.?/i;
 
 /** A word that makes a name an organisation's, not a person's. */
 const ORGANISATION = /\b(?:organi[sz]ation|institute?|university|college|school|agency|association|foundation|group|society|council|commission|committee|department|ministry|office|bureau|cent(?:er|re)|company|corporation|inc|ltd|bank|fund|press|times|post|journal|news|review|union|board|trust|authority|service|network|project|team)\b/i;
@@ -179,23 +192,30 @@ const ORGANISATION = /\b(?:organi[sz]ation|institute?|university|college|school|
  */
 function groundedAuthors(authors: string, text: string): { authors: string; forms: string[] } | undefined {
   const held = ` ${nameWords(text)} `;
-  const initials = new Set(text.normalize('NFKD').match(/(?<!\p{L})\p{Lu}(?![\p{L}\p{M}'’])/gu) ?? []);
+  const initials = new Set(text.match(INITIAL) ?? []);
   /** `name` as the text writes it (first or last name first, any of it in capitals), or undefined. */
   const formOf = (name: string): string | undefined => {
     const parts = name.split(' ');
     const lastFirst = [parts.at(-1), ...parts.slice(0, -1)].join(' ');
     return [name, lastFirst].flatMap((form) => [form, form.toUpperCase()]).find((form) => held.includes(` ${form} `));
   };
-  const standsAlone = (word: string): boolean => new RegExp(`(?<!\\p{Lu}[\\p{L}'\u2019-]{0,40}\\s)(?<![\\p{L}\\p{N}])${escapeRegExp(word)}(?![\\p{L}\\p{N}])`, 'iu').test(text.normalize('NFKD').replace(/\p{M}/gu, ''));
+  /** The last name of a person's name, when the text gives it with no capitalised word before it. */
+  const lastNameOf = (name: string): string | undefined => {
+    if (ORGANISATION.test(name) || !/^(?!The )\p{Lu}[\p{L}-]*(?: \p{Lu}[\p{L}-]*){1,2}$/u.test(name)) return undefined;
+    const last = name.split(' ').at(-1)!;
+    const alone = new RegExp(`(?<!\\p{Lu}[\\p{L}-]{0,40} )(?<![\\p{L}\\p{N}])${escapeRegExp(last)}(?![\\p{L}\\p{N}])`, 'u');
+    return alone.test(text) ? last : undefined;
+  };
+  const line = authors.replace(/\s+/g, ' ').trim();
   const givesEtAl = ET_AL.test(text);
-  const saysEtAl = ET_AL.test(authors);
+  const saysEtAl = ET_AL.test(line);
   let whole = !saysEtAl || givesEtAl;
   const kept: string[] = [];
   const forms: string[] = [];
   let lastKept = false;
-  for (const part of authors.replace(ET_AL, '').split(/\s*(?:[,;&]|\band\b)\s*/i).map((p) => p.trim()).filter((p) => p !== '')) {
-    const name = nameWords(part);
-    const letters = part.normalize('NFKD').match(/(?<!\p{L})\p{Lu}(?![\p{L}\p{M}'’])/gu) ?? [];
+  for (const part of line.replace(ET_AL, '').split(/ ?(?:[,;&]|\band\b) ?/i).map((p) => p.trim()).filter((p) => p !== '')) {
+    const name = nameWords(forLookup(part));
+    const letters = forLookup(part).match(INITIAL) ?? [];
     const initialsHeld = letters.every((l) => initials.has(l));
     if (name === '') {
       // Initials alone ("Okafor, N."): they belong to the name before them.
@@ -204,13 +224,15 @@ function groundedAuthors(authors: string, text: string): { authors: string; form
       continue;
     }
     const form = formOf(name);
-    // A person's last name standing alone in the text; never the last word of an organisation ("... Organization").
-    const lastName = form === undefined && !ORGANISATION.test(name) && /^(?!The )\p{Lu}[\p{L}-]*(?: \p{Lu}[\p{L}-]*){1,2}$/u.test(name) ? name.split(' ').at(-1) : undefined;
-    const shown = form !== undefined ? (initialsHeld ? part : name) : lastName !== undefined && standsAlone(lastName) && formOf(lastName) !== undefined ? lastName : undefined;
-    lastKept = shown !== undefined;
-    if (shown !== undefined) {
-      kept.push(shown);
-      forms.push(form ?? formOf(lastName!)!);
+    const last = form === undefined ? lastNameOf(name) : undefined;
+    lastKept = form !== undefined || last !== undefined;
+    if (form !== undefined) {
+      // The name as the model wrote it, without initials the text does not give.
+      kept.push(initialsHeld ? part : part.split(' ').filter((w) => !/^(?:\p{Lu}\.?-?)+$/u.test(w) || w.replace(/[^\p{L}]/gu, '').length > 1).join(' '));
+      forms.push(form);
+    } else if (last !== undefined) {
+      kept.push(part.split(' ').at(-1)!);
+      forms.push(last);
     }
     if (form === undefined || !initialsHeld) whole = false;
   }
@@ -237,17 +259,21 @@ function withReferenceYears(text: string): string {
 }
 
 /**
- * True when `text` gives `year` right after one of `names` as a reference does:
- * "(Smith and Jones 2020)", "(Smith 2020, p. 4)", "Vaswani et al. 2017", "Okafor
- * (2019)". "Toyota 2024 sales rose" does not: no bracket, no "et al." and an
- * ordinary word after it.
+ * True when `text` (forLookup) gives `year` right after one of `names` as a
+ * reference does: "Okafor (2019)", "Vaswani et al. 2017", "Smith and Jones 2020",
+ * or, inside brackets, "(Smith 2020, p. 4)". "Toyota 2024 sales rose" and "In Paris
+ * 2024, athletes won" do not: one name, no bracket and no "et al.".
  */
 function yearFollowsName(text: string, names: readonly string[], year: string): boolean {
-  const flat = text.normalize('NFKD').replace(/\p{M}/gu, '');
   return names.some((name) => {
-    const body = name.split(' ').map(escapeRegExp).join("[^\\p{L}\\p{N}]{1,3}(?:\\p{Lu}[^\\p{L}\\p{N}]{1,3}){0,3}");
-    const pattern = new RegExp(`(?<![\\p{L}\\p{N}])${body}(?:,?\\s*\\p{Lu}\\.?(?!\\p{L})){0,3}(\\s*,?\\s*et\\s*al\\b\\.?)?(?:['\u2019]s)?\\s*,?\\s*([(\\[]?)\\s*${escapeRegExp(year)}(?![\\p{L}\\p{N}])(\\s*(?:$|[)\\],.;:]|pp?\\.|ch\\.))?`, 'gu');
-    return [...flat.matchAll(pattern)].some((m) => m[1] !== undefined || m[2] !== '' || m[3] !== undefined);
+    const body = name.split(' ').map(escapeRegExp).join('[^\\p{L}\\p{N}]{1,3}(?:\\p{Lu}[^\\p{L}\\p{N}]{1,3}){0,3}');
+    const pattern = new RegExp(`(?<![\\p{L}\\p{N}])${body}(?:,? ?\\p{Lu}\\.?(?!\\p{L})){0,3}(,? ?et ?al\\b\\.?)?,? ?(?:([(\\[]) ?|\\[\\d{4}\\] ?)?${escapeRegExp(year)}(?![\\p{L}\\p{N}])`, 'gu');
+    return [...text.matchAll(pattern)].some((m) => {
+      if (m[1] !== undefined || m[2] !== undefined) return true;
+      const before = text.slice(Math.max(0, m.index - 200), m.index);
+      const inBrackets = Math.max(before.lastIndexOf('('), before.lastIndexOf('[')) > Math.max(before.lastIndexOf(')'), before.lastIndexOf(']'));
+      return inBrackets || (names.length > 1 && /(?:\band|&) $/.test(before));
+    });
   });
 }
 
@@ -293,9 +319,9 @@ function isMarkedTitle(title: string, text: string): boolean {
  * cited no such work (2026-12-15, scan-161adf29).
  */
 export function groundCitation(citation: CitationRef, input: string): CitationRef | undefined {
-  const text = withoutAddresses(input);
+  const text = forLookup(withoutAddresses(input));
   const words = plainWords(text);
-  const at = (value: string): Array<[number, number]> => places(words, plainWords(value));
+  const at = (value: string): Array<[number, number]> => places(words, plainWords(forLookup(value)));
   const out: CitationRef = { ...citation };
   const titleAt = out.title === undefined ? [] : at(out.title);
   if (titleAt.length === 0) delete out.title;
@@ -316,7 +342,7 @@ export function groundCitation(citation: CitationRef, input: string): CitationRe
   // raw decides which sentences count as parts of the reference (citationSpans), so an invented one is dropped too.
   if (out.raw !== undefined && at(withoutAddresses(out.raw)).length === 0) delete out.raw;
   if (out.doi || (out.authors && out.year)) return out;
-  return out.title && (out.authors || out.year || isMarkedTitle(out.title, text) || isMarkedTitle(out.title, input)) ? out : undefined;
+  return out.title && (out.authors || out.year || isMarkedTitle(out.title, input)) ? out : undefined;
 }
 
 /**

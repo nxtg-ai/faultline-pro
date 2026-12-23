@@ -9,6 +9,7 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import type { Claim, Source } from '../types';
 import { registerProvider } from '../providers/registry';
 import { scan, extractForFullScan, splitSentences, isSourceLabel } from '../cli/scan';
+import { groundCitation } from '../lib/citation';
 import { stripAiMarkup } from '../lib/ai-markup';
 import { hasFirstPersonWord, needsContext, withoutAddresses } from '../lib/claim-context';
 
@@ -200,8 +201,12 @@ describe('4. nothing is checked that the text does not say', () => {
       ['Trees (World Bank 2020) grow.', 'World Bank', '2020'], ['Trees store carbon (Smith et al 2020).', 'Smith et al', '2020'], ['王伟（2019）指出了这一点。', '王伟', '2019'],
       ['Trees store carbon (Lee, Kim, and Park 2021).', 'Lee, Kim, and Park', '2021'], ['Trees store carbon (van Dijk 2020).', 'van Dijk', '2020'], ['Trees store carbon (Smith 2020 p. 4).', 'Smith', '2020'],
       ['Vaswani et al. 2017 introduced the model.', 'Vaswani et al.', '2017'], ['Trees grow (Pollan, M 2006, 12).', 'Pollan, M', '2006'],
+      ['As O\u2019Neil (2016) argues, models can harm.', "O'Neil", '2016'], ["Models can harm (O'Neil, 2016).", "O'Neil", '2016'], ["Models can harm (D'Souza 2016).", "D'Souza", '2016'],
+      ["Kahneman's (2011) book changed economics.", 'Kahneman', '2011'], ["Kahneman and Tversky's (1979) paper changed economics.", 'Kahneman and Tversky', '1979'],
+      ['Smith and Jones 2020 found this.', 'Smith and Jones', '2020'], ['Memory fades (Ebbinghaus [1885] 1913).', 'Ebbinghaus', '1913'], ['Trees  store\n  carbon (Smith  and\n Jones\n 2020).', 'Smith and Jones', '2020'],
     ].map(([text, authors, year]): [string, string, NonNullable<Claim['citation']>, string] => [`author and year: ${text}`, text!, { authors, year }, `A work by ${authors} (${year}) exists as cited.`])),
     ['a name and a year in an ordinary sentence', 'Toyota 2024 sales rose 4%.', { authors: 'Toyota', year: '2024' }, undefined],
+    ['a place and a year in an ordinary sentence', 'In Paris 2024, athletes won medals.', { authors: 'Paris', year: '2024' }, undefined],
     ['an organisation is never cut to its last word', 'The World Trade Organization (2020) reports growth.', { authors: 'World Health Organization', year: '2020' }, undefined],
     ['short surnames', 'This was shown by Wu et al. (2021).', { authors: 'Wu et al.', year: '2021' }, 'A work by Wu et al. (2021) exists as cited.'],
   ])('scan(), citation: %s', async (_name, text, citation, expected) => {
@@ -235,6 +240,13 @@ describe('the text is split and cleaned without harm', () => {
     needsContext(clean);
     hasFirstPersonWord(clean);
     withoutAddresses(clean);
+    expect(performance.now() - started).toBeLessThan(4000);
+  });
+
+  it.each([' ', '\n', ' (', ' A', ' et', ', '])('groundCitation: a name before 45,000 characters of %j is read in time', (piece) => {
+    const text = `Trees store carbon (Smith, 2020). Smith${piece.repeat(45_000 / piece.length)}agreed. "Tides`;
+    const started = performance.now();
+    for (const authors of ['Smith', 'Anna Smith', 'Smith, J. and Jones, K. et al.']) groundCitation({ title: 'Tides of Trade', authors, year: '2020', raw: 'Smith, 2020' }, text);
     expect(performance.now() - started).toBeLessThan(4000);
   });
 
