@@ -545,6 +545,8 @@ interface VerificationResult {
   // true on a citation claim whose search found no record of the cited work; the claim
   // reads unverified, counts toward the risk and is not billed (see "Not checkable")
   referenceNotFound?: boolean;
+  /** What the verdict rests on, set by code; never changes `status`. Absent on a claim that was not checked. */
+  disposition?: Array<{ kind: 'first_person' | 'speaker_own_account' | 'copy_set_aside' | 'no_source_found' | 'subject_not_named_in_sources' | 'independent_source'; url?: string }>;
   // Who produced the verdict and when; absent when the check never ran (apiError)
   provenance?: {
     provider: string;     // 'gemini', 'openai', 'claude', 'perplexity', 'mock' or 'consensus'
@@ -601,6 +603,21 @@ An empty `sources` list means the second retriever found nothing. OpenAI's terms
 | `unverified` | Insufficient evidence to determine either way |
 
 **No definite verdict without a source.** `supported`, `contradicted` and `mixed` always come with at least one source the reader can open. When a provider returns one of them with no source (on Gemini: the search ran but returned no grounding chunk with a web uri), the verdict is returned as `unverified` with `noSourceAbstain: true` and the explanation "The search returned no source this claim can be checked against, so it is not marked supported, contradicted or mixed." `provenance` is kept; `webSearchQueries`, `searchEntryPoint` and any raw grounding metadata are removed, because the result is no longer Google's grounded result. A source counts only when its `uri` is an absolute `http` or `https` URL; any other source (empty, relative, `javascript:`, `ftp:`, missing) is dropped from the verdict. This holds on every provider and every path, including scans served from the cache or read back from storage. OpenAI and Claude single-provider verify cite no source, so their verdicts always read `unverified`; consensus already gives no vote without a retrieved source. Such a claim is not billable and is not counted toward the scan quota or the claim meter.
+
+**Disposition.** Beside its status, each checked claim lists what the verdict rests on, in this order:
+
+| `kind` | Meaning |
+|---|---|
+| `first_person` | The sentence is the writer, or their organisation, speaking about themselves. |
+| `speaker_own_account` | Nothing independent confirms that sentence: it stands on the speaker's word. `url` is set when a page carrying the same text was found. |
+| `copy_set_aside` | A source was a copy of the text under check and did not count. `url` is that copy. |
+| `no_source_found` | The search gave no source that could count. |
+| `subject_not_named_in_sources` | Sources were found, but none names who or what the claim is about. Read such a verdict with care. |
+| `independent_source` | The verdict rests on at least one source that is not a copy of the text. |
+
+The labels come from facts the engine already has. They never change `status`, and they are absent on a claim that was not checked. The MCP tool returns the same field.
+
+**Only what the text says.** Before a claim is checked, every name and number in it must be in your text; a claim that adds one is dropped and the sentence it came from is checked as written, unbilled. A cited work is checked only with the title, authors and year your text gives, never with ones read from a link's address. Hidden citation codes left by AI tools are removed first.
 
 **Not checkable.** Some claims are about the scanned text itself ("This report covers three models."), so the sources the search finds are about other things. The judge's reply says whether the sources address the claim at all (`sourcesAddressClaim`). When it says they do not, the claim is returned as `unverified` with `notCheckable: true`, `sources: []` and the explanation "The sources found do not address this claim, so it could not be checked against them. It adds no risk." whatever status the judge gave. `provenance` is kept; `webSearchQueries` and `searchEntryPoint` are removed. Such a claim:
 

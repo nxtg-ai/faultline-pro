@@ -10,6 +10,7 @@
  * sanitizer and the deterministic claim text.
  */
 import type { CitationRef, Claim } from '../types.js';
+import { withoutUrls } from './claim-context.js';
 
 /** Longest value kept for one citation field; `raw` gets more room for a whole reference. */
 const MAX_FIELD_CHARS = 500;
@@ -146,6 +147,42 @@ export function sanitizeCitation(value: unknown): CitationRef | undefined {
     if (citation[key] === undefined) delete citation[key];
   }
   return citation;
+}
+
+/** Text for the "is it in the input" test: letters and digits only, lowercased, accents folded, single spaces. */
+function plainWords(text: string): string {
+  return text.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
+
+/** The distinct words of an author field that name someone: 3 or more letters, "et al", "and" and "others" left out. */
+function authorWords(authors: string): string[] {
+  return plainWords(authors).split(' ').filter((w) => w.length >= 3 && !/^\d+$/.test(w) && !['and', 'others', 'etal'].includes(w));
+}
+
+/**
+ * The citation with only the fields the input really gives, or undefined when
+ * what is left names no work (sanitizeCitation's own rule). Addresses are taken
+ * out of the input first (withoutUrls), so a title or a year read from a link's
+ * address is not the writer's citation. A field is kept when:
+ * - title: its words appear in the input in the same order, next to each other;
+ * - year: it is four digits (with an optional letter, "2021a") and is in the input as a word;
+ * - authors: at least one of their names is in the input;
+ * - doi: it is written anywhere in the input, addresses included (a DOI is often given as a link).
+ * A model may otherwise turn a linked source into a work with a title from the
+ * address and an invented year, which is then judged false although the writer
+ * cited no such work (2026-12-15, scan-161adf29).
+ */
+export function groundCitation(citation: CitationRef, input: string): CitationRef | undefined {
+  const words = ` ${plainWords(withoutUrls(input))} `;
+  const holds = (value: string): boolean => value !== '' && words.includes(` ${value} `);
+  const out: CitationRef = { ...citation };
+  if (out.title !== undefined && !holds(plainWords(out.title))) delete out.title;
+  if (out.year !== undefined && !(/^\d{4}[a-z]?$/i.test(out.year.trim()) && holds(plainWords(out.year)))) delete out.year;
+  if (out.authors !== undefined && !authorWords(out.authors).some(holds)) delete out.authors;
+  if (out.doi !== undefined && !input.toLowerCase().includes(out.doi) && !decodePercent(input).toLowerCase().includes(out.doi)) delete out.doi;
+  // raw decides which sentences count as parts of the reference (citationSpans), so an invented one is dropped too.
+  if (out.raw !== undefined && !holds(plainWords(withoutUrls(out.raw)))) delete out.raw;
+  return out.title || out.doi || (out.authors && out.year) ? out : undefined;
 }
 
 /**

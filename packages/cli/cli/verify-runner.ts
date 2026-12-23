@@ -15,6 +15,7 @@ import { OpenAIWebSearchRetriever } from '../providers/openai_web_search_retriev
 import { ParallelSearchRetriever } from '../providers/parallel_search_retriever.js';
 import { RetrievalError } from '../providers/retrieval-error.js';
 import { contextEntries, contextSearchTerms } from '../lib/claim-context.js';
+import { dispositionOf } from '../lib/disposition.js';
 import { COPY_NOTE, copiesExplanation, partitionCopies } from '../lib/self-copy.js';
 import { sanitizeVerifyError } from '../services/verify-error.js';
 import type { GroundingMode } from './grounding.js';
@@ -760,7 +761,9 @@ export async function runVerification(
         ? await attachIndependentEvidence(withSources, claims[i].text, options.independentEvidence)
         : withSources;
       // A coverage re-check's verdict is marked, so no billing path counts it (isBillableVerdict).
-      const marked = claims[i].coverageRecheck === true ? { ...result, coverageRecheck: true } : result;
+      const disposition = dispositionOf(claims[i], result);
+      const labelled = disposition ? { ...result, disposition } : result;
+      const marked = claims[i].coverageRecheck === true ? { ...labelled, coverageRecheck: true } : labelled;
       verifications[claims[i].id] = marked;
       results[i] = marked;
       onClaimVerified?.(claims[i], marked, i, claims.length);

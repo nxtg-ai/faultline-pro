@@ -121,6 +121,8 @@ export interface ClaimVerdict {
    * checked and found unverified.
    */
   unchecked_reason?: UncheckedReason;
+  /** What the verdict rests on, the same labels as the API's `disposition` (lib/disposition.ts). Absent on a claim that was not checked. */
+  disposition?: VerificationResult['disposition'];
 }
 
 function firstUri(sources: Source[] | undefined): string | undefined {
@@ -172,6 +174,7 @@ export function toClaimVerdict(
 
   const evidence_url = firstUri(sources);
   if (evidence_url) entry.evidence_url = evidence_url;
+  if (Array.isArray(verification.disposition) && verification.disposition.length > 0) entry.disposition = verification.disposition;
 
   if (notCheckable) {
     entry.unchecked_reason = 'not_verifiable';

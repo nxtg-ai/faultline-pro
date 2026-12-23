@@ -9,7 +9,9 @@ import type { Claim, VerificationResult, AnalysisState, RetrievalStatus } from '
 import { generateComplianceReport, type ComplianceReport } from '../compliance/report_generator.js';
 import { calculateRisk } from '../lib/overall-risk.js';
 import { citationSpans, isInsideReferences } from '../lib/citation.js';
-import { checkContextFields, contentTokens, contentWords, contextShapeOf, hasFirstPersonWord, hasReferenceWord, holdsOwnLink, withoutLinks, withoutUrls } from '../lib/claim-context.js';
+import { groundClaims } from '../lib/claim-grounding.js';
+import { stripAiMarkup } from '../lib/ai-markup.js';
+import { checkContextFields, contentTokens, contentWords, contextShapeOf, hasFirstPersonWord, holdsOwnLink, needsContext, withoutLinks, withoutUrls } from '../lib/claim-context.js';
 import type { LLMProvider } from '../providers/base_provider.js';
 import { runAllRules, runRules, type Finding } from '../rules/index.js';
 import { ExtractionError, isExtractionError, type ExtractionErrorReason } from '../providers/extraction-error.js';
@@ -279,7 +281,29 @@ export function splitSentences(text: string): string[] {
   sentences.push(text.slice(start));
   return sentences
     .map(s => s.trim())
-    .filter(s => s.length > 0 && /[a-zA-Z]/.test(s) && (s.split(/\s+/).length >= 3 || carriesCheckableFact(s)));
+    .filter(s => s.length > 0 && /[a-zA-Z]/.test(s) && !isSourceLabel(s) && (s.split(/\s+/).length >= 3 || carriesCheckableFact(s)));
+}
+
+/** Small words a title leaves in lower case. */
+const TITLE_SMALL_WORDS: ReadonlySet<string> = new Set(['a', 'an', 'the', 'of', 'and', 'or', 'in', 'on', 'at', 'to', 'for', 'by', 'from', 'with', 'via', 'vs']);
+
+/**
+ * True when `sentence` is only the name of a source, not a statement: one or more
+ * markdown links or addresses with nothing but punctuation or a "Source:" word
+ * around them, and link text that reads as a name (no closing punctuation, every
+ * word capitalised, a number, or a small title word): "[Zip Enterprise AI
+ * Index](https://...)". A linked statement ("[Revenue grew 40% in 2025](https://...)")
+ * has a lower-case word and is still checked.
+ */
+export function isSourceLabel(sentence: string): boolean {
+  if (!holdsOwnLink(sentence)) return false;
+  const around = sentence.replace(/\[[^\]\n]*\]\(\s*[^)\s]+[^)\n]*\)/g, ' ').replace(/(?:https?:\/\/|www\.)[^\s<>()]+/gi, ' ');
+  if (!/^(?:\s|[^\p{L}\p{N}]|\b(?:sources?|references?|links?|see|via|read more|and)\b)*$/iu.test(around)) return false;
+  return [...sentence.matchAll(/\[([^\]\n]*)\]\(/g)].every(([, label]) => {
+    const name = (label ?? '').replace(/[*_`]/g, '').trim();
+    if (/[.!?]$/.test(name)) return false;
+    return name.split(/\s+/).every((w) => !/^\p{Ll}/u.test(w.replace(/^[^\p{L}\p{N}]+/u, '')) || TITLE_SMALL_WORDS.has(w.toLowerCase()));
+  });
 }
 
 /**
@@ -488,6 +512,7 @@ export function guaranteeClaimPerSentence(text: string, claims: Claim[]): Claim[
  */
 export function sentenceIndexesOfClaim(sentences: string[], claimText: string): number[] {
   const nc = normalizeSentence(claimText);
+  const claimForm = coverageForm(claimText);
   // One difference from guaranteeClaimPerSentence: a claim whose normalised text is
   // empty (no a-z or 0-9 at all) relates to no sentence here, where an empty prefix
   // would "begin like" every sentence.
@@ -495,7 +520,7 @@ export function sentenceIndexesOfClaim(sentences: string[], claimText: string): 
   sentences.forEach((sentence, i) => {
     const ns = normalizeSentence(sentence);
     if (!ns) return;
-    if (holdsWholeSentence(claimText, sentence) || nc.includes(ns.slice(0, 40)) || (nc !== '' && ns.includes(nc.slice(0, 40)))) out.push(i);
+    if (holdsWholeSentence(claimForm, coverageForm(sentence)) || nc.includes(ns.slice(0, 40)) || (nc !== '' && ns.includes(nc.slice(0, 40)))) out.push(i);
   });
   return out;
 }
@@ -625,8 +650,8 @@ function withoutEngineFields(claim: Claim): Claim {
  * request is not changed; this runs after it, on its claims:
  * 1. Any `context` or `ownLink` a model put on a claim is removed: only this
  *    step and markOwnLinks set them.
- * 2. A claim whose text holds no reference word (lib/claim-context.ts
- *    hasReferenceWord) gets no context. Nor does one whose paragraph cannot be
+ * 2. A claim that does not lean on its paragraph (lib/claim-context.ts
+ *    needsContext) gets no context. Nor does one whose paragraph cannot be
  *    told (claimParagraph).
  * 3. The rest are grouped by paragraph, and each paragraph is one call to the
  *    extraction provider's `extractContext` with the paragraph and those claims'
@@ -646,7 +671,7 @@ export async function addClaimContext(
   if (typeof provider.extractContext !== 'function') return clean;
   const groups = new Map<string, number[]>();
   clean.forEach((claim, i) => {
-    if (!hasReferenceWord(claim.text)) return;
+    if (!needsContext(claim.text)) return;
     const paragraph = claimParagraph(text, claim.text);
     if (paragraph === undefined) return;
     const group = groups.get(paragraph);
@@ -719,14 +744,18 @@ export function markFirstPersonSources(text: string, claims: Claim[]): Claim[] {
 }
 
 /**
- * The claims of a scan from the extraction reply: sentence coverage
+ * The claims of a scan from the extraction reply: the check that nothing in them
+ * is missing from the text (lib/claim-grounding.ts groundClaims), sentence coverage
  * (guaranteeFactCoverage, which refuses an extraction with no fact claim before
  * any context call is made), then claim context (addClaimContext), then the
  * own-link mark (markOwnLinks), then the first-person source mark
  * (markFirstPersonSources).
  */
-async function claimsFromExtraction(text: string, extracted: Claim[], provider: Pick<LLMProvider, 'extractContext'>): Promise<Claim[]> {
-  const covered = guaranteeFactCoverage(text, extracted);
+async function claimsOfText(input: string, provider: Pick<LLMProvider, 'extractClaims' | 'extractContext'>): Promise<Claim[]> {
+  // AI-tool leftovers (citation codes, invisible characters) are not the writer's words: no model and no sentence sees them.
+  const text = stripAiMarkup(input);
+  const extracted = await provider.extractClaims(text);
+  const covered = guaranteeFactCoverage(text, groundClaims(text, extracted));
   return markSourceSentences(text, markFirstPersonSources(text, markOwnLinks(text, await addClaimContext(text, covered, provider))));
 }
 
@@ -813,7 +842,7 @@ export async function scan(
   const { extractionProvider, verifier } = resolveScanProviders(providerName, pipelineConfig, { grounding: options?.grounding });
 
   onProgress?.('Extracting claims...');
-  const claims = await claimsFromExtraction(text, await extractionProvider.extractClaims(text), extractionProvider);
+  const claims = await claimsOfText(text, extractionProvider);
 
   if (options?.mode === 'full') {
     return runFullVerification(claims, verifier, {
@@ -855,7 +884,7 @@ export async function scan(
 /**
  * Extract the claims a full scan would check and price it, without verifying.
  * Makes one extraction call, plus one context call per paragraph that has a
- * claim with a reference word (addClaimContext), and no verify or grounding call.
+ * claim that leans on its paragraph (addClaimContext), and no verify or grounding call.
  *
  * @example
  *   const est = await extractForFullScan(text, 'gemini');
@@ -870,7 +899,7 @@ export async function extractForFullScan(
   pipelineConfig?: PipelineConfig,
 ): Promise<FullScanEstimate> {
   const extractionProvider = resolveExtractionProvider(providerName, pipelineConfig);
-  const claims = await claimsFromExtraction(text, await extractionProvider.extractClaims(text), extractionProvider);
+  const claims = await claimsOfText(text, extractionProvider);
   const { facts, notCheckable } = partitionForFullScan(claims);
   return {
     claims,

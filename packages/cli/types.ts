@@ -351,6 +351,13 @@ export interface VerificationResult {
    */
   referenceNotFound?: boolean;
   /**
+   * What the verdict rests on, as labels from a fixed list set by code
+   * (lib/disposition.ts): `first_person`, `speaker_own_account`, `copy_set_aside`,
+   * `no_source_found`, `subject_not_named_in_sources`, `independent_source`. It
+   * never changes `status`. Absent on a claim that was not checked.
+   */
+  disposition?: Array<{ kind: 'first_person' | 'speaker_own_account' | 'copy_set_aside' | 'no_source_found' | 'subject_not_named_in_sources' | 'independent_source'; url?: string }>;
+  /**
    * Google Search Suggestions for the grounded prompt behind this verdict,
    * passed through unaltered from `candidates[0].groundingMetadata`. Google's
    * grounding terms require them to be shown, unaltered, wherever this

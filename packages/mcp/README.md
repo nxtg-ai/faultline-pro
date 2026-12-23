@@ -76,6 +76,8 @@ With no provider key and no `FAULTLINE_API_KEY`, and no provider named, `verify_
 
 The four verdict words are the hosted API's status words, upper-cased (`supported`, `contradicted`, `mixed`, `unverified`), so the tool and the API name a claim the same way. Before this change they were `VERIFIED`, `REFUTED` and `UNSUPPORTED`. A claim the judge said the sources do not address (the API's `unverified` with `notCheckable`) reads `UNVERIFIED` with `unchecked_reason: "not_verifiable"` and its note: it has no verdict, so it is not counted for `risk_score`, `unsourced_count` or `max_claims`, and is always returned.
 
+Each checked claim also has `disposition`, a list of what the verdict rests on (`first_person`, `speaker_own_account`, `copy_set_aside`, `no_source_found`, `subject_not_named_in_sources`, `independent_source`), the same field as the API's.
+
 `UNCHECKED` is deliberately not folded into `UNVERIFIED`. "We never checked" and "we checked and found nothing" are opposite statements, and collapsing them makes a rate-limit or an expired key look like a caught hallucination. `unchecked_reason` says which it was: `provider_error` (the provider call failed), `provider_out_of_credits` (the provider account has no credits left, so a re-run will not help until it has credits again), `provider_unparseable` (the provider's reply could not be read), `output_truncated` (the reply was cut off at its output-token ceiling, see `docs/cost-ceilings.md`), or `not_verifiable` (opinions and non-factual statements are not checkable; on an `UNVERIFIED` claim, the sources found do not address it).
 
 **Response fields that matter**

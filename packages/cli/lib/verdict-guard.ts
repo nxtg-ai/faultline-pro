@@ -435,12 +435,20 @@ function holdsName(text: string, name: string): boolean {
  * (`copyOfInput: true`, lib/self-copy.ts) never counts: the text naming its own
  * speaker is not an independent source about them.
  */
-function sourceNames(source: unknown, name: string): boolean {
+export function sourceNames(source: unknown, name: string): boolean {
   if (!source || typeof source !== 'object') return false;
   if ((source as { copyOfInput?: unknown }).copyOfInput === true) return false;
   const s = source as { title?: unknown; excerpts?: unknown; snippet?: unknown };
   const texts: unknown[] = [s.title, s.snippet, ...(Array.isArray(s.excerpts) ? s.excerpts : [])];
   return texts.some((t) => typeof t === 'string' && holdsName(t, name));
+}
+
+/**
+ * True when a claim is its writer speaking: a first-person word, "the author" as
+ * its subject, or a first-person source sentence. A citation claim never is.
+ */
+export function isFirstPersonClaim(claim: { text: string; citation?: unknown; firstPersonSource?: boolean }): boolean {
+  return !claim.citation && (hasFirstPersonWord(claim.text) || hasSpeakerReferent(claim.text) || claim.firstPersonSource === true);
 }
 
 /**
@@ -475,7 +483,7 @@ export function firstPersonVerdict<T extends VerificationResult>(
 ): T {
   if (!result || typeof result !== 'object' || result.apiError === true) return result;
   // A citation claim's text is built from the work's fields (title, authors), not said by a speaker.
-  if (!claim || claim.citation || !(hasFirstPersonWord(claim.text) || hasSpeakerReferent(claim.text) || claim.firstPersonSource === true)) return result;
+  if (!claim || !isFirstPersonClaim(claim)) return result;
   const notCheckable = isNotCheckable(result);
   if (!notCheckable && !BILLABLE_STATUSES.has(result.status as string)) return result;
   // With no context subject, a self-introduction in the claim ("I'm Emma Sol, ...") names the speaker.

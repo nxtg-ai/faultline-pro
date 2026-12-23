@@ -2,8 +2,8 @@
 /**
  * Byte identity for a claim without context, and the context case beside it.
  *
- * tests/fixtures/main-verify-requests.json was captured from main (2f84a98)
- * before any context code existed, through scripts/lib/request-capture.mjs:
+ * tests/fixtures/main-verify-requests.json was captured from main (e370fa4),
+ * which has no context code, through scripts/lib/request-capture.mjs:
  * the exact Parallel search request and Gemini judge request the engine sends
  * for three claims, on the parallel and the google grounding paths. A claim
  * without context must still produce exactly those bytes. The context case must
@@ -172,7 +172,7 @@ describe('the Parallel search cache key is the full search query', () => {
 
 // ── Gated context ────────────────────────────────────────────────────────────
 // tests/fixtures/main-scan-requests.json holds every request a whole scan sends on
-// origin/main (5aecfad), captured through scripts/lib/request-capture.mjs
+// origin/main (e370fa4), captured through scripts/lib/request-capture.mjs
 // captureScanRequests from main's own engine code with a transport that sends nothing.
 
 const OWN_LINK_LINE = '\n\n    This sentence cites its own source. If that source gives a different number for the same thing, the claim is contradicted, not mixed.';

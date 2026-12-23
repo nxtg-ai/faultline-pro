@@ -6,8 +6,8 @@ import type { Claim, ClaimContext } from '../types';
  * subject, scope, time and baseline.
  *
  * The claim extraction request is not changed. The fields come from a second,
- * separate call (contextCallPrompt), made only for claims whose text holds a
- * reference word (hasReferenceWord), one call per paragraph (cli/scan.ts
+ * separate call (contextCallPrompt), made only for claims that lean on their
+ * paragraph (needsContext), one call per paragraph (cli/scan.ts
  * addClaimContext). The model's values are never trusted: a field is kept only
  * when it is an exact substring of the claim's own paragraph after whitespace
  * and quote-mark normalisation (checkContextFields). A field the model invented
@@ -52,6 +52,43 @@ export function hasReferenceWord(text: string): boolean {
   if (typeof text !== 'string') return false;
   REFERENCE_PATTERN.lastIndex = 0;
   return REFERENCE_PATTERN.test(withoutUrls(text));
+}
+
+/** A count or share as it can open a claim: digits with %, a spelled number, a fraction, or a quantity word. */
+const NUMBER_WORD = '(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)';
+const SHARE = `(?:\\d[\\d.,]*\\s*(?:%|percent\\b|per\\s+cent\\b)|${NUMBER_WORD}(?:[-\\s]${NUMBER_WORD})?\\s+(?:percent|per\\s+cent)\\b|(?:one|two|three|four|a)[-\\s](?:half|thirds?|quarters?|fifths?|tenths?)\\b|half\\b|(?:a\\s+)?(?:majority|minority|third|quarter|fifth)\\b|most\\b|many\\b|few\\b|some\\b|several\\b|others\\b|none\\b)`;
+const HEDGE = '(?:(?:about|around|roughly|nearly|almost|just|only|over|under|some|an?\\s+estimated|approximately|more\\s+than|less\\s+than|fewer\\s+than|at\\s+least|up\\s+to|another|a\\s+further|the\\s+remaining)\\s+)*';
+
+/** The kinds of people or bodies a survey counts. "64% of organizations" is about the ones that were asked, not all. */
+const SURVEYED_GROUP = '(?:respondents?|participants?|interviewees?|compan(?:y|ies)|firms?|business(?:es)?|organi[sz]ations?|enterprises?|employers?|employees?|workers?|staff|executives?|leaders?|managers?|cios?|ceos?|cfos?|ctos?|cisos?|developers?|engineers?|customers?|consumers?|users?|buyers?|adults?|people|patients?|students?|teachers?|teams?|departments?|institutions?|banks?|hospitals?|schools?|households?|those|them|these)';
+
+/**
+ * A share or count whose group is left out or is a general word: "Ninety-seven
+ * percent saw ...", "Nearly half expect ...", "64% of organizations are ...".
+ * Alone such a claim reads as being about everyone, so a different survey's figure
+ * seems to answer it (2026-12-15, scan-c2efb726: a true 97% was judged false from
+ * another vendor's market data). A share of something named ("7% of Acme's
+ * revenue") does not match.
+ */
+const SHARE_WITHOUT_GROUP = new RegExp(`(?:^|[.;:,]\\s+|\\b(?:that|and|but|while|whereas)\\s+)[\\s"'\u201c\u2018*_-]*${HEDGE}${SHARE}(?!\\s*(?:-|point))(?:\\s+(?!of\\b)\\p{L}|\\s+of\\s+(?:all\\s+|the\\s+|its\\s+|surveyed\\s+|responding\\s+){0,2}${SURVEYED_GROUP}\\b)`, 'iu');
+
+/** The people or bodies a study asked, named only by that role: "the surveyed firms", "respondents", "the researchers". */
+const STUDY_ROLE = new RegExp(`(?<![\\p{L}\\p{N}_])(?:(?:surveyed|responding|participating|polled|sampled|interviewed)\\s+\\p{L}+|${SURVEYED_GROUP}\\s+(?:surveyed|polled|interviewed)|respondents?|participants?|interviewees?|the\\s+(?:same\\s+)?(?:researchers|authors|analysts|company|companies|firm|firms|group|team|agency|bank|university|poll|index|analysis|data|figures?|findings|results))(?![\\p{L}\\p{N}_])`, 'iu');
+
+/**
+ * True when a claim leans on its paragraph for what it is about, so it goes to
+ * the context call: it holds a reference word (hasReferenceWord), a share or count
+ * whose group is left out (SHARE_WITHOUT_GROUP), or a study's group named only by
+ * its role (STUDY_ROLE). Every other claim gets no context and its requests are
+ * unchanged.
+ */
+export function needsContext(text: string): boolean {
+  if (typeof text !== 'string') return false;
+  if (hasReferenceWord(text)) return true;
+  const plain = withoutUrls(text);
+  // The word after a bare share must be lower case: "Half expect ..." is a share, "Half Moon Bay" is a name.
+  const share = SHARE_WITHOUT_GROUP.exec(plain);
+  return (share !== null && /\p{Ll}$/u.test(share[0])) || STUDY_ROLE.test(plain);
 }
 
 /**
@@ -171,8 +208,8 @@ export function selfIntroducedName(text: string): string | undefined {
  * implements the call so a field means the same thing whichever model answers.
  */
 export const CONTEXT_FIELD_RULE = `For each claim, copy from the paragraph, word for word, what the claim depends on elsewhere in the paragraph for what it means:
-- subject: who or what the claim is about, when the claim refers to it only by a pronoun or a short reference. This includes first person (I, we, our, ours, us, my, me): copy the name of the person or organization the paragraph says is speaking
-- scope: the group, place or condition the claim is limited to
+- subject: who or what the claim is about, when the claim refers to it only by a pronoun or a short reference, or leaves it out. This includes first person (I, we, our, ours, us, my, me): copy the name of the person or organization the paragraph says is speaking. For a share or a count with no group ("Ninety-seven percent saw ..."), copy the group that was asked or measured
+- scope: the group, place or condition the claim is limited to. When the claim is a finding of a survey, study or report the paragraph names, copy that name with its publisher
 - time: the time frame the claim applies to
 - baseline: what a comparison or change in the claim is measured against
 Leave out any field the claim's own text already states, and any field the paragraph does not give.`;
