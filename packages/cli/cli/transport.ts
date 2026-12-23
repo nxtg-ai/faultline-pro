@@ -77,6 +77,10 @@ function explainStatus(status: number, body: string): string {
       return `the key lacks permission for this operation (403): ${body}. Nothing was verified. This is NOT a verdict on your claims.`;
     case 429:
       return `rate limit or monthly cap reached (429): ${body}. Nothing was verified. This is NOT a verdict on your claims.`;
+    case 422:
+      return /"reason"\s*:\s*"no_fact_claims"/.test(body)
+        ? `no factual claim was found in the text (422): ${body}. Nothing was verified. This is NOT a verdict on your claims.`
+        : `the API could not process the request (422): ${body}. Nothing was verified. This is NOT a verdict on your claims.`;
     case 502:
       return /"reason"\s*:\s*"provider_out_of_credits"/.test(body)
         ? `the API could not extract claims from the text (502): ${body}. Nothing was verified. The provider account is out of credits; retrying will not help until it has credits again.`

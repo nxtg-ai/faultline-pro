@@ -36,6 +36,13 @@ vi.mock('../providers/registry.js', () => ({
 
 import { scan, batchScan } from '../cli/scan.js';
 
+/**
+ * An extraction that returns one fact claim holding the whole text. An empty
+ * extraction of a text with a sentence to check is now a failed extraction
+ * (no_fact_claims, ruling Dx3 979a827f), so tests about other behaviour extract this.
+ */
+const claimHoldingText = async (text: string) => [{ id: 'c1', text, type: 'fact' as const, importance: 3 }];
+
 // ── Helpers ────────────────────────────────────────────────────────────────────
 
 // One source per verdict: the scan reports a sourceless definite verdict as unverified.
@@ -50,6 +57,14 @@ function makeClaims(n: number, importance = 3) {
     type:       'fact' as const,
     importance,
   }));
+}
+
+/**
+ * The scanned text: the claims' own sentences, so the per-sentence guarantee
+ * adds no coverage re-check and only the mocked verdicts are verified.
+ */
+function textOf(claims: Array<{ text: string }>): string {
+  return claims.map((c) => c.text).join(' ');
 }
 
 // ── calculateRisk() boundary tests (MH1–MH7) ─────────────────────────────────
@@ -68,7 +83,7 @@ describe('scan — calculateRisk boundaries', () => {
       .mockResolvedValueOnce(vr('contradicted', 'c1'))
       .mockResolvedValueOnce(vr('contradicted', 'c2'))
       .mockResolvedValueOnce(vr('contradicted', 'c3'));
-    const r = await scan('Three contradicted claims.', 'mock');
+    const r = await scan(textOf(makeClaims(3)), 'mock');
     expect(r.overallRisk).toBe('critical');
   });
 
@@ -80,7 +95,7 @@ describe('scan — calculateRisk boundaries', () => {
       .mockResolvedValueOnce(vr('contradicted', 'c1'))
       .mockResolvedValueOnce(vr('contradicted', 'c2'))
       .mockResolvedValueOnce(vr('supported',    'c3'));
-    const r = await scan('Two contradicted one supported.', 'mock');
+    const r = await scan(textOf(makeClaims(3)), 'mock');
     expect(r.overallRisk).toBe('high');
   });
 
@@ -91,7 +106,7 @@ describe('scan — calculateRisk boundaries', () => {
     mockVerifyClaim
       .mockResolvedValueOnce(vr('contradicted', 'c1'))
       .mockResolvedValueOnce(vr('supported',    'c2'));
-    const r = await scan('One contradicted claim.', 'mock');
+    const r = await scan(textOf(makeClaims(2)), 'mock');
     expect(r.overallRisk).toBe('high');
   });
 
@@ -103,7 +118,7 @@ describe('scan — calculateRisk boundaries', () => {
       .mockResolvedValueOnce(vr('mixed', 'c1'))
       .mockResolvedValueOnce(vr('mixed', 'c2'))
       .mockResolvedValueOnce(vr('mixed', 'c3'));
-    const r = await scan('Three mixed claims.', 'mock');
+    const r = await scan(textOf(makeClaims(3)), 'mock');
     expect(r.overallRisk).toBe('high');
   });
 
@@ -115,7 +130,7 @@ describe('scan — calculateRisk boundaries', () => {
       .mockResolvedValueOnce(vr('mixed',     'c1'))
       .mockResolvedValueOnce(vr('mixed',     'c2'))
       .mockResolvedValueOnce(vr('supported', 'c3'));
-    const r = await scan('Two mixed claims.', 'mock');
+    const r = await scan(textOf(makeClaims(3)), 'mock');
     expect(r.overallRisk).toBe('medium');
   });
 
@@ -126,7 +141,7 @@ describe('scan — calculateRisk boundaries', () => {
     mockVerifyClaim
       .mockResolvedValueOnce(vr('mixed',     'c1'))
       .mockResolvedValueOnce(vr('supported', 'c2'));
-    const r = await scan('One mixed claim.', 'mock');
+    const r = await scan(textOf(makeClaims(2)), 'mock');
     expect(r.overallRisk).toBe('medium');
   });
 
@@ -137,7 +152,7 @@ describe('scan — calculateRisk boundaries', () => {
     mockVerifyClaim
       .mockResolvedValueOnce(vr('supported', 'c1'))
       .mockResolvedValueOnce(vr('supported', 'c2'));
-    const r = await scan('Two supported claims.', 'mock');
+    const r = await scan(textOf(makeClaims(2)), 'mock');
     expect(r.overallRisk).toBe('low');
   });
 });
@@ -151,7 +166,7 @@ describe('scan — structural invariants', () => {
   // Kills mutant: `text.substring(0, 200)` → `text` (or 199/201 off-by-one)
   it('MH8: truncates result.input to exactly 200 characters', async () => {
     const longText = 'X'.repeat(300);
-    mockExtractClaims.mockResolvedValue([]);
+    mockExtractClaims.mockImplementation(claimHoldingText);
     const r = await scan(longText, 'mock');
     expect(r.input).toHaveLength(200);
     expect(r.input).toBe('X'.repeat(200));
@@ -160,7 +175,7 @@ describe('scan — structural invariants', () => {
   // MH9: short input is preserved verbatim
   it('MH9: preserves result.input unchanged when shorter than 200 chars', async () => {
     const shortText = 'Short verifiable claim text.';
-    mockExtractClaims.mockResolvedValue([]);
+    mockExtractClaims.mockImplementation(claimHoldingText);
     const r = await scan(shortText, 'mock');
     expect(r.input).toBe(shortText);
   });
@@ -170,7 +185,7 @@ describe('scan — structural invariants', () => {
   it('MH10: records a verification entry for every filtered claim', async () => {
     mockExtractClaims.mockResolvedValue(makeClaims(5));
     mockVerifyClaim.mockResolvedValue(vr('supported', 'cx'));
-    const r = await scan('Five claims.', 'mock');
+    const r = await scan(textOf(makeClaims(5)), 'mock');
     expect(Object.keys(r.verifications)).toHaveLength(5);
     for (let i = 1; i <= 5; i++) {
       expect(r.verifications[`c${i}`]).toHaveProperty('status');
@@ -183,7 +198,7 @@ describe('scan — structural invariants', () => {
     mockVerifyClaim
       .mockResolvedValueOnce(vr('supported',    'c1'))
       .mockResolvedValueOnce(vr('contradicted', 'c2'));
-    const r = await scan('Two claims.', 'mock');
+    const r = await scan(textOf(makeClaims(2)), 'mock');
     expect(r.verifications['c1'].status).toBe('supported');
     expect(r.verifications['c2'].status).toBe('contradicted');
   });
@@ -206,7 +221,7 @@ describe('scan — structural invariants', () => {
     const orig = process.env['GEMINI_API_KEY'];
     delete process.env['GEMINI_API_KEY'];
     try {
-      mockExtractClaims.mockResolvedValue([]);
+      mockExtractClaims.mockImplementation(claimHoldingText);
       await expect(scan('Some text.', 'mock')).resolves.toMatchObject({ input: 'Some text.' });
     } finally {
       if (orig !== undefined) process.env['GEMINI_API_KEY'] = orig;

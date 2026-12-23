@@ -66,10 +66,17 @@ export const CONSENSUS_MODEL_RATES: Record<string, Rate> = {
   'gemini-3.5-flash-lite':  { inputPerM: 0.30, outputPerM: 2.50, groundingPerCall: 0, groundingPerQuery: 0.014 },
   'gemini-3.8-flash':       { inputPerM: 0.75, outputPerM: 3.75, groundingPerCall: 0, groundingPerQuery: 0.014 },
   'gemini-3.1-pro-preview': { inputPerM: 2.00, outputPerM: 12.00, groundingPerCall: 0, groundingPerQuery: 0.014 },
-  // gemini-4-argon, the judge's rate-limit fallback (ruling Dx3 15ff238e): priced at its list price from
-  // 2026-12-01, 4.00 / 20.00 (https://ai.google.dev/gemini-api/docs/pricing, read 2026-11-14). Through
-  // 2026-11-30 Google bills half that, so until then this row overstates its spend, never understates it.
+  // gemini-4-argon, the judge's rate-limit fallback until the switch to gemini-4-carbon (ruling Dx3
+  // 15ff238e): list price from 2026-12-01, 4.00 / 20.00 (https://ai.google.dev/gemini-api/docs/pricing,
+  // read 2026-11-14). Deprecated: from 2026-12-15 Google routes every gemini-4-argon request to
+  // gemini-4-carbon at Carbon rates (https://ai.google.dev/gemini-api/docs/changelog, 2026-12-01 entry).
+  // The row is kept so ledger rows written before the switch still price.
   'gemini-4-argon':         { inputPerM: 4.00, outputPerM: 20.00, groundingPerCall: 0, groundingPerQuery: 0.014 },
+  // gemini-4-carbon, the judge's rate-limit fallback from the fly-ops switch (ruling Dx3 58672083, re-based
+  // al:5dc8a0f50664ddec): 4.00 per 1M input and 20.00 per 1M output tokens (thinking included), 0.20 per
+  // 1M cached input, which this table does not model (https://ai.google.dev/gemini-api/docs/changelog,
+  // read 2026-12-03). Grounding per query as for the rest of Gemini 3 and newer.
+  'gemini-4-carbon':        { inputPerM: 4.00, outputPerM: 20.00, groundingPerCall: 0, groundingPerQuery: 0.014 },
   'gpt-4o-mini':      { inputPerM: 0.15, outputPerM: 0.60, groundingPerCall: 0.010 },
   'claude-opus-4-8':  { inputPerM: 5.00, outputPerM: 25.00, groundingPerCall: 0 },
   'gpt-4o':           { inputPerM: 2.50, outputPerM: 10.00, groundingPerCall: 0.010 },

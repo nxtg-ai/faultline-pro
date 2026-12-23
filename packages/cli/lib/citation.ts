@@ -249,16 +249,19 @@ export function citationSpans(text: string, claims: Claim[]): string[] {
 
 /**
  * True when `sentence` is made of reference fragments: each of its lines
- * either starts inside one of `spans` (its first 40 normalized characters
- * appear in a span, the per-sentence guarantee's fingerprint) or is a short
- * line of under 3 words, such as a "References" heading the splitter joined to
- * the first entry; and at least one line is inside a span. A sentence can run
- * across two entries when one lacks closing punctuation, so lines are checked
- * one by one.
+ * either lies wholly inside one of `spans` (the whole normalized line appears
+ * in a span, on word boundaries) or is a short line of under 3 words, such as a "References"
+ * heading the splitter joined to the first entry; and at least one line is
+ * inside a span. A sentence can run across two entries when one lacks closing
+ * punctuation, so lines are checked one by one. Matching only the first 40
+ * characters (before 2026-12) let a body sentence that begins with a cited
+ * title ("Synthetic benchmarks for imaginary tasks cut costs by 90 percent.")
+ * pass as part of the reference and go unchecked.
  */
 export function isInsideReferences(sentence: string, spans: string[]): boolean {
   if (spans.length === 0) return false;
   const lines = sentence.split(/\r?\n/).map(normalizeForCoverage).filter((l) => l.length > 0);
-  const inSpan = (line: string): boolean => spans.some((span) => span.includes(line.slice(0, 40)));
+  // Whole words: padded, so "ice rose" is not inside "why the price rose".
+  const inSpan = (line: string): boolean => spans.some((span) => ` ${span} `.includes(` ${line} `));
   return lines.some(inSpan) && lines.every((line) => inSpan(line) || line.split(' ').length < 3);
 }

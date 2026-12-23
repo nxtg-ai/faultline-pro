@@ -519,15 +519,24 @@ describe('full scan: the estimate reserves nothing, the job reserves its fact cl
     expect(rows.every((r) => r.scanId === jobRecordScanId(jobId))).toBe(true);
   });
 
-  it('coverage re-checks reserve nothing: a key with 8 claims left starts a job of 8 billable claims and 8 re-checks, and is billed 8 (codex P1 on df6c239)', async () => {
+  // Ruling Dx3 979a827f (1a) reverses what this test pinned (codex P1 on df6c239): a coverage
+  // re-check is never billed, but it is held at admission as if billable and released unbilled.
+  it('coverage re-checks are held as if billable: 8 billable claims and 8 re-checks need 16 claims of room, and bill 8', async () => {
     control.rewriteHours = true;
-    const key = customer(8);
     const text = Array.from({ length: 8 }, (_, i) => `Sentence ${i + 1} allows refunds for all customers within ${i + 1}0 hours.`).join(' ');
+    const tight = customer(8);
+    const tightEst = (await post('/scan/full/estimate', tight.key, { text, provider: ENGINE_PROVIDER })).json() as { estimateId: string; factClaims: number; units: number };
+    expect(tightEst.factClaims).toBe(16);
+    expect(tightEst.units).toBe(2);
+    const refused = await post('/scan/full', tight.key, { estimateId: tightEst.estimateId }, { 'idempotency-key': 'idem-meter-recheck-tight' });
+    expect(refused.statusCode).toBe(402);
+    expect(refused.json()).toEqual(capReached(8, 0, 8));
+    expect(control.verifyCalls).toBe(0);
+
+    const key = customer(16);
     const res = await post('/scan/full/estimate', key.key, { text, provider: ENGINE_PROVIDER });
     expect(res.statusCode).toBe(200);
     const est = res.json() as { estimateId: string; factClaims: number; units: number };
-    expect(est.factClaims).toBe(16);
-    expect(est.units).toBe(1);
     const start = await post('/scan/full', key.key, { estimateId: est.estimateId }, { 'idempotency-key': 'idem-meter-recheck' });
     expect(start.statusCode).toBe(202);
     const jobId = start.json().jobId as string;

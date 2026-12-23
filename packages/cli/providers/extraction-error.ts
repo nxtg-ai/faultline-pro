@@ -11,8 +11,10 @@ import { applyCitation } from '../lib/citation';
  * adds `invalid_output` for a model reply that is not a claims array. A reply
  * the provider reports as stopped at its output-token ceiling is
  * `output_truncated` (providers/call-ceilings.ts), never fewer claims.
+ * `no_fact_claims`: the reply held no fact claim although the text has a
+ * sentence to check (cli/scan.ts): every sentence would be a free re-check.
  */
-export type ExtractionErrorReason = Exclude<ApiErrorReason, 'provider_unparseable'> | 'invalid_output';
+export type ExtractionErrorReason = Exclude<ApiErrorReason, 'provider_unparseable'> | 'invalid_output' | 'no_fact_claims';
 
 /**
  * Classify a provider-call error. Patterns follow services/verify-error.ts so
@@ -54,6 +56,7 @@ const SAFE_MESSAGES: Record<ExtractionErrorReason, string> = {
   invalid_output: 'Claim extraction failed: the extraction provider returned an unreadable claim list. Nothing was verified.',
   output_truncated: 'Claim extraction failed: the extraction reply was cut off at its output limit. Nothing was verified.',
   provider_error: 'Claim extraction failed: the extraction provider returned an error. Nothing was verified.',
+  no_fact_claims: 'Claim extraction failed: no factual claim was extracted from a text that states facts. Nothing was verified.',
 };
 
 /**

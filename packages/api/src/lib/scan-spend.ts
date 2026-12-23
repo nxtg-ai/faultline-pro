@@ -5,6 +5,8 @@ import { resolveStageProviders, type PipelineConfig } from '@nxtg/faultline/cli/
 import { getCostStore, emitScanCostEvent, appendScanCostLog, resolveTier, buildManagedCostEvent, type ManagedScanCostEvent } from '../store/costs.js';
 import { recordProviderSpend } from '../store/provider-spend.js';
 import { classifyKeyId } from '../plugins/auth.js';
+import { withRecheckAllowance } from '@nxtg/faultline/lib/recheck-allowance.js';
+import { recheckAllowanceFor } from './claim-meter.js';
 
 /**
  * Every engine call the API makes spends Faultline's own provider keys, so every
@@ -62,7 +64,8 @@ interface ScanLike {
  */
 export async function scanWithSpend<T extends ScanLike>(ctx: ScanSpendContext, run: () => Promise<T>): Promise<T> {
   const startTime = ctx.startTime ?? Date.now();
-  const { outcome, legs } = await captureOutcome(run);
+  // A metered key's free coverage re-checks are bounded across scans (recheckAllowanceFor).
+  const { outcome, legs } = await captureOutcome(() => withRecheckAllowance(recheckAllowanceFor(ctx.keyId), run));
 
   if (outcome.ok === false) {
     if (legs.length > 0) {

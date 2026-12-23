@@ -14,8 +14,9 @@ import { enforceProviderSpendCap, resolveSpendCapTier } from '../plugins/provide
 import { admitMonthlyScans, enforceMonthlyCap } from '../plugins/usage-cap.js';
 import { isServerKeyId, resolveEntitledTier } from '../plugins/consensus-entitlement.js';
 import { recordProviderSpend } from '../store/provider-spend.js';
-import type { Claim, VerificationResult } from '@nxtg/faultline/types.js';
-import { committedClaim, jobRecordScanId, meterCheck, reserveClaimsFor } from '../lib/claim-meter.js';
+import type { VerificationResult } from '@nxtg/faultline/types.js';
+import { committedClaim, jobRecordScanId, meterCheck, recheckAllowanceFor, reserveClaimsFor } from '../lib/claim-meter.js';
+import { withRecheckAllowance } from '@nxtg/faultline/lib/recheck-allowance.js';
 import { getClaimMeter, isClaimMeterEnabled, type ClaimReservation } from '../store/claim-meter.js';
 import { getUsageMeter } from '../store/usage.js';
 import {
@@ -221,7 +222,8 @@ async function runFullScanJob(store: FullScanJobStore, job: FullScanJob): Promis
   }
   const startedAt = Date.now();
   const text = job.text;
-  const { outcome, legs } = await captureOutcome<FullScanResult>(() => verifyFullScan(job.claims, {
+  // A metered key's free coverage re-checks are bounded across scans (recheckAllowanceFor).
+  const { outcome, legs } = await captureOutcome<FullScanResult>(() => withRecheckAllowance(recheckAllowanceFor(job.keyId), () => verifyFullScan(job.claims, {
     providerName: job.provider,
     text,
     concurrency: FULL_SCAN_CONCURRENCY,
@@ -232,7 +234,7 @@ async function runFullScanJob(store: FullScanJobStore, job: FullScanJob): Promis
     // Read when the job runs: the mode is passed to the engine, never set in process.env.
     ...groundingOption(),
     onClaim: (_claim, verdict, index) => store.recordVerdict(job, index, verdict),
-  }));
+  })));
   // A DOI-settled verdict made no model or search call (N-237): it is left out of
   // the grounding-call count, and with no searched verdict and no usage there is
   // no call to estimate tokens for, so the estimate gets no text. Matches scanWithSpend.
@@ -266,16 +268,6 @@ async function runFullScanJob(store: FullScanJobStore, job: FullScanJob): Promis
 function ownerRevoked(keyId: string): boolean {
   const check = meterCheck(keyId);
   return check.kind === 'refused' && check.refusal.body.error === 'key_revoked';
-}
-
-/**
- * The estimate's fact claims that can be billed: every fact claim except a coverage
- * re-check (Claim.coverageRecheck), whose verdict isBillableVerdict always refuses.
- * Falls back to the estimate's fact count when its claims were already released.
- */
-export function billableFactClaims(estimate: { factClaims: number; claims?: Claim[] }): number {
-  if (!Array.isArray(estimate.claims)) return estimate.factClaims;
-  return estimate.claims.filter((c) => c.type === 'fact' && c.coverageRecheck !== true).length;
 }
 
 /**
@@ -448,13 +440,12 @@ export async function fullScanRoutes(fastify: FastifyInstance): Promise<void> {
       if (!store.ledgerWritable()) return reply.status(503).send({ error: 'ledger_unavailable' });
       // The monthly-cap check again, in this synchronous step, so the check and the
       // count below cannot be split by another start (the prehandler refuses earlier).
-      // A job quoted at zero units (every fact claim a coverage re-check, which is never
-      // billed) uses no scan of the monthly quota; any other job is counted as before.
-      const quoted = estimate.units > 0;
-      if (quoted && !admitMonthlyScans(request, reply, 1)) return reply;
-      // The claim meter reserves the estimate's billable fact claims (an estimate reserves
-      // nothing). A coverage re-check is never billed, so it reserves nothing either.
-      const metered = reserveClaimsFor(request.keyId, billableFactClaims(estimate));
+      if (!admitMonthlyScans(request, reply, 1)) return reply;
+      // The claim meter reserves the estimate's fact claims (an estimate reserves nothing).
+      // A coverage re-check is never billed, but it is held here as if billable, so a key
+      // that could not afford the scan with its re-checks counted is refused; its hold is
+      // released unbilled when the job ends (onTerminal).
+      const metered = reserveClaimsFor(request.keyId, estimate.factClaims);
       if (metered.ok === false) return reply.status(metered.statusCode).send(metered.body);
 
       const job = store.startJob(estimate, {
@@ -472,7 +463,7 @@ export async function fullScanRoutes(fastify: FastifyInstance): Promise<void> {
       // Counted here, once per job, when it is admitted, whatever its outcome: the
       // server.ts onResponse hook counts only /scan and /scan/upload. Settling only
       // served work needs the allowance reserved at admission, which is not built yet.
-      if (quoted) getUsageMeter().increment(keyId);
+      getUsageMeter().increment(keyId);
       store.enqueue(job, (queued) => runFullScanJob(store, queued));
       return reply.status(202).send(accepted({ jobId: job.jobId, estimateId, units: job.charged, factClaims: job.factClaims }));
     },

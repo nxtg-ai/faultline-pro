@@ -73,6 +73,13 @@ vi.mock('../providers/registry.js', () => ({
 
 import { batchScan, guaranteeClaimPerSentence } from '../cli/scan.js';
 
+/**
+ * An extraction that returns one fact claim holding the whole text. An empty
+ * extraction of a text with a sentence to check is now a failed extraction
+ * (no_fact_claims, ruling Dx3 979a827f), so tests about other behaviour extract this.
+ */
+const claimHoldingText = async (text: string) => [{ id: 'c1', text, type: 'fact' as const, importance: 3 }];
+
 // One source per verdict: the scan reports a sourceless definite verdict as unverified.
 function vr(status: VerificationResult['status'], claimId: string): VerificationResult {
   return { claimId, status, explanation: `test:${status}`, sources: [{ title: 'S', uri: `https://s.example/${claimId}` }] };
@@ -272,7 +279,7 @@ describe('batchScan — glob field in result (HN10–HN11)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'hn10-'));
     try {
       writeFileSync(join(dir, 'article.txt'), 'AI systems produce useful output results now.');
-      mockExtractClaims.mockResolvedValue([]);
+      mockExtractClaims.mockImplementation(claimHoldingText);
       mockVerifyClaim.mockResolvedValue(vr('supported', 'c1'));
       const r = await batchScan(dir, 'mock', undefined, '*.txt');
       // With `false` mutant: r.glob = false; `true`: r.glob = true; `&&null`: r.glob = null.
@@ -287,7 +294,7 @@ describe('batchScan — glob field in result (HN10–HN11)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'hn11-'));
     try {
       writeFileSync(join(dir, 'doc.txt'), 'AI systems produce useful output results now.');
-      mockExtractClaims.mockResolvedValue([]);
+      mockExtractClaims.mockImplementation(claimHoldingText);
       mockVerifyClaim.mockResolvedValue(vr('supported', 'c1'));
       const r = await batchScan(dir, 'mock');
       // `globPattern || null` with undefined → null.
@@ -306,7 +313,7 @@ describe('batchScan — collectFiles ArrayDeclaration (HN12)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'hn12-'));
     try {
       writeFileSync(join(dir, 'valid.txt'), 'AI systems produce useful output results now.');
-      mockExtractClaims.mockResolvedValue([]);
+      mockExtractClaims.mockImplementation(claimHoldingText);
       mockVerifyClaim.mockResolvedValue(vr('supported', 'c1'));
       const r = await batchScan(dir, 'mock');
       // With `["Stryker was here!"]` ArrayDeclaration: a phantom path is added to files[].

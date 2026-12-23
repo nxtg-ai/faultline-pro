@@ -3,6 +3,7 @@ import { appendFileSync, existsSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { ApiErrorReason, Claim, VerificationResult } from '@nxtg/faultline/types.js';
+import { RECHECK_REFUSALS, recheckRefusalText } from '@nxtg/faultline/lib/recheck-allowance.js';
 import {
   partitionForFullScan,
   unitAccounting,
@@ -99,12 +100,16 @@ export type TerminalStatus = 'done' | 'stopped' | 'failed';
  * (the job waited in the queue and its metered key was disabled, expired or
  * deleted before it started), and 'ledger_unavailable' (the claim's usage row
  * could not be written, so its verdict was never recorded or shown, and the job
- * started no further claim).
+ * started no further claim), and 'recheck_limit_reached' / 'recheck_not_recorded'
+ * (a coverage re-check the key's free re-check allowance refused: not checked,
+ * no provider call; lib/recheck-allowance.ts).
  */
-export type UnservedReason = ApiErrorReason | 'no_sourced_verdict' | 'not_attempted' | typeof PROVIDER_BUDGET_EXHAUSTED | 'key_revoked' | 'ledger_unavailable';
+export type UnservedReason = ApiErrorReason | 'no_sourced_verdict' | 'not_attempted' | typeof PROVIDER_BUDGET_EXHAUSTED | 'key_revoked' | 'ledger_unavailable'
+  | 'recheck_limit_reached' | 'recheck_not_recorded';
 export const UNSERVED_REASONS: readonly UnservedReason[] = [
   'rate_limited', 'provider_out_of_credits', 'provider_unavailable', 'timeout', 'provider_error', 'provider_unparseable', 'output_truncated',
   'no_sourced_verdict', 'not_attempted', PROVIDER_BUDGET_EXHAUSTED, 'key_revoked', 'ledger_unavailable',
+  'recheck_limit_reached', 'recheck_not_recorded',
 ];
 
 export interface UnservedClaim {
@@ -362,6 +367,8 @@ function claimProgress(job: FullScanJob): ClaimProgress[] {
       return { claimId, status: 'unserved', reason: job.ledgerUnavailable === true ? 'ledger_unavailable' : 'not_attempted' };
     }
     if (verdict.apiError === true) return { claimId, status: 'unserved', reason: reasonOf(verdict), verdict };
+    // A re-check the key's allowance refused was never checked: it says why.
+    if (verdict.recheckNotChecked !== undefined) return { claimId, status: 'unserved', reason: verdict.recheckNotChecked, verdict };
     if (!isBillableVerdict(verdict)) return { claimId, status: 'unserved', reason: 'no_sourced_verdict', verdict };
     return { claimId, status: 'served', verdict };
   });
@@ -371,7 +378,8 @@ const unservedOf = (progress: ClaimProgress[]): UnservedClaim[] =>
   progress.flatMap((p) => (p.status === 'unserved' && p.reason ? [{ claimId: p.claimId, reason: p.reason }] : []));
 
 const ranAndFailed = (unserved: UnservedClaim[]): number =>
-  unserved.filter((u) => u.reason !== 'not_attempted' && u.reason !== 'no_sourced_verdict').length;
+  unserved.filter((u) => u.reason !== 'not_attempted' && u.reason !== 'no_sourced_verdict'
+    && u.reason !== 'recheck_limit_reached' && u.reason !== 'recheck_not_recorded').length;
 
 /** The GET view of a job held in memory. */
 export function describeJob(job: FullScanJob): FullScanJobView {
@@ -754,7 +762,13 @@ class FullScanJobStore {
     // string uri included) is stored as an unserved provider error (refunded), never as given.
     // Only a well-formed verdict then has unopenable sources dropped, and a definite verdict
     // left with none is stored as unverified.
-    const guarded = abstainWithoutSource(guardVerdict(verdict, job.factIds[index] ?? verdict?.claimId ?? ''));
+    const claimId = job.factIds[index] ?? verdict?.claimId ?? '';
+    // A re-check the key's allowance refused is not a verdict (status skipped, no provider
+    // call): it is stored as the engine's fixed refusal, rebuilt from its reason alone.
+    const refused = verdict?.coverageRecheck === true ? verdict.recheckNotChecked : undefined;
+    const guarded = refused !== undefined && (RECHECK_REFUSALS as readonly string[]).includes(refused)
+      ? { claimId, status: 'skipped' as const, explanation: recheckRefusalText(refused), sources: [], coverageRecheck: true, recheckNotChecked: refused }
+      : abstainWithoutSource(guardVerdict(verdict, claimId));
     // Recorded before it is stored: a verdict whose usage row cannot be written is never shown.
     try {
       job.onVerdict?.(job, index, guarded);

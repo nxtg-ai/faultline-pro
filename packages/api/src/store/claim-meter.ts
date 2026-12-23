@@ -71,6 +71,16 @@ import {
  * reserved, and its rows carry that customer even if the key is rebound,
  * cleared or deleted before they are committed.
  *
+ * RE-CHECKS. A coverage re-check is never billed, so a
+ * metered key's free re-checks are bounded: at most its claim cap in a UTC month
+ * (`takeRecheck`). Each re-check is written as one `{"kind":"recheck",...}` line
+ * BEFORE its provider call, in the same synchronous step that checks and counts
+ * it, so a restart reads the count back and concurrent scans cannot pass the
+ * bound together. A re-check line has no seq and no frame: it is never a usage
+ * row, never in the usage-record pages or totals, and a binary that does not know
+ * it skips it like a probe row. When the line cannot be written the re-check is
+ * not run (`recheck_not_recorded`).
+ *
  * No claim text, evidence or key material is ever written.
  */
 
@@ -388,6 +398,8 @@ function parseRow(value: Record<string, unknown>): UsageRecord | null {
 interface LedgerRead {
   ledgerId: string | null;
   rows: UsageRecord[];
+  /** One entry per re-check line: the period and the key it counts against. */
+  rechecks: Array<{ period: string; keyId: string }>;
 }
 
 /**
@@ -433,8 +445,13 @@ function readLedger(path: string): LedgerRead {
   let lastSeq = 0;
   const taken = new Set<string>();
   const rows: UsageRecord[] = [];
+  const rechecks: Array<{ period: string; keyId: string }> = [];
   for (const v of values) {
     if (!counts(v.frame)) continue;
+    if (v.kind === 'recheck') {
+      if (isString(v.period) && isString(v.keyId)) rechecks.push({ period: v.period, keyId: v.keyId });
+      continue;
+    }
     if (v.kind === 'header') {
       if (ledgerId === null && isString(v.ledgerId)) ledgerId = v.ledgerId;
       continue;
@@ -445,7 +462,7 @@ function readLedger(path: string): LedgerRead {
     lastSeq = row.seq;
     rows.push(row);
   }
-  return { ledgerId, rows };
+  return { ledgerId, rows, rechecks };
 }
 
 /** Log a count of refused claims. Never the ids themselves. */
@@ -459,6 +476,8 @@ export class ClaimMeter {
   /** Usage identifiers per (keyId, scanId), for voids. */
   private usageByScan = new Map<string, string[]>();
   private usage = new Map<string, ClaimUsage>();
+  /** Free coverage re-checks taken, per (period, keyId). */
+  private rechecks = new Map<string, number>();
   private reserved = new Map<string, number>();
   private ledgerId: string | null = null;
   private lastSeq = 0;
@@ -482,6 +501,10 @@ export class ClaimMeter {
     const read = readLedger(claimMeterLedgerPath());
     this.ledgerId = read.ledgerId;
     for (const row of read.rows) this.index(row);
+    for (const r of read.rechecks) {
+      const key = usageKey(r.period, r.keyId);
+      this.rechecks.set(key, (this.rechecks.get(key) ?? 0) + 1);
+    }
     this.repairBootTail();
   }
 
@@ -686,6 +709,32 @@ export class ClaimMeter {
     }
     this.reserved.set(keyId, reserved + want);
     return { ok: true, reservation: new ClaimReservation(this, keyId, want, stripeCustomerId) };
+  }
+
+  /** A key's free coverage re-checks taken in a period. */
+  rechecksUsedFor(keyId: string, period: string = currentMonth()): number {
+    this.ensureHydrated();
+    return this.rechecks.get(usageKey(period, keyId)) ?? 0;
+  }
+
+  /**
+   * Take one free coverage re-check for `keyId`, at most `bound` in the current
+   * period. Synchronous on purpose: the check, the durable line and the count are
+   * one step, done before the re-check's provider call, so concurrent scans cannot
+   * pass the bound together and a restart reads the count back. `true` lets the
+   * re-check run; `recheck_limit_reached` when the period's bound is used;
+   * `recheck_not_recorded` when the line cannot be written (it is then not run).
+   */
+  takeRecheck(keyId: string, bound: number, now: Date = new Date()): true | 'recheck_limit_reached' | 'recheck_not_recorded' {
+    this.ensureHydrated();
+    const period = currentMonth(now);
+    const key = usageKey(period, keyId);
+    const taken = this.rechecks.get(key) ?? 0;
+    if (taken >= bound) return 'recheck_limit_reached';
+    if (!this.ledgerWritable()) return 'recheck_not_recorded';
+    if (!this.writeLines([JSON.stringify({ kind: 'recheck', ts: now.toISOString(), period, keyId })])) return 'recheck_not_recorded';
+    this.rechecks.set(key, taken + 1);
+    return true;
   }
 
   /** Give back held claims (called by ClaimReservation). */

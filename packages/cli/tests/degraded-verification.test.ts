@@ -48,6 +48,14 @@ function makeClaims(n: number) {
   }));
 }
 
+/**
+ * The scanned text: the claims' own sentences, so the per-sentence guarantee
+ * adds no coverage re-check and only the mocked verdicts above are verified.
+ */
+function textOf(claims: Array<{ text: string }>): string {
+  return claims.map((c) => c.text).join(' ');
+}
+
 describe('scan — degraded verification signal', () => {
   beforeEach(() => vi.clearAllMocks());
 
@@ -57,7 +65,7 @@ describe('scan — degraded verification signal', () => {
       .mockResolvedValueOnce(vr('unverified', 'c1', true))   // quota 429 swallowed to unverified
       .mockResolvedValueOnce(vr('supported', 'c2'))
       .mockResolvedValueOnce(vr('unverified', 'c3', true));  // 429 again
-    const r = await scan('Quota-exhausted scan.', 'mock');
+    const r = await scan(textOf(makeClaims(3)), 'mock');
     expect(r.degraded).toBe(true);
     expect(r.verificationErrors).toBe(2);
   });
@@ -67,7 +75,7 @@ describe('scan — degraded verification signal', () => {
     mockVerifyClaim
       .mockResolvedValueOnce(vr('supported', 'c1'))
       .mockResolvedValueOnce(vr('unverified', 'c2'));        // a REAL 'unverified' verdict, not an error
-    const r = await scan('Healthy scan.', 'mock');
+    const r = await scan(textOf(makeClaims(2)), 'mock');
     expect(r.degraded).toBe(false);
     expect(r.verificationErrors).toBe(0);
   });
@@ -79,7 +87,7 @@ describe('scan — degraded verification signal', () => {
     mockVerifyClaim
       .mockResolvedValueOnce(vr('unverified', 'c1'))         // genuinely no support found
       .mockResolvedValueOnce(vr('unverified', 'c2', true));  // never checked (429)
-    const r = await scan('Mixed unverified scan.', 'mock');
+    const r = await scan(textOf(makeClaims(2)), 'mock');
     expect(r.verificationErrors).toBe(1);
     expect(r.degraded).toBe(true);
   });

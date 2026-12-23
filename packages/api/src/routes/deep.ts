@@ -13,6 +13,7 @@ import { fireWebhookEvent } from '../store/webhooks.js';
 import { issueScanId } from '../lib/scan-access.js';
 import { withBilling } from '../lib/billing.js';
 import { getCircuitBreaker } from '../store/circuit-breaker.js';
+import { isFactlessInput, sendExtractionFailed } from '../lib/extraction-failure.js';
 import type { Provider } from '../store/circuit-breaker.js';
 import { getScanCache } from '../store/cache.js';
 import { cacheCaller, requestOwner } from '../lib/cache-caller.js';
@@ -116,6 +117,9 @@ export async function deepRoutes(fastify: FastifyInstance): Promise<void> {
         } catch (err) {
           // Not a provider failure: no failover. No usage row, no result (503 ledger_unavailable).
           if (isClaimLedgerUnavailable(err)) throw err;
+          // A factless input is the input's property, not the provider's: answered once
+          // (422 no_fact_claims), no breaker failure, no other provider tried.
+          if (isFactlessInput(err)) return sendExtractionFailed(reply, err);
           cb.recordFailure(p);
           lastError = err instanceof Error ? err.message : String(err);
         }
