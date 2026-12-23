@@ -10,7 +10,7 @@
  * sanitizer and the deterministic claim text.
  */
 import type { CitationRef, Claim } from '../types.js';
-import { withoutUrls } from './claim-context.js';
+import { withoutAddresses } from './claim-context.js';
 
 /** Longest value kept for one citation field; `raw` gets more room for a whole reference. */
 const MAX_FIELD_CHARS = 500;
@@ -154,35 +154,119 @@ function plainWords(text: string): string {
   return text.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 }
 
-/** The distinct words of an author field that name someone: 3 or more letters, "et al", "and" and "others" left out. */
-function authorWords(authors: string): string[] {
-  return plainWords(authors).split(' ').filter((w) => w.length >= 3 && !/^\d+$/.test(w) && !['and', 'others', 'etal'].includes(w));
+/** Letters and digits as written (case kept), accents folded, single spaces; a letter standing alone (an initial) is left out. */
+function nameWords(text: string): string {
+  return text.normalize('NFKD').replace(/\p{M}/gu, '').replace(/['’](?=\p{L})/gu, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
+    .split(' ').filter((w) => !/^\p{L}$/u.test(w)).join(' ');
+}
+
+const ET_AL = /[\s,]*\bet\s*al\b\.?/i;
+
+/**
+ * `authors` with only the names and initials the text gives, or undefined when it
+ * gives none. Each name must be in the text as written: its words next to each
+ * other, with their capital letters (or in all capitals), so "The New York Times"
+ * is not found in "The new tariff". An initial must stand in the text as a letter
+ * of its own. "et al." stays only when the text says it. When every part is in the
+ * text the string is returned as it is.
+ */
+function groundedAuthors(authors: string, text: string): string | undefined {
+  const held = ` ${nameWords(text)} `;
+  const initials = new Set(text.normalize('NFKD').match(/(?<!\p{L})\p{Lu}(?![\p{L}\p{M}'’])/gu) ?? []);
+  const holdsName = (name: string): boolean => held.includes(` ${name} `) || held.includes(` ${name.toUpperCase()} `);
+  const givesEtAl = ET_AL.test(text);
+  const saysEtAl = ET_AL.test(authors);
+  let whole = !saysEtAl || givesEtAl;
+  const kept: string[] = [];
+  let lastKept = false;
+  for (const part of authors.replace(ET_AL, '').split(/\s*(?:[,;&]|\band\b)\s*/i).map((p) => p.trim()).filter((p) => p !== '')) {
+    const name = nameWords(part);
+    const letters = part.normalize('NFKD').match(/(?<!\p{L})\p{Lu}(?![\p{L}\p{M}'’])/gu) ?? [];
+    const initialsHeld = letters.every((l) => initials.has(l));
+    if (name === '') {
+      // Initials alone ("Okafor, N."): they belong to the name before them.
+      if (lastKept && initialsHeld && letters.length > 0) kept[kept.length - 1] += `, ${part}`;
+      else whole = false;
+      continue;
+    }
+    lastKept = holdsName(name);
+    if (lastKept) kept.push(initialsHeld ? part : name);
+    if (!lastKept || !initialsHeld) whole = false;
+  }
+  if (kept.length === 0) return undefined;
+  if (whole) return authors;
+  return `${kept.join(', ')}${saysEtAl && givesEtAl ? ' et al.' : ''}`;
+}
+
+/** The furthest apart, in characters of plain text, a title, its authors and its year may stand and still be one reference. */
+const SAME_REFERENCE_CHARS = 200;
+
+/** Every place `needle` stands in ` ${words} ` as whole words: [start, end]. */
+function places(words: string, needle: string): Array<[number, number]> {
+  const out: Array<[number, number]> = [];
+  if (needle === '') return out;
+  const text = ` ${words} `;
+  for (let at = text.indexOf(` ${needle} `); at >= 0; at = text.indexOf(` ${needle} `, at + 1)) out.push([at, at + needle.length]);
+  return out;
+}
+
+/** True when some place of `a` and some place of `b` are within SAME_REFERENCE_CHARS. */
+function together(a: Array<[number, number]>, b: Array<[number, number]>): boolean {
+  return a.some(([s1, e1]) => b.some(([s2, e2]) => Math.max(s1 - e2, s2 - e1) <= SAME_REFERENCE_CHARS));
+}
+
+const escapeRegExp = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** True when `text` marks `title` as a title: in quotation marks or emphasis, or as a whole link text that reads as a name. */
+function isMarkedTitle(title: string, text: string): boolean {
+  const words = title.match(/[\p{L}\p{N}]+/gu) ?? [];
+  if (words.length === 0) return false;
+  const body = words.map(escapeRegExp).join('[^\\p{L}\\p{N}]+');
+  if (new RegExp(`["“„«‘*_《「『]\\s*${body}[^\\p{L}\\p{N}]*["”“»’*_》」』]`, 'iu').test(text)) return true;
+  const named = words.every((w) => !/^\p{Ll}/u.test(w) || w.length <= 4);
+  return named && new RegExp(`\\[[^\\p{L}\\p{N}\\]]*${body}[^\\p{L}\\p{N}]*\\]\\(`, 'iu').test(text);
 }
 
 /**
  * The citation with only the fields the input really gives, or undefined when
- * what is left names no work (sanitizeCitation's own rule). Addresses are taken
- * out of the input first (withoutUrls), so a title or a year read from a link's
- * address is not the writer's citation. A field is kept when:
- * - title: its words appear in the input in the same order, next to each other;
- * - year: it is four digits (with an optional letter, "2021a") and is in the input as a word;
- * - authors: at least one of their names is in the input;
+ * what is left names no work. Addresses are taken out of the input first
+ * (withoutAddresses), so a title or a year read from a link's address is not the
+ * writer's citation. A field is kept when:
+ * - title: its words appear in the input in the same order, next to each other.
+ *   A title with no author, year or DOI beside it must also be marked as one
+ *   (isMarkedTitle): the words of an ordinary link or sentence are not a work;
+ * - authors: name by name (groundedAuthors), and near the title when there is one;
+ * - year: four digits (with an optional letter, "2021a"), in the input near the title or an author;
+ * - venue: its words appear in the input;
  * - doi: it is written anywhere in the input, addresses included (a DOI is often given as a link).
  * A model may otherwise turn a linked source into a work with a title from the
  * address and an invented year, which is then judged false although the writer
  * cited no such work (2026-12-15, scan-161adf29).
  */
 export function groundCitation(citation: CitationRef, input: string): CitationRef | undefined {
-  const words = ` ${plainWords(withoutUrls(input))} `;
-  const holds = (value: string): boolean => value !== '' && words.includes(` ${value} `);
+  const text = withoutAddresses(input);
+  const words = plainWords(text);
+  const at = (value: string): Array<[number, number]> => places(words, plainWords(value));
   const out: CitationRef = { ...citation };
-  if (out.title !== undefined && !holds(plainWords(out.title))) delete out.title;
-  if (out.year !== undefined && !(/^\d{4}[a-z]?$/i.test(out.year.trim()) && holds(plainWords(out.year)))) delete out.year;
-  if (out.authors !== undefined && !authorWords(out.authors).some(holds)) delete out.authors;
+  const titleAt = out.title === undefined ? [] : at(out.title);
+  if (titleAt.length === 0) delete out.title;
+
+  const authors = out.authors === undefined ? undefined : groundedAuthors(out.authors, text);
+  const authorsAt = authors === undefined ? [] : authors.replace(ET_AL, '').split(/\s*(?:[,;&]|\band\b)\s*/i).flatMap((name) => (nameWords(name) === '' ? [] : at(name)));
+  if (authors === undefined || (titleAt.length > 0 && !together(titleAt, authorsAt))) delete out.authors;
+  else out.authors = authors;
+
+  if (out.year !== undefined) {
+    const year = out.year.trim();
+    const anchors = [...titleAt, ...(out.authors ? authorsAt : [])];
+    if (!/^\d{4}[a-z]?$/i.test(year) || !together(at(year), anchors)) delete out.year;
+  }
+  if (out.venue !== undefined && at(out.venue).length === 0) delete out.venue;
   if (out.doi !== undefined && !input.toLowerCase().includes(out.doi) && !decodePercent(input).toLowerCase().includes(out.doi)) delete out.doi;
   // raw decides which sentences count as parts of the reference (citationSpans), so an invented one is dropped too.
-  if (out.raw !== undefined && !holds(plainWords(withoutUrls(out.raw)))) delete out.raw;
-  return out.title || out.doi || (out.authors && out.year) ? out : undefined;
+  if (out.raw !== undefined && at(withoutAddresses(out.raw)).length === 0) delete out.raw;
+  if (out.doi || (out.authors && out.year)) return out;
+  return out.title && (out.authors || out.year || isMarkedTitle(out.title, text) || isMarkedTitle(out.title, input)) ? out : undefined;
 }
 
 /**

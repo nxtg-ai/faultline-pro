@@ -100,11 +100,11 @@ describe('the context call (gemini)', () => {
 
 describe('reference words and first-person words (code, not the model)', () => {
   it('the fixed reference list, matched as whole words in any case', () => {
-    expect(REFERENCE_WORDS).toEqual(['their', 'its', 'it', 'they', 'them', 'this', 'these', 'those', 'that same day', 'the same day', 'the survey', 'the paper', 'the study', 'the report', 'I', 'we', 'our', 'ours', 'us', 'my', 'me']);
+    expect(REFERENCE_WORDS).toEqual(['their', 'its', 'it', 'they', 'them', 'this', 'these', 'those', 'he', 'him', 'his', 'she', 'her', 'hers', 'that same day', 'the same day', 'the survey', 'the paper', 'the study', 'the report', 'I', 'we', 'our', 'ours', 'us', 'my', 'me']);
     for (const t of ['Their spend rose.', 'It rose 5%.', 'Sales fell THAT  SAME DAY.', 'The Survey found 40%.', 'I founded the firm.', 'Revenue at ours grew.', 'It\'s up 3%.']) {
       expect(hasReferenceWord(t)).toBe(true);
     }
-    for (const t of ['The harbour bridge opened in 1932.', 'Item counts rose.', 'Theirs is a myth.', 'Mean usage fell.', 'Meteor showers peak in August.', 'A surveyor found 40%.']) {
+    for (const t of ['The harbour bridge opened in 1932.', 'Item counts rose.', 'Theirs is a myth.', 'Sheds were rebuilt.', 'Hershey sold bars.', 'Mean usage fell.', 'Meteor showers peak in August.', 'A surveyor found 40%.']) {
       expect(hasReferenceWord(t)).toBe(false);
     }
   });

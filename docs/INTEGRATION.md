@@ -612,7 +612,7 @@ An empty `sources` list means the second retriever found nothing. OpenAI's terms
 | `speaker_own_account` | Nothing independent confirms that sentence: it stands on the speaker's word. `url` is set when a page carrying the same text was found. |
 | `copy_set_aside` | A source was a copy of the text under check and did not count. `url` is that copy. |
 | `no_source_found` | The search gave no source that could count. |
-| `subject_not_named_in_sources` | Sources were found, but none names who or what the claim is about. Read such a verdict with care. |
+| `subject_not_named_in_sources` | Sources were read, but none names who or what the claim is about. Read such a verdict with care. Never given when a source came without page text. |
 | `independent_source` | The verdict rests on at least one source that is not a copy of the text. |
 
 The labels come from facts the engine already has. They never change `status`, and they are absent on a claim that was not checked. The MCP tool returns the same field.

@@ -258,6 +258,61 @@ function isSentenceBoundary(lastWord: string, punct: string, next: string): bool
  * "Yes.", "Thank you." and "Table 2." are not.
  */
 export function splitSentences(text: string): string[] {
+  const blocks = blocksOf(text);
+  return blocks.flatMap((block) => sentencesOfBlock(block).filter((s) => blocks.length === 1 || !isHeading(s)));
+}
+
+/** A list item's mark at the start of a line: "- ", "* ", "• ", "1. ", "2) ". */
+const LIST_MARK = /^[ \t]*(?:[-*+•‣◦▪–—]|\d{1,3}[.)])[ \t]+/;
+/** A markdown heading line. */
+const HEADING_MARK = /^[ \t]*#{1,6}[ \t]+/;
+
+/**
+ * The text's blocks, each an exact slice of it: a blank line, a list item and a
+ * markdown heading each start a new one, so a heading, a link in a list or a line
+ * with no full stop is never joined to the sentence after it. A block starts after
+ * its own mark. Any other line break is inside a sentence (hard-wrapped text).
+ */
+function blocksOf(text: string): string[] {
+  const blocks: string[] = [];
+  let start = 0;
+  let at = 0;
+  const close = (end: number): void => {
+    if (text.slice(start, end).trim() !== '') blocks.push(text.slice(start, end));
+  };
+  let afterHeading = false;
+  for (const line of text.split(/(?<=\n)/)) {
+    const mark = LIST_MARK.exec(line) ?? HEADING_MARK.exec(line);
+    const blank = line.trim() === '';
+    if (mark || blank || afterHeading) {
+      close(at);
+      start = at + (mark?.[0].length ?? 0);
+    }
+    afterHeading = HEADING_MARK.test(line);
+    at += line.length;
+  }
+  close(text.length);
+  return blocks;
+}
+
+/** A verb form that makes an unpunctuated line a statement. */
+const STATES = /\b(?:is|are|was|were|has|have|had|will|can|could|did|does|says?|said|shows?|found|made|built|rose|fell|grew|became|led|won|sold|\p{L}{2,}ed)\b(?=.*\p{L})/iu;
+
+/**
+ * True when a sentence of a text with several blocks is a heading or a topic
+ * label, not a statement: one line, no closing punctuation, at most 12 words, no figure other than a
+ * year, and no verb that states something ("Key findings from the survey",
+ * "Supply chain visibility", "Outlook 2026"). "Revenue grew 40%" and "Founded by
+ * two engineers" are statements.
+ */
+function isHeading(sentence: string): boolean {
+  if (/[.!?;…"”'’)\]]$/.test(sentence) || /[\r\n]/.test(sentence) || /[$€£¥%]/.test(sentence)) return false;
+  const words = sentence.split(/\s+/);
+  if (words.length > 12 || STATES.test(sentence)) return false;
+  return !(sentence.match(/\d[\d.,]*/g) ?? []).some((n) => !/^(?:1[5-9]|20)\d\d$/.test(n.replace(/[.,]$/, '')));
+}
+
+function sentencesOfBlock(text: string): string[] {
   const sentences: string[] = [];
   const boundary = /(?<![.!?])([.!?]+)(["'\)\]\u201d\u2019]*)\s+(["'\(\[\u201c\u2018]*)(\S?)/g;
   let start = 0;
@@ -293,15 +348,19 @@ const TITLE_SMALL_WORDS: ReadonlySet<string> = new Set(['a', 'an', 'the', 'of', 
  * around them, and link text that reads as a name (no closing punctuation, every
  * word capitalised, a number, or a small title word): "[Zip Enterprise AI
  * Index](https://...)". A linked statement ("[Revenue grew 40% in 2025](https://...)")
- * has a lower-case word and is still checked.
+ * has a lower-case word, and a headline with a figure in it is a statement too, so
+ * both are still checked.
  */
 export function isSourceLabel(sentence: string): boolean {
   if (!holdsOwnLink(sentence)) return false;
   const around = sentence.replace(/\[[^\]\n]*\]\(\s*[^)\s]+[^)\n]*\)/g, ' ').replace(/(?:https?:\/\/|www\.)[^\s<>()]+/gi, ' ');
-  if (!/^(?:\s|[^\p{L}\p{N}]|\b(?:sources?|references?|links?|see|via|read more|and)\b)*$/iu.test(around)) return false;
+  // Taken out, then tested: one pattern for "only these words and punctuation" backtracks without end on a list of links.
+  if (/[\p{L}\p{N}]/u.test(around.replace(/(?<![\p{L}\p{N}])(?:sources?|references?|links?|see|via|read\s+more|and)(?![\p{L}\p{N}])/giu, ' '))) return false;
   return [...sentence.matchAll(/\[([^\]\n]*)\]\(/g)].every(([, label]) => {
     const name = (label ?? '').replace(/[*_`]/g, '').trim();
     if (/[.!?]$/.test(name)) return false;
+    // A figure other than a year is a statement in headline style ("Apple Acquires Beats for $9 Billion").
+    if (/[$€£¥%]/.test(name) || (name.match(/\d[\d.,]*/g) ?? []).some((n) => !/^(?:1[5-9]|20)\d\d$/.test(n))) return false;
     return name.split(/\s+/).every((w) => !/^\p{Ll}/u.test(w.replace(/^[^\p{L}\p{N}]+/u, '')) || TITLE_SMALL_WORDS.has(w.toLowerCase()));
   });
 }
@@ -755,7 +814,7 @@ async function claimsOfText(input: string, provider: Pick<LLMProvider, 'extractC
   // AI-tool leftovers (citation codes, invisible characters) are not the writer's words: no model and no sentence sees them.
   const text = stripAiMarkup(input);
   const extracted = await provider.extractClaims(text);
-  const covered = guaranteeFactCoverage(text, groundClaims(text, extracted));
+  const covered = guaranteeFactCoverage(text, groundClaims(text, extracted, splitSentences(text)));
   return markSourceSentences(text, markFirstPersonSources(text, markOwnLinks(text, await addClaimContext(text, covered, provider))));
 }
 
@@ -785,6 +844,11 @@ export function markSourceSentences(text: string, claims: Claim[]): Claim[] {
     }));
     return { ...claim, sourceSentences };
   });
+}
+
+/** The per-claim callback, given each claim as callers may see it (publicClaims): a stream sends that object as it is. */
+function publicCallback(callback: ScanClaimCallback | undefined): ScanClaimCallback | undefined {
+  return callback && ((claim, ...rest) => callback(publicClaims([claim])[0]!, ...rest));
 }
 
 /**
@@ -856,7 +920,7 @@ export async function scan(
   const verifyCap = resolveVerifyCap(options?.verifyCap);
   const rankedEligible = rankEligibleClaims(claims);
   const toVerify = rankedEligible.slice(0, verifyCap);
-  const { verifications } = await runVerification(toVerify, verifier, { onProgress, onClaimVerified, evidence: options?.evidence, independentEvidence: options?.independentEvidence, doi: options?.doi });
+  const { verifications } = await runVerification(toVerify, verifier, { onProgress, onClaimVerified: publicCallback(onClaimVerified), evidence: options?.evidence, independentEvidence: options?.independentEvidence, doi: options?.doi });
 
   onProgress?.('Generating report...');
   const overallRisk = calculateRisk(verifications);
@@ -948,7 +1012,7 @@ async function runFullVerification(
   const partition = partitionForFullScan(claims);
   const run = await runVerification(partition.facts, verifier, {
     onProgress: context.onProgress,
-    onClaimVerified: context.onClaim,
+    onClaimVerified: publicCallback(context.onClaim),
     signal: context.signal,
     concurrency: context.concurrency,
     flagExhaustedRetries: true,

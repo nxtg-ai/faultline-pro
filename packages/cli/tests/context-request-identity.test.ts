@@ -192,11 +192,12 @@ describe('a whole scan: extraction is main\'s; the context call runs only for re
     }
   });
 
-  it('claims with no reference word: the extraction, search and judge requests are main\'s, and no context call is made', async () => {
+  it('claims with no reference word: the extraction, search and judge requests are main\'s; a subject that is only a common noun is asked about once, and no answer changes nothing', async () => {
     const c = scanFixture.cases[0];
     const got = await capture.captureScanRequests(engine, c.text, c.extractionReply);
     expect(got.extraction).toEqual(c.extraction);
-    expect(got.context).toEqual([]);
+    expect(got.context).toHaveLength(1);
+    expect(promptOf(got.context[0])).toContain('The harbour bridge opened to traffic in 1932');
     expect(got.search).toEqual(c.search);
     expect(got.judge).toEqual(c.judge);
     // The extraction request asks for no context at all.

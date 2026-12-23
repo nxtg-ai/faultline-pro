@@ -29,6 +29,7 @@ export type ContextField = (typeof CONTEXT_FIELDS)[number];
  */
 export const REFERENCE_WORDS = [
   'their', 'its', 'it', 'they', 'them', 'this', 'these', 'those',
+  'he', 'him', 'his', 'she', 'her', 'hers',
   'that same day', 'the same day', 'the survey', 'the paper', 'the study', 'the report',
   'I', 'we', 'our', 'ours', 'us', 'my', 'me',
 ] as const;
@@ -56,7 +57,7 @@ export function hasReferenceWord(text: string): boolean {
 
 /** A count or share as it can open a claim: digits with %, a spelled number, a fraction, or a quantity word. */
 const NUMBER_WORD = '(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)';
-const SHARE = `(?:\\d[\\d.,]*\\s*(?:%|percent\\b|per\\s+cent\\b)|${NUMBER_WORD}(?:[-\\s]${NUMBER_WORD})?\\s+(?:percent|per\\s+cent)\\b|(?:one|two|three|four|a)[-\\s](?:half|thirds?|quarters?|fifths?|tenths?)\\b|half\\b|(?:a\\s+)?(?:majority|minority|third|quarter|fifth)\\b|most\\b|many\\b|few\\b|some\\b|several\\b|others\\b|none\\b)`;
+const SHARE = `(?:\\d[\\d.,]*\\s*(?:%|percent\\b|per\\s+cent\\b)|${NUMBER_WORD}(?:[-\\s]${NUMBER_WORD})?\\s+(?:percent|per\\s+cent)\\b|(?:one|two|three|four|a)[-\\s](?:half|thirds?|quarters?|fifths?|tenths?)\\b|half\\b|(?:${NUMBER_WORD}|\\d{1,3})\\s+(?:in|out\\s+of)\\s+(?:every\\s+)?(?:${NUMBER_WORD}|\\d{1,3})\\b|(?:a\\s+)?(?:majority|minority|third|quarter|fifth)\\b|most\\b|many\\b|few\\b|some\\b|several\\b|others\\b|none\\b)`;
 const HEDGE = '(?:(?:about|around|roughly|nearly|almost|just|only|over|under|some|an?\\s+estimated|approximately|more\\s+than|less\\s+than|fewer\\s+than|at\\s+least|up\\s+to|another|a\\s+further|the\\s+remaining)\\s+)*';
 
 /** The kinds of people or bodies a survey counts. "64% of organizations" is about the ones that were asked, not all. */
@@ -75,12 +76,27 @@ const SHARE_WITHOUT_GROUP = new RegExp(`(?:^|[.;:,]\\s+|\\b(?:that|and|but|while
 /** The people or bodies a study asked, named only by that role: "the surveyed firms", "respondents", "the researchers". */
 const STUDY_ROLE = new RegExp(`(?<![\\p{L}\\p{N}_])(?:(?:surveyed|responding|participating|polled|sampled|interviewed)\\s+\\p{L}+|${SURVEYED_GROUP}\\s+(?:surveyed|polled|interviewed)|respondents?|participants?|interviewees?|the\\s+(?:same\\s+)?(?:researchers|authors|analysts|company|companies|firm|firms|group|team|agency|bank|university|poll|index|analysis|data|figures?|findings|results))(?![\\p{L}\\p{N}_])`, 'iu');
 
+/** Verbs a sentence can open with when its subject is left out ("Opened in 1937, spanning 2.7 km.", "Stands 330 metres tall."). */
+const OPENING_VERB = '(?:is|are|was|were|has|have|had|will|can|could|did|does|stands?|sits?|lies|runs?|covers?|spans?|holds?|includes?|contains?|employs?|serves?|weighs?|measures?|costs?|opens?|remains?|rose|fell|grew|became|began|won|sold|led|made|built|born|found|held|known|written|set|cut|paid|spent|\\p{L}{2,}ed)';
+const SUBJECT_LEFT_OUT = new RegExp(`^[\\s"'\u201c\u2018*_-]*(?:(?:now|then|later|also|first|originally|currently|today|still)\\s+)?${OPENING_VERB}\\s+(?:(?:about|around|nearly|almost|over|more|less|only|just|roughly|approximately)\\b|\\d|(?:in|on|at|by|to|from|with|as|for|of|under|over|into|across|between|the|a|an|not|also|its|his|her|their)\\b|\\p{L}+ed\\b|\\p{L}+ing\\b)`, 'iu');
+/** "The bridge ...", "That company ...": a common noun the paragraph has named before. Matched only when no name follows within its first words (needsContext). */
+const COMMON_NOUN_SUBJECT = /^[\s"'\u201c\u2018*_-]*(?:The|That|This|Both|Such|Each)\s+\p{Ll}/u;
+/** How many words after "The ..." may hold the name that makes the subject clear ("The city of Oslo ..."). */
+const SUBJECT_WORDS = 6;
+
+/** True when the claim opens with a common noun ("The bridge opened in 1937.") and gives no name in its first words. */
+function hasUnnamedSubject(text: string): boolean {
+  if (!COMMON_NOUN_SUBJECT.test(text)) return false;
+  return !text.trim().split(/\s+/).slice(1, 1 + SUBJECT_WORDS).some((w) => /^[^\p{L}\p{N}]*\p{Lu}/u.test(w));
+}
+
 /**
  * True when a claim leans on its paragraph for what it is about, so it goes to
  * the context call: it holds a reference word (hasReferenceWord), a share or count
- * whose group is left out (SHARE_WITHOUT_GROUP), or a study's group named only by
- * its role (STUDY_ROLE). Every other claim gets no context and its requests are
- * unchanged.
+ * whose group is left out (SHARE_WITHOUT_GROUP), a study's group named only by
+ * its role (STUDY_ROLE), no subject at all (SUBJECT_LEFT_OUT), or a common noun
+ * for one (hasUnnamedSubject). Every other claim gets no context and its requests
+ * are unchanged. A claim sent without need costs one small call and gets no field.
  */
 export function needsContext(text: string): boolean {
   if (typeof text !== 'string') return false;
@@ -88,7 +104,7 @@ export function needsContext(text: string): boolean {
   const plain = withoutUrls(text);
   // The word after a bare share must be lower case: "Half expect ..." is a share, "Half Moon Bay" is a name.
   const share = SHARE_WITHOUT_GROUP.exec(plain);
-  return (share !== null && /\p{Ll}$/u.test(share[0])) || STUDY_ROLE.test(plain);
+  return (share !== null && /\p{Ll}$/u.test(share[0])) || STUDY_ROLE.test(plain) || SUBJECT_LEFT_OUT.test(plain) || hasUnnamedSubject(plain);
 }
 
 /**
@@ -122,8 +138,20 @@ const NUMERAL_I_AFTER: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * First-person words that speak of everyone, not of the writer: "our planet",
+ * "our solar system", "we know (that)", "as we know it", "we humans". A sentence
+ * with no other first-person word is a general fact, so it is judged like any
+ * other and is not labelled as the writer's own account.
+ */
+const EVERYONE: readonly RegExp[] = [
+  /(?<![\p{L}\p{N}_])our\s+(?:(?:own|entire|whole|home|early|human)\s+)?(?:planet|world|earth|sun|moon|solar\s+system|galaxy|universe|species|ancestors|atmosphere|oceans?|climate|bod(?:y|ies)|brains?|lifetimes?|civili[sz]ation)(?![\p{L}\p{N}_])/giu,
+  /(?<![\p{L}\p{N}_])we\s+(?:(?:all|now|already|still|today)\s+){0,2}(?:know|humans)(?![\p{L}\p{N}_])/giu,
+];
+
+/**
  * True when `text` has a first-person word (FIRST_PERSON_WORDS, whole words,
- * any case) outside quotation marks and outside URLs (withoutUrls). Not counted: "US" and "ME" written in
+ * any case) outside quotation marks and outside URLs (withoutUrls). Not counted:
+ * words that speak of everyone (EVERYONE: "our planet", "we know"), "US" and "ME" written in
  * capitals (the country, the state), a one-letter "i" right before or after a
  * period (an initial or abbreviation: "Polosukhin, I.", "A.I.", "i.e."), and a
  * capital "I" that is a numeral, after a word such as Phase, Type or War, or
@@ -132,7 +160,7 @@ const NUMERAL_I_AFTER: ReadonlySet<string> = new Set([
 export function hasFirstPersonWord(text: string): boolean {
   if (typeof text !== 'string') return false;
   let unquoted = withoutUrls(text);
-  for (const span of QUOTED_SPANS) unquoted = unquoted.replace(span, ' ');
+  for (const span of [...QUOTED_SPANS, ...EVERYONE]) unquoted = unquoted.replace(span, ' ');
   FIRST_PERSON_PATTERN.lastIndex = 0;
   for (const m of unquoted.matchAll(FIRST_PERSON_PATTERN)) {
     const word = m[0];
@@ -380,6 +408,25 @@ export function contextJudgeBlock(claim: Pick<Claim, 'text' | 'context'>, indent
   const terms = searchHint ? contextSearchTerms(claim) : '';
   if (terms !== '') lines.push(`When you search, include: ${terms}`);
   return `\n\n${lines.map((line) => `${indent}${line}`).join('\n')}`;
+}
+
+/** An address written without http or www: a domain, and any path after it ("example.com/reports/2025/a-title"). */
+const PLAIN_ADDRESS = /(?<![\p{L}\p{N}@.])((?:[\p{L}\p{N}-]{1,63}\.){1,8}\p{Ll}{2,12})(?![\p{L}\p{N}])(\/\S*)?/gu;
+
+/**
+ * `text` with every address out, for the "is it in the text" checks: links and
+ * full addresses to their end (withoutUrls stops at a bracket inside one), and
+ * the path of an address written without http. The bare domain stays with
+ * `keepDomain`, since a reader sees it as a name; a title may never come from it.
+ */
+export function withoutAddresses(text: string, keepDomain = false): string {
+  return withoutUrls(text.replace(MARKDOWN_LINK, '$1').replace(/(?<![\p{L}\p{N}_])(?:https?:\/\/|www\.)[^\s<>\u3000-\u303f]+/giu, ' '))
+    .replace(PLAIN_ADDRESS, (_whole, domain: string) => (keepDomain ? domain : ' '));
+}
+
+/** Every full address in `text` (http, https or www), closing punctuation left out. */
+export function addressesIn(text: string): string[] {
+  return (text.match(BARE_URL) ?? []).map((u) => u.replace(/[\])}>.,;:!?'"\u2019\u201d]+$/, ''));
 }
 
 /** Words left out of contentWords: function words, and the speaker referents that stand in for a first-person pronoun. */
