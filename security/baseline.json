@@ -864,14 +864,6 @@
     },
     {
       "tool": "bearer",
-      "ruleId": "javascript_lang_http_insecure",
-      "uri": "scripts/grounding-allowance-check.mjs",
-      "fp": "f394d2550260260a0ac0ee966079cb91_0",
-      "disposition": "false-positive",
-      "reason": "false-positive, triaged 2026-10-13 (fp): the only http:// target is the Dx3 REST API at its Tailscale address (100.123.83.34:8004), reached over the WireGuard-encrypted tailnet from this hand-run cron script; the body is an alert handoff with counts, no key"
-    },
-    {
-      "tool": "bearer",
       "ruleId": "javascript_lang_logger_leak",
       "uri": "scripts/grounding-allowance-check.mjs",
       "fp": "937cc6b29ffdba51be8a432f143c6644_4",
@@ -965,6 +957,70 @@
       "fp": "5d5e299d6b3650e1e6d808f89ef4a091_0",
       "disposition": "false-positive",
       "reason": "false-positive, triaged 2026-11-14 (fp): path.join joins the operator's own FAULTLINE_RETRIEVAL_CACHE_DIR with a sha256 hex file name; no request input reaches the path, and the cache is off in production (NODE_ENV production or the variable unset)"
+    },
+    {
+      "tool": "bearer",
+      "ruleId": "javascript_lang_hardcoded_secret",
+      "uri": "scripts/lib/request-capture.mjs",
+      "fp": "26a02aad70c9d335db16430b98a7862e_0",
+      "disposition": "false-positive",
+      "reason": "false-positive, triaged 2026-12-23 (fp): the value is a fixed placeholder (CAPTURE_KEY) set for a capture whose transport sends nothing; no real key is in the file"
+    },
+    {
+      "tool": "bearer",
+      "ruleId": "javascript_lang_hardcoded_secret",
+      "uri": "scripts/lib/request-capture.mjs",
+      "fp": "26a02aad70c9d335db16430b98a7862e_1",
+      "disposition": "false-positive",
+      "reason": "false-positive, triaged 2026-12-23 (fp): the value is a fixed placeholder (CAPTURE_KEY) set for a capture whose transport sends nothing; no real key is in the file"
+    },
+    {
+      "tool": "bearer",
+      "ruleId": "javascript_lang_path_traversal",
+      "uri": "scripts/context-fields-study.mjs",
+      "fp": "579876cc7c9cfae3ccab329cdb947877_0",
+      "disposition": "false-positive",
+      "reason": "false-positive, triaged 2026-12-23 (fp): the path is a repository checkout or a file the local operator names on the command line of a study script run by hand; it is not part of the API or the published CLI, and no remote input reaches it"
+    },
+    {
+      "tool": "bearer",
+      "ruleId": "javascript_lang_path_traversal",
+      "uri": "scripts/context-fields-study.mjs",
+      "fp": "579876cc7c9cfae3ccab329cdb947877_1",
+      "disposition": "false-positive",
+      "reason": "false-positive, triaged 2026-12-23 (fp): the path is a repository checkout or a file the local operator names on the command line of a study script run by hand; it is not part of the API or the published CLI, and no remote input reaches it"
+    },
+    {
+      "tool": "bearer",
+      "ruleId": "javascript_lang_path_traversal",
+      "uri": "scripts/context-fields-study.mjs",
+      "fp": "579876cc7c9cfae3ccab329cdb947877_2",
+      "disposition": "false-positive",
+      "reason": "false-positive, triaged 2026-12-23 (fp): the path is a repository checkout or a file the local operator names on the command line of a study script run by hand; it is not part of the API or the published CLI, and no remote input reaches it"
+    },
+    {
+      "tool": "bearer",
+      "ruleId": "javascript_lang_path_traversal",
+      "uri": "scripts/lib/request-capture.mjs",
+      "fp": "591749684f8874da3a4a642c64023bf8_0",
+      "disposition": "false-positive",
+      "reason": "false-positive, triaged 2026-12-23 (fp): the path is a repository checkout or a file the local operator names on the command line of a study script run by hand; it is not part of the API or the published CLI, and no remote input reaches it"
+    },
+    {
+      "tool": "bearer",
+      "ruleId": "javascript_lang_path_traversal",
+      "uri": "scripts/lib/request-capture.mjs",
+      "fp": "591749684f8874da3a4a642c64023bf8_1",
+      "disposition": "false-positive",
+      "reason": "false-positive, triaged 2026-12-23 (fp): the path is a repository checkout or a file the local operator names on the command line of a study script run by hand; it is not part of the API or the published CLI, and no remote input reaches it"
+    },
+    {
+      "tool": "bearer",
+      "ruleId": "javascript_lang_path_traversal",
+      "uri": "scripts/request-identity.mjs",
+      "fp": "8d8c7203106947a94088a7357d07359a_0",
+      "disposition": "false-positive",
+      "reason": "false-positive, triaged 2026-12-23 (fp): the path is a repository checkout or a file the local operator names on the command line of a study script run by hand; it is not part of the API or the published CLI, and no remote input reaches it"
     }
   ]
 }
