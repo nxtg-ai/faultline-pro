@@ -195,6 +195,14 @@ describe('4. nothing is checked that the text does not say', () => {
     ['IEEE', '[1] Y. LeCun, Y. Bengio, and G. Hinton, "Deep learning," Nature, vol. 521, pp. 436-444, May 2015.', { title: 'Deep learning', authors: 'Y. LeCun, Y. Bengio, and G. Hinton', year: '2015' }, 'The work "Deep learning" by Y. LeCun, Y. Bengio, and G. Hinton (2015) exists as cited.'],
     ['Vancouver', 'LeCun Y, Bengio Y, Hinton G. Deep learning. Nature. 2015;521:436-44.', { title: 'Deep learning', authors: 'LeCun Y, Bengio Y, Hinton G', year: '2015' }, 'The work "Deep learning" by LeCun Y, Bengio Y, Hinton G (2015) exists as cited.'],
     ['an organisation', 'World Health Organization. (2023). World malaria report 2023.', { title: 'World malaria report 2023', authors: 'World Health Organization', year: '2023' }, 'The work "World malaria report 2023" by World Health Organization (2023) exists as cited.'],
+    ...([
+      ['Trees store carbon (Smith and Jones 2020).', 'Smith and Jones', '2020'], ['Trees store carbon (Krishnamurthy 2019).', 'Krishnamurthy', '2019'], ['Trees store carbon (Li 2021).', 'Li', '2021'],
+      ['Trees (World Bank 2020) grow.', 'World Bank', '2020'], ['Trees store carbon (Smith et al 2020).', 'Smith et al', '2020'], ['王伟（2019）指出了这一点。', '王伟', '2019'],
+      ['Trees store carbon (Lee, Kim, and Park 2021).', 'Lee, Kim, and Park', '2021'], ['Trees store carbon (van Dijk 2020).', 'van Dijk', '2020'], ['Trees store carbon (Smith 2020 p. 4).', 'Smith', '2020'],
+      ['Vaswani et al. 2017 introduced the model.', 'Vaswani et al.', '2017'], ['Trees grow (Pollan, M 2006, 12).', 'Pollan, M', '2006'],
+    ].map(([text, authors, year]): [string, string, NonNullable<Claim['citation']>, string] => [`author and year: ${text}`, text!, { authors, year }, `A work by ${authors} (${year}) exists as cited.`])),
+    ['a name and a year in an ordinary sentence', 'Toyota 2024 sales rose 4%.', { authors: 'Toyota', year: '2024' }, undefined],
+    ['an organisation is never cut to its last word', 'The World Trade Organization (2020) reports growth.', { authors: 'World Health Organization', year: '2020' }, undefined],
     ['short surnames', 'This was shown by Wu et al. (2021).', { authors: 'Wu et al.', year: '2021' }, 'A work by Wu et al. (2021) exists as cited.'],
   ])('scan(), citation: %s', async (_name, text, citation, expected) => {
     extracted = [cite(citation), fact('c1', text)];
@@ -232,6 +240,9 @@ describe('the text is split and cleaned without harm', () => {
 
   it('statements with no full stop are checked, in lists too', () => {
     expect(splitSentences('The study ran in 2024.\n\n- Aspirin prevents cancer\n- Vaccines cause autism\n- Sales doubled\n- Walmart leads in groceries')).toEqual(['The study ran in 2024.', 'Aspirin prevents cancer', 'Vaccines cause autism', 'Sales doubled', 'Walmart leads in groceries']);
+    for (const t of ['World War II began in 1941', 'Shakespeare wrote Macbeth', 'The vaccine works']) expect(splitSentences(`${t}\n\nOslo is in Norway.`)).toEqual([t, 'Oslo is in Norway.']);
+    expect(splitSentences('Oslo is in Norway.\n\n- Shakespeare wrote Macbeth')).toHaveLength(2);
+    expect(splitSentences('Notes:\n1. Sales in the north grew\nby 5% in 2025\n2. Sales in the south fell')).toEqual(['Sales in the north grew\nby 5% in 2025', 'Sales in the south fell']);
     expect(splitSentences('The plan failed\n\nIt was dropped in May.')).toEqual(['The plan failed', 'It was dropped in May.']);
   });
 
@@ -276,7 +287,7 @@ describe('labels say only what is so', () => {
     expect(r.verifications.c1.disposition).toEqual([{ kind: 'independent_source' }]);
   });
 
-  it.each(['We know our customers save 40%.', 'Our climate fund invested $2 billion in 2023.', 'Our Earth observation satellites cover 90% of land.', 'Our world tour sold 1 million tickets.', 'Our body shop repaired 400 cars.', 'We know how to build turbines and shipped 300 in 2024.', 'We now know the drug cured 30 of 40 patients in the trial.'])('scan(): %s is the writer speaking', async (text) => {
+  it.each(['We know our customers save 40%.', 'Our climate fund invested $2 billion in 2023.', 'Our climate and energy fund invested $2 billion in 2023.', 'Our brain and spine clinic treated 4,000 patients in 2024.', 'Our body of work includes 40 films.', 'Our Earth observation satellites cover 90% of land.', 'Our world tour sold 1 million tickets.', 'Our body shop repaired 400 cars.', 'We know how to build turbines and shipped 300 in 2024.', 'We now know the drug cured 30 of 40 patients in the trial.'])('scan(): %s is the writer speaking', async (text) => {
     extracted = [fact('c1', text)];
     status = 'contradicted';
     const v = (await scan(text, NAME)).verifications.c1;

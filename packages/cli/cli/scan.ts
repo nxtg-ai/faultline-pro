@@ -280,14 +280,17 @@ const HEADING_MARK = /^[ \t]*#{1,6}[ \t]+/;
 /** A stretch of the text that no sentence crosses, an exact slice of it. */
 interface Block { text: string; kind: 'item' | 'heading' | 'prose' }
 
+/** The most lines one list item may take for the next item to be found. */
+const ITEM_LINES = 5;
+
 /**
  * For each line, the length of its list mark, or 0. A mark is a list's only when
  * the text is laid out as one, since hard-wrapped prose may break a line before a
  * dash or a number ("fell to\n- 40 degrees", "endet am\n31. Dezember"). A dash or
- * bullet needs another such line next to it, or a line before it that is blank, is
+ * bullet needs another such line near it, or a line before it that is blank, is
  * the start of the text, or ends in punctuation (and then no digit after it: that
  * dash may be a minus sign). A number needs the number before or after it on the
- * next such line.
+ * next such line. An item may wrap over up to ITEM_LINES lines.
  */
 function listMarks(lines: readonly string[]): number[] {
   const marks = lines.map((line) => LIST_MARK.exec(line));
@@ -296,13 +299,22 @@ function listMarks(lines: readonly string[]): number[] {
   filled.forEach((at, k) => {
     const mark = marks[at];
     if (!mark) return;
-    const around = [filled[k - 1], filled[k + 1]].map((i) => (i === undefined ? null : marks[i]));
+    const numbered = mark[1] !== undefined;
+    // The next mark of the same kind on each side: an item may wrap over a few lines.
+    const beside = (step: 1 | -1): RegExpExecArray | undefined => {
+      for (let n = 1; n <= ITEM_LINES; n++) {
+        const other = marks[filled[k + n * step] ?? -1];
+        if (other && (other[1] !== undefined) === numbered) return other;
+      }
+      return undefined;
+    };
+    const around = [beside(-1), beside(1)].filter((other) => other !== undefined);
     let isItem: boolean;
-    if (mark[1] !== undefined) {
-      isItem = around.some((other) => other?.[1] !== undefined && Math.abs(Number(other[1]) - Number(mark[1])) === 1);
+    if (numbered) {
+      isItem = around.some((other) => Math.abs(Number(other[1]) - Number(mark[1])) === 1);
     } else {
       const before = at === 0 ? '' : lines[at - 1]!.trim();
-      isItem = around.some((other) => other && other[1] === undefined)
+      isItem = around.length > 0
         || ((before === '' || /[.!?:;…]["”’)\]]*$/.test(before)) && !/^\d/.test(lines[at]!.slice(mark[0].length)));
     }
     if (isItem) out[at] = mark[0].length;
@@ -343,10 +355,11 @@ const LINKING_WORDS = 'of|for|from|in|on|at|to|and|or|by|with|as|about|between|v
 /**
  * Words that make an unpunctuated line a statement: a common verb, a past tense, or
  * a word in -s with a word after it that does not link nouns ("Aspirin prevents
- * cancer", "Vaccines cause autism"). A noun group ("Key findings for the region")
+ * cancer", "Vaccines cause autism"), or a short line that ends in one ("The vaccine
+ * works"). A noun group ("Key findings for the region")
  * has none of them.
  */
-const STATES = new RegExp(`(?<![\\p{L}\\p{N}])(?:(?:is|are|was|were|be|has|have|had|will|can|could|did|does|do|must|should|may|not|says?|said|shows?|found|made|built|rose|fell|grew|became|leads?|led|won|sold|cut|costs?|hit|lost|\\p{L}{2,40}ed)(?![\\p{L}\\p{N}])|\\p{L}{2,40}s\\s+(?!(?:${LINKING_WORDS})(?![\\p{L}\\p{N}]))\\p{L})`, 'u');
+const STATES = new RegExp(`(?<![\\p{L}\\p{N}])(?:(?:is|are|was|were|be|has|have|had|will|can|could|did|does|do|must|should|may|not|says?|said|shows?|found|made|built|rose|fell|grew|leads?|led|won|sold|cut|costs?|hit|lost|began|begins?|wrote|gave|took|came|went|saw|drew|ran|runs|held|kept|left|met|paid|sent|spent|stood|stands|taught|told|broke|chose|drove|flew|knew|spoke|threw|bought|brought|caught|fought|sang|sank|beat|became|means|needs|\\p{L}{2,40}ed)(?![\\p{L}\\p{N}])|\\p{L}{2,40}s\\s+(?!(?:${LINKING_WORDS})(?![\\p{L}\\p{N}]))\\p{L})|^(?:The|A|An|This|That|It|He|She|Our|My|Its)\\s+(?:\\p{L}+\\s+)?\\p{Ll}{2,40}s$`, 'u');
 const HEADING_WORDS = 8;
 const LABEL_ITEM_WORDS = 3;
 

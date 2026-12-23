@@ -138,7 +138,7 @@ const NUMERAL_I_AFTER: ReadonlySet<string> = new Set([
 ]);
 
 /** What may follow a noun that ends its phrase: punctuation, a verb or a linking word. */
-const PHRASE_END = '(?=\\s*(?:$|[.,;:!?)"\u2019\u201d])|\\s+(?:is|are|was|were|has|have|had|will|can|uses?|contains?|orbits?|formed|spins?|rotates?|weighs?|makes?|in|of|and|from|to|with|by|at|as|on|for|that|which)(?![\\p{L}\\p{N}_]))';
+const PHRASE_END = '(?=\\s*(?:$|[.,;:!?)"\u2019\u201d])|\\s+(?:is|are|was|were|has|have|had|will|can|uses?|contains?|orbits?|formed|spins?|rotates?|weighs?|makes?|in|from|to|with|by|at|as|on|for|that|which)(?![\\p{L}\\p{N}_]))';
 /**
  * First-person words that speak of everyone, not of the writer: "our planet",
  * "our solar system", "we all know", "as we know it". A sentence with no other
