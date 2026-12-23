@@ -203,8 +203,13 @@ describe('grounding — verdicts without evidence must not read as evidence', ()
     expect(isGrounded('Google Gemini')).toBe(true);
   });
 
+  it('recognises perplexity, which searches the web on every call and returns its citations', () => {
+    expect(isGrounded('perplexity')).toBe(true);
+    expect(isGrounded('Perplexity')).toBe(true);
+  });
+
   it('does not claim grounding for providers that judge from model knowledge', () => {
-    for (const p of ['openai', 'OpenAI', 'claude', 'perplexity', 'mock']) {
+    for (const p of ['openai', 'OpenAI', 'claude', 'mock']) {
       expect(isGrounded(p)).toBe(false);
     }
   });
@@ -221,6 +226,15 @@ describe('grounding — verdicts without evidence must not read as evidence', ()
     expect(out.grounded).toBe(false);
     expect(out.summary).toMatch(/NOT GROUNDED/);
     expect(out.summary).toMatch(/no evidence/i);
+  });
+
+  it('a Perplexity scan is not called ungrounded, in the field or in the summary', async () => {
+    const out = await verifyClaims({ text: 'x', provider: 'perplexity' }, { scanFn: async () =>
+      scanResult({ provider: 'Perplexity' }) },
+    );
+    expect(out.grounded).toBe(true);
+    expect(out.summary).not.toMatch(/NOT GROUNDED/);
+    expect(out.summary).not.toMatch(/model knowledge/);
   });
 
   it('counts real verdicts that carry no source URL', async () => {

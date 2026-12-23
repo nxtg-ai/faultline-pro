@@ -196,9 +196,11 @@ export async function runScan(
 /**
  * Whether verification on this configuration retrieves live sources.
  *
- * Only the gemini path calls a search tool during verify
- * (services/geminiService.ts:172 `tools: [{ googleSearch: {} }]`). Every other
- * provider judges from the model's own knowledge and returns verdicts with no
+ * Two providers do. Gemini calls a search tool during verify
+ * (services/geminiService.ts, `googleSearch`). Perplexity searches the web on
+ * every call and returns the pages it used as `citations`, which
+ * providers/perplexity_provider.ts hands on as the verdict's sources. OpenAI and
+ * Claude judge from the model's own knowledge here and return verdicts with no
  * evidence behind them — a distinction invisible in the verdict itself, so it
  * has to be reported alongside.
  *
@@ -208,5 +210,5 @@ export async function runScan(
 export function isGrounded(provider?: string): boolean {
   const p = (provider ?? '').trim().toLowerCase();
   if (!p) return true;
-  return p.includes('gemini');
+  return p.includes('gemini') || p.includes('perplexity');
 }

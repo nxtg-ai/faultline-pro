@@ -195,7 +195,7 @@ claude mcp add faultline -e FAULTLINE_API_KEY=your-key -- npx -y -p @nxtg/faultl
 The key picks where the check runs:
 
 - `FAULTLINE_API_KEY` set: the scan runs on the hosted API (`https://faultline-api.fly.dev`, override with `FAULTLINE_API_URL`) on Faultline's server-side provider keys, grounded by default.
-- Otherwise it runs in-process on your own provider key. Precedence: `FAULTLINE_PROVIDER`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `PERPLEXITY_API_KEY`. Only Gemini retrieves live sources; the response says `grounded: false` for the others.
+- Otherwise it runs in-process on your own provider key. Precedence: `FAULTLINE_PROVIDER`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `PERPLEXITY_API_KEY`. Gemini and Perplexity search the web; OpenAI and Claude answer from what the model already knows, and the response says `grounded: false` for them.
 - With neither, and no provider named, `verify_claims` refuses: it returns an MCP tool error, "no key: nothing was verified", and checks nothing. Name `provider: "mock"` or set `FAULTLINE_PROVIDER=mock` for a demo; the `mock` result says `SYNTHETIC` and verifies nothing.
 
 Input: `text` (required), `max_claims` (a limit on claims with a verdict; `UNCHECKED` claims and coverage re-checks are always returned), `provider` (`gemini`, `openai`, `claude`, `perplexity`, `mock`). Each claim comes back `SUPPORTED`, `CONTRADICTED`, `MIXED`, `UNVERIFIED` (the API's status words, upper-cased; before 2026-12 these were `VERIFIED`, `REFUTED`, `UNSUPPORTED`) or `UNCHECKED`. `UNCHECKED` is not a verdict. A claim the sources do not address reads `UNVERIFIED` with `unchecked_reason: "not_verifiable"` and has no verdict. `degraded: true` means some claims could not be checked. Audit records go to `.faultline/history` (`FAULTLINE_HISTORY_DIR` to move them, `FAULTLINE_MCP_NO_HISTORY=1` to switch them off).
@@ -271,17 +271,21 @@ The [`examples/`](https://github.com/nxtg-ai/faultline-pro/tree/main/examples) d
 
 ## Pricing
 
-Read from https://faultline.nxtg.ai/pricing on 2026-10-01. That page is the source of truth, and the web app (a separate repo) enforces these limits.
+Read from https://faultline.nxtg.ai/pricing on 2026-12-23. That page is the source of truth, and the web app (a separate repo) enforces these limits.
 
 | | Free | Personal | Pro | Enterprise |
 |---|---|---|---|---|
 | **Price** | $0 | **$19/mo** | **$49/mo** | Custom |
 | Scans per month | 5 | 100 | 500 | Set in your contract |
-| Export | JSON and SARIF | Markdown and all export formats | PDF export | PDF export |
-| Providers | Default provider | Default provider | All providers | All providers |
-| Batch scan, team workspaces, notifications, API access | -- | -- | Yes | Yes |
-| SSO, audit trails, custom frameworks, dedicated support | -- | -- | -- | Yes |
-| Multi-model consensus | -- | -- | -- | Yes (server-enforced) |
+| Claims checked per scan | Up to 8 | Up to 8 | Up to 8 | Up to 8 |
+| Export | JSON and SARIF | Markdown and all export formats | PDF export | Everything in Pro |
+| Checked by | Google Gemini | Google Gemini | Google Gemini | Google Gemini, or multi-model consensus with OpenAI and Anthropic (server-enforced) |
+| Batch scan, scan analytics, team workspaces, notifications | -- | -- | Yes | Yes |
+| Audit trails, dedicated support | -- | -- | -- | Yes |
+
+A deep scan checks every factual claim and counts as 1 scan per 8 factual claims; you see the count before you confirm.
+
+**API key** (not part of a plan): issued by hand during alpha, request one at https://nxtg.ai/contact?ref=faultline-api-key. $10 a month with 100 billed claims included, then $0.10 per billed claim, up to 1,000 a month.
 
 The CLI is Apache-2.0. With no `FAULTLINE_API_KEY` set it runs in-process on your own provider key. The plan limits above apply to hosted scans, which run on Faultline's managed provider keys.
 

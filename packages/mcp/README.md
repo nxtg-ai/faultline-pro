@@ -43,7 +43,7 @@ There are two ways to run a check, chosen by credential:
 export GEMINI_API_KEY="..."   # free key: https://aistudio.google.com/apikey
 ```
 
-**Use Gemini.** It is the only provider that retrieves live sources during verification (via the `googleSearch` tool). The others judge from the model's own knowledge and return verdicts with **no evidence behind them**. The server tells you which mode you are in — `grounded: false` on the response, and a warning on startup:
+**Use Gemini or Perplexity.** They retrieve live sources during verification (Gemini through the `googleSearch` tool, Perplexity through its own web search). OpenAI and Claude judge from the model's own knowledge and return verdicts with **no evidence behind them**. The server tells you which mode you are in — `grounded: false` on the response, and a warning on startup:
 
 ```
 faultline-mcp ready — provider: openai (NOT GROUNDED). This provider judges claims
