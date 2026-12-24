@@ -15,7 +15,7 @@ import { createRequire } from 'node:module';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { extname, resolve } from 'node:path';
 import { auditTrail } from './audit-trail.js';
-import { isNotCheckable, NOT_CHECKABLE_EXPLANATION } from '../lib/verdict-guard.js';
+import { isNotCheckable, NOT_CHECKABLE_EXPLANATION, REFERENCE_UNNAMED_EXPLANATION } from '../lib/verdict-guard.js';
 import { OUT_OF_CREDITS_VERIFY_MESSAGE, sanitizeVerifyError } from '../services/verify-error.js';
 import type { VerificationResult } from '../types.js';
 import {
@@ -226,7 +226,7 @@ function sourcePolicyMiss(v: Record<string, unknown>, explanation: string): bool
 }
 
 function uncheckedCopy(code: string, explanation: string, raw: boolean): string {
-  if (code === 'not_verifiable') return NOT_CHECKABLE_EXPLANATION;
+  if (code === 'not_verifiable') return explanation === REFERENCE_UNNAMED_EXPLANATION ? explanation : NOT_CHECKABLE_EXPLANATION;
   if (code === 'source_policy_no_match') return 'Unchecked: no allowed source found';
   if (code === 'no_record') return 'No verification record for this claim. This is not a verdict.';
   if (code === 'no_claim_id') return NO_CLAIM_ID_EXPLANATION;

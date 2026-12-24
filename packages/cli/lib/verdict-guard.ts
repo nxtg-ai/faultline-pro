@@ -384,7 +384,7 @@ export function isNotCheckable(value: unknown): boolean {
 
 /**
  * `result` as a not-checkable claim (GoPMO 1.18.11.7.19): status `unverified`,
- * NOT_CHECKABLE_EXPLANATION, `sources: []`, `notCheckable: true`, and no
+ * NOT_CHECKABLE_EXPLANATION (or, kept as it is, REFERENCE_UNNAMED_EXPLANATION), `sources: []`, `notCheckable: true`, and no
  * `noSourceAbstain`. The sources are dropped because they are not about the
  * claim, and every field of Google's grounded response
  * (GROUNDED_RESPONSE_FIELDS) is removed, as abstainWithoutSource does: the
@@ -396,7 +396,7 @@ export function isNotCheckable(value: unknown): boolean {
  */
 export function notCheckableVerdict<T extends VerificationResult>(result: T): T {
   const settled = result.status === 'unverified'
-    && result.explanation === NOT_CHECKABLE_EXPLANATION
+    && (result.explanation === NOT_CHECKABLE_EXPLANATION || result.explanation === REFERENCE_UNNAMED_EXPLANATION)
     && Array.isArray(result.sources) && result.sources.length === 0
     && result.notCheckable === true
     && !('noSourceAbstain' in result)
@@ -500,6 +500,22 @@ export function firstPersonVerdict<T extends VerificationResult>(
   };
   delete (out as { notCheckable?: boolean }).notCheckable;
   return out;
+}
+
+/** The explanation a citation claim carries when the reference gives no title and no DOI, so no search can tell which work it means. */
+export const REFERENCE_UNNAMED_EXPLANATION =
+  'This reference was read without a title or a DOI. The search found work by these authors, but that does not show that the cited work exists. Add its title or DOI to have it checked.';
+
+/**
+ * `result` for a citation claim with no title and no DOI (lib/citation.ts
+ * isUnnamedReference) that the judge supported: "a work by the World Health
+ * Organization (2024) exists" is true whatever was cited, so it is not checked:
+ * `unverified`, REFERENCE_UNNAMED_EXPLANATION, no sources, `notCheckable: true`. It
+ * adds no risk and is never billed. A search that finds nothing by those authors is
+ * still referenceNotFoundVerdict, and any other status is kept.
+ */
+export function unnamedReferenceVerdict<T extends VerificationResult>(result: T): T {
+  return { ...notCheckableVerdict(result), explanation: REFERENCE_UNNAMED_EXPLANATION };
 }
 
 /** The explanation a citation claim carries when the search found no record of the work. */
