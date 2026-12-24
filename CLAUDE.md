@@ -21,6 +21,8 @@ This repo is the monorepo (`faultline-pro`, npm workspaces `packages/*`).
 npm install                      # install all workspaces
 npm test                         # vitest run, every package
 npx vitest run                   # inside a package dir to run just that package
+node scripts/test-changed.mjs    # only the tests your change can break; the push gate runs this
+npm run test:coverage            # every package, with the coverage limits; full-suite.yml runs it nightly
 npx tsc --noEmit                 # typecheck
 npm run version-parity           # repo, npm and deployed versions agree
 npm run dev --workspace=packages/api   # API on http://localhost:3010
@@ -40,6 +42,7 @@ Four-phase pipeline in `packages/cli`: **Extract** (atomic claims), **Verify** (
 
 - Claim forensics is a high-rigor path. Prefer specific assertions over shallow truthiness tests; data-producing tests assert a non-empty result.
 - Test counts must not decrease without a stated reason. Mutation testing (Stryker) guards the critical paths; see `docs/mutation-testing.md`.
+- A test keeps the default limit of 5 seconds. Only a test that starts a program of its own gets more, with the reason beside it. Which tests run when: `docs/testing.md`.
 - A number in a doc comes from a run or a cited file. Say "not re-measured since <date>" rather than guess.
 - Fail safely when evidence or provider access is unavailable: an unverified claim is reported as unverified, never as a verdict.
 - Never use the caller-supplied `x-user-tier` header for a money or entitlement decision on its own.
