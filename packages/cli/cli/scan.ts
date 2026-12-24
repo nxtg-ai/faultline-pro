@@ -361,7 +361,7 @@ const LINKING_WORDS = 'of|for|from|in|on|at|to|and|or|by|with|as|about|between|v
  */
 const STATES = new RegExp(`(?<![\\p{L}\\p{N}])(?:(?:is|are|was|were|be|has|have|had|will|can|could|did|does|do|must|should|may|not|says?|said|shows?|found|made|built|rose|fell|grew|leads?|led|won|sold|cut|costs?|hit|lost|began|begins?|wrote|gave|took|came|went|saw|drew|ran|runs|held|kept|left|met|paid|sent|spent|stood|stands|taught|told|broke|chose|drove|flew|knew|spoke|threw|bought|brought|caught|fought|sang|sank|beat|became|means|needs|\\p{L}{2,40}ed)(?![\\p{L}\\p{N}])|\\p{L}{2,40}s\\s+(?!(?:${LINKING_WORDS})(?![\\p{L}\\p{N}]))\\p{L})|^(?:The|A|An|This|That|It|He|She|Our|My|Its)\\s+(?:\\p{L}+\\s+)?\\p{Ll}{2,40}s$`, 'u');
 /** The part of a heading that asks or announces ("How companies use agents", "...: where things stand"): its verb states nothing. A comma or a second verb makes it a sentence ("What leaders expect is growth"). */
-const statedTimes = (sentence: string): number => [...sentence.matchAll(new RegExp(STATES.source, 'gu'))].length;
+const statedTimes = (sentence: string): number => [...sentence.replace(/(?<![\p{L}])(?:do|does|did|can|could|will|should|must|may|not)(?![\p{L}])/gu, '').matchAll(new RegExp(STATES.source, 'gu'))].length;
 const ANNOUNCES = /(?:^|[:\u2013\u2014-]\s{1,3})(?:what|how|why|where|who|which)\s[^,]*$/iu;
 const HEADING_WORDS = 8;
 const LABEL_ITEM_WORDS = 3;
@@ -449,9 +449,12 @@ function isNamedSourceOnly(text: string, claim: Claim): boolean {
   return lines.length > 0 && lines.every((line) => isSourceLabel(line.replace(/^\s*(?:[-*+\u2022]|\d{1,3}[.)])\s+/, '').trim()));
 }
 
+/** A verb in a headline ("Elon Musk Founded SpaceX"); a word in -s may be part of a name ("Reuters Business News"). */
+const HEADLINE_VERB = /(?<![\p{L}])(?:is|are|was|were|has|have|had|will|can|rose|fell|grew|won|sold|cut|hit|lost|made|built|led|\p{L}{2,40}ed)(?![\p{L}])/iu;
+
 /** True when a claim's text is only an address or a source's linked name: nothing a source could confirm. */
 function isBareLink(claimText: string): boolean {
-  return addressesOnly(claimText) || (isSourceLabel(claimText) && !linksOf(claimText).labels.some((label) => STATES.test(label)));
+  return addressesOnly(claimText) || (isSourceLabel(claimText) && !linksOf(claimText).labels.some((label) => HEADLINE_VERB.test(label)));
 }
 
 function addressesOnly(text: string): boolean {
@@ -684,9 +687,9 @@ const REFERENT_CHARS = 600;
  * one, and that name is in the text just before the sentence (`before`). The claim
  * then says all the sentence says, and says it without needing its context.
  */
-function namesReferents(pattern: RegExp | undefined, claim: CoverageForm, before: string): boolean {
+function namesReferents(pattern: RegExp | undefined, sentenceNegations: number, claim: CoverageForm, before: string): boolean {
   const m = pattern?.exec(claim.padded.trim());
-  if (!m) return false;
+  if (!m || claim.negations !== sentenceNegations) return false;
   const near = new Set(coverageText(before).split(' '));
   return m.slice(1).every((name) => name === undefined || name.split(' ').every((word) => near.has(word) || word === 's' || REFERENTS.has(word) || POINTING.has(word)));
 }
@@ -775,7 +778,7 @@ export function guaranteeClaimPerSentence(text: string, claims: Claim[]): Claim[
     const facts = result.filter(c => c.type === 'fact').map(formOf);
     if (heldInParts(sentenceForm, facts)) continue;
     const pattern = withReferentsNamed(sentenceForm);
-    if (pattern && facts.some(f => namesReferents(pattern, f, text.slice(Math.max(0, starts[n]! - REFERENT_CHARS), Math.max(0, starts[n]!))))) continue;
+    if (pattern && facts.some(f => namesReferents(pattern, sentenceForm.negations, f, text.slice(Math.max(0, starts[n]! - REFERENT_CHARS), Math.max(0, starts[n]!))))) continue;
     // The re-check keeps the importance of a claim that begins like the sentence
     // (the 40-character fingerprint), at least 2 so it stays eligible; else 3.
     const startsLike = result.find(c => {
@@ -798,19 +801,31 @@ export function guaranteeClaimPerSentence(text: string, claims: Claim[]): Claim[
  * A claim the model rewrote in its first words (a pronoun replaced by its
  * referent, say) may relate to no sentence; the result is then empty.
  */
-export function sentenceIndexesOfClaim(sentences: string[], claimText: string): number[] {
+export function sentenceIndexesOfClaim(sentences: readonly string[], claimText: string): number[] {
   const nc = normalizeSentence(claimText);
   const claimForm = coverageForm(claimText);
   // One difference from guaranteeClaimPerSentence: a claim whose normalised text is
   // empty (no a-z or 0-9 at all) relates to no sentence here, where an empty prefix
   // would "begin like" every sentence.
   const out: number[] = [];
-  sentences.forEach((sentence, i) => {
-    const ns = normalizeSentence(sentence);
-    if (!ns) return;
-    if (holdsWholeSentence(claimForm, coverageForm(sentence)) || nc.includes(ns.slice(0, 40)) || (nc !== '' && ns.includes(nc.slice(0, 40)))) out.push(i);
+  const start = nc.slice(0, 40);
+  formsOf(sentences).forEach((s, i) => {
+    if (s.normal === '') return;
+    if (holdsWholeSentence(claimForm, s.form) || nc.includes(s.start) || (nc !== '' && s.normal.includes(start))) out.push(i);
   });
   return out;
+}
+
+interface SentenceForms { normal: string; start: string; form: CoverageForm }
+/** The forms of a list of sentences, read once per list: every claim is compared with every sentence. */
+const sentenceForms = new WeakMap<readonly string[], SentenceForms[]>();
+function formsOf(sentences: readonly string[]): SentenceForms[] {
+  let forms = sentenceForms.get(sentences);
+  if (forms === undefined) {
+    forms = sentences.map((s) => { const normal = normalizeSentence(s); return { normal, start: normal.slice(0, 40), form: coverageForm(s) }; });
+    sentenceForms.set(sentences, forms);
+  }
+  return forms;
 }
 
 export { contentWordsOnce as contentWords };
@@ -833,7 +848,7 @@ export const CONTENT_SHARED_MIN = 3;
  * the best sentence lacks ("Bo shipped ..." never maps to "I shipped ...").
  * Used by markFirstPersonSources and markSourceSentences only.
  */
-export function sentenceIndexesOfClaimWithFallback(sentences: string[], claimText: string): number[] {
+export function sentenceIndexesOfClaimWithFallback(sentences: readonly string[], claimText: string): number[] {
   const direct = sentenceIndexesOfClaim(sentences, claimText);
   if (direct.length > 0) return direct;
   // The sentence with a name where it says "it" (the claim that stands for it, namesReferents).
@@ -958,7 +973,7 @@ const ATTRIBUTION = /^(?:As\s[^,]{2,100}\s(?:argues?|argued|notes?|noted|says?|s
  * several fact claims from a sentence, and a sentence that states no fact.
  */
 function inWritersWords(text: string, claims: Claim[]): Claim[] {
-  const sentences = splitSentences(text);
+  const { sentences } = layoutOf(text);
   const works = citedWorks(claims);
   const forms = sentences.map((s) => coverageForm(withoutCitedWorks(s, works)));
   const starts = sentenceStarts(text, sentences);
@@ -977,7 +992,7 @@ function inWritersWords(text: string, claims: Claim[]): Claim[] {
     const sentence = sentences[at]!;
     if (!carriesCheckableFact(sentence) || isInsideReferences(sentence, references)) return claim;
     // The sentence with a name where it says "it" is clearer than the sentence: it stays.
-    if (namesReferents(withReferentsNamed(forms[at]!), coverageForm(claim.text), text.slice(Math.max(0, starts[at]! - REFERENT_CHARS), Math.max(0, starts[at]!)))) return claim;
+    if (namesReferents(withReferentsNamed(forms[at]!), forms[at]!.negations, coverageForm(claim.text), text.slice(Math.max(0, starts[at]! - REFERENT_CHARS), Math.max(0, starts[at]!)))) return claim;
     // "As Lind argues, X" with the claim "X": who said it is part of what is said.
     if (coverageForm(sentence.replace(ATTRIBUTION, '')).padded === coverageForm(claim.text).padded) return { ...claim, text: sentence };
     const words = contentWords(sentence);
@@ -1084,6 +1099,8 @@ export async function addClaimContext(
 
 /** A sentence whose own subject was named elsewhere ("That arch was dedicated in 1886."), so the next one's "it" may mean the same. */
 const POINTS = /^[\s"'\u201c\u2018*_-]*(?:that|this|these|those|it|they|he|she)(?![\p{L}])/iu;
+/** A sentence about the figure just given ("That was a 10% rise"), not about who gave it ("It employs 140,000 people"). */
+const POINTS_TO_FIGURE = /^[\s"'\u201c\u2018*_-]*(?:that|this|these|those|the\s+(?:figure|number|share|rate|average|total|increase|rise|fall|drop|cost|result)s?)(?![\p{L}])/iu;
 /** The longest scope the sentences before a claim may make together. */
 const MAX_SCOPE_BEFORE = 400;
 
@@ -1099,9 +1116,9 @@ const MAX_SCOPE_BEFORE = 400;
  */
 function addSentenceBefore(text: string, claims: Claim[]): Claim[] {
   const open = claims.map((c) => c.context?.scope === undefined && !isCitationClaim(c) && !hasFirstPersonWord(c.text) && leansOnSentenceBefore(c.text)
-    && (c.context?.subject === undefined || isLeaningFinding(c.text)));
+    && (c.context?.subject === undefined || (isLeaningFinding(c.text) && POINTS_TO_FIGURE.test(c.text))));
   if (!open.includes(true)) return claims;
-  const sentences = splitSentences(text);
+  const { sentences } = layoutOf(text);
   const places = claims.map((c) => sentenceIndexesOfClaim(sentences, c.text));
   /** The scope found so far for each sentence, in the order of the text, so it carries from one sentence to the next. */
   const scopes = new Map<number, string>();
@@ -1140,7 +1157,7 @@ function addSentenceBefore(text: string, claims: Claim[]): Claim[] {
  * sentence is not marked. No other claim changes.
  */
 export function markOwnLinks(text: string, claims: Claim[]): Claim[] {
-  const sentences = splitSentences(text);
+  const { sentences } = layoutOf(text);
   const linked = sentences.map(holdsOwnLink);
   if (!linked.some(Boolean)) return claims;
   const readable = sentences.map(withoutLinks);
@@ -1159,7 +1176,7 @@ export function markOwnLinks(text: string, claims: Claim[]): Claim[] {
  * are unchanged; only the verdict after the judge is affected.
  */
 export function markFirstPersonSources(text: string, claims: Claim[]): Claim[] {
-  const sentences = splitSentences(text);
+  const { sentences } = layoutOf(text);
   const firstPerson = sentences.map((s) => hasFirstPersonWord(s));
   if (!firstPerson.some(Boolean)) return claims;
   return claims.map((claim) => (sentenceIndexesOfClaimWithFallback(sentences, claim.text).some((i) => firstPerson[i]) ? { ...claim, firstPersonSource: true } : claim));
@@ -1202,7 +1219,7 @@ export function publicClaims(claims: Claim[]): Claim[] {
 }
 
 export function markSourceSentences(text: string, claims: Claim[]): Claim[] {
-  const sentences = splitSentences(text);
+  const { sentences } = layoutOf(text);
   return claims.map((claim) => {
     const idx = sentenceIndexesOfClaimWithFallback(sentences, claim.text);
     if (idx.length === 0) return claim;

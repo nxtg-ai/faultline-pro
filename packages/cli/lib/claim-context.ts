@@ -141,6 +141,11 @@ const BEFORE_POINTER = new RegExp(`^[\\s"'\u201c\u2018*_-]*(?:(?:In|On|By|Since|
 /** "It ...", "Their ...", "That was ...", "This plan ...", "The report ...". */
 const OPENS_WITH_POINTER = /^(?:(?:in|on|of|from|for|at|by|with|to|among|under)\s+)?(?:(?:it|its|he|him|his|she|her|they|them|their|that|this|these|those|both|such)(?:\s|,)|the\s+(?:same\s+)?(?:survey|report|study|paper)(?![\p{L}]))/iu;
 
+/** "This year Apple sold ...", "That summer the port closed": a time, not a thing. */
+const POINTS_AT_TIME = /^(?:this|that|these|those)\s+(?:same\s+)?(?:year|month|week|day|quarter|decade|century|time|season|spring|summer|autumn|fall|winter|morning|evening|night|weekend|years|months|weeks|days)(?![\p{L}])/iu;
+/** "In its 2023 fiscal year, Apple sold ...", "For their part, US producers ...": the name comes after. */
+const POINTS_FORWARD = /^(?:(?:[Ii]n|[Oo]n|[Oo]f|[Ff]rom|[Ff]or|[Aa]t|[Bb]y|[Ww]ith|[Tt]o|[Aa]mong|[Uu]nder)\s+)?(?:[Ii]ts|[Hh]is|[Hh]er|[Tt]heir)\s[^,]{1,80},\s+(?:the\s+|an?\s+)?\p{Lu}/u;
+
 /**
  * True when what a claim is about is most likely said in the sentence before it: it
  * opens with a word that points back, or with a share or count whose group is left
@@ -150,7 +155,9 @@ const OPENS_WITH_POINTER = /^(?:(?:in|on|of|from|for|at|by|with|to|among|under)\
  */
 export function leansOnSentenceBefore(text: string): boolean {
   const plain = withoutUrls(text);
-  if (OPENS_WITH_POINTER.test(plain.replace(BEFORE_POINTER, '')) || OPENS_WITH_POINTER.test(plain.trim())) return true;
+  for (const said of [plain.replace(BEFORE_POINTER, ''), plain.trim()]) {
+    if (OPENS_WITH_POINTER.test(said) && !POINTS_AT_TIME.test(said) && !POINTS_FORWARD.test(said)) return true;
+  }
   const share = SHARE_WITHOUT_GROUP.exec(plain);
   return share !== null && share.index === 0 && /\p{Ll}$/u.test(share[0]) && hasReferenceWord(plain);
 }

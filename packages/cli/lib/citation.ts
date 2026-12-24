@@ -435,7 +435,7 @@ const LISTED_AUTHOR = /\p{Lu}[\p{L}'\u2019-]+, (?:\p{Lu}\.[ -]?)+/u;
 interface ReferenceEntry { authors: string; year: string; title?: string; raw: string }
 
 /** Short forms whose period does not end a title. */
-const TITLE_ABBREVIATION = /(?:^|[\s(])(?:St|Dr|Mr|Mrs|Ms|Jr|Sr|vs|v|No|Vol|Inc|Ltd|Co|Corp|Ed|Eds|Prof|Mt|Ft|Gen|Gov|Sen|Rep|etc|al|e\.g|i\.e|\p{L}(?:\.\p{L})+)$/u;
+const TITLE_ABBREVIATION = /(?:^|[\s(])(?:St|Dr|Mr|Mrs|Ms|Jr|Sr|Capt|Col|Lt|Sgt|Rev|Hon|vs|v|Vol|Inc|Ltd|Co|Corp|Ed|Eds|Prof|Mt|Ft|Gen|Gov|Sen|Rep|etc|al|e\.g|i\.e|\p{L}(?:\.\p{L})+)$/u;
 
 /**
  * The title at the start of `rest` ("The St. Louis fair. Quay Press."), or undefined
@@ -448,7 +448,7 @@ function titleOf(rest: string): string | undefined {
     const head = text.slice(0, m.index);
     if (head.length > 400) return undefined;
     if (m[0] === '.') {
-      if (TITLE_ABBREVIATION.test(head)) continue;
+      if (TITLE_ABBREVIATION.test(head) || (/(?:^|\s)No$/.test(head) && /^\.\s\d/.test(text.slice(m.index)))) continue;
       return head.trim().length < 3 || /(?:^|\s)\p{Lu}{1,4}$/u.test(head) ? undefined : head.replace(/["\u201d*_]+$/, '').trim();
     }
     // "How long do ships wait? Port Studies, 4(2), 88-104.": a numbered venue follows, so the title ends here.
@@ -475,11 +475,29 @@ function referenceEntry(line: string, listed: boolean): ReferenceEntry | undefin
   return { authors: m[1]!, year: m[2]!, ...(title === undefined ? {} : { title }), raw };
 }
 
-/** True when `cited` ("Kim", "Kim, S.", "Kim et al.") can be the authors of an entry by `listed`: the same first surname and, when given, the same first initial. */
-function sameFirstAuthor(cited: string, listed: string): boolean {
-  const [surname, next] = cited.split(' ');
-  const [first, initial] = listed.split(' ');
-  return surname !== undefined && surname !== '' && surname === first && (next === undefined || next.length > 1 || next === initial);
+/** The authors field cut into its first author and the capitalised words of the others: "Smith, A., & Lee, B." is "smith", "a" and ["lee"]. */
+function authorParts(authors: string): { first: string; initial?: string; others: string[] } {
+  const flat = forLookup(authors).replace(ET_AL, '');
+  const m = /^([^,&]+?)(?:, ((?:\p{Lu}\.?[ -]?)+))?(?=$|[,&]|\s+and\s)/u.exec(flat);
+  const first = m?.[1] ?? flat;
+  const rest = flat.slice(m?.[0].length ?? flat.length);
+  return { first: plainWords(first), ...(m?.[2] ? { initial: m[2][0]!.toLowerCase() } : {}), others: (rest.match(/\p{Lu}[\p{L}-]+/gu) ?? []).map((w) => w.toLowerCase()) };
+}
+
+/**
+ * True when `cited` can be the authors of an entry by `listed`: the same first
+ * author (a person's whole surname, with the same initial when one is given; an
+ * organisation's whole name) and no author the entry does not list. "World Bank" is
+ * not "World Health Organization", "Smith & Lee" is not "Smith, A.".
+ */
+function sameAuthors(cited: string, listed: string): boolean {
+  const c = authorParts(cited);
+  const l = authorParts(listed);
+  if (c.first === '') return false;
+  // "Alan Smith" cites "Smith, A.": first name first.
+  const [given, ...surname] = c.first.split(' ');
+  const same = c.first === l.first || (l.initial !== undefined && surname.join(' ') === l.first && given![0] === l.initial);
+  return same && (c.initial === undefined || l.initial === undefined || c.initial === l.initial) && c.others.every((o) => l.others.includes(o));
 }
 
 /**
@@ -502,15 +520,14 @@ export function completeReferences(text: string, claims: Claim[]): Claim[] {
   }
   if (entries.length === 0) return claims;
   const plain = (s: string | undefined): string => plainWords(s ?? '');
-  const forms = entries.map((e) => ({ entry: e, authors: plain(e.authors), whole: ` ${plain(e.raw)} ` }));
+  const forms = entries.map((e) => ({ entry: e, whole: ` ${plain(e.raw)} ` }));
   const used = new Set<ReferenceEntry>();
   const out = claims.map((claim) => {
     if (!isCitationClaim(claim)) return claim;
     const c = claim.citation!;
     const title = plain(c.title);
-    const authors = plain(c.authors);
     const fits = forms.filter((f) => (c.title !== undefined ? title !== '' && f.whole.includes(` ${title} `) && (c.year === undefined || c.year === f.entry.year)
-      : c.year === f.entry.year && sameFirstAuthor(authors, f.authors)));
+      : c.year === f.entry.year && c.authors !== undefined && sameAuthors(c.authors, f.entry.authors)));
     if (fits.length !== 1) return claim;
     const { entry } = fits[0]!;
     // A second citation of the same entry (the inline one) keeps its own words and still covers the entry.

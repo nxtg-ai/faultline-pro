@@ -745,6 +745,65 @@ describe('second review, 2026-12-24: every input it broke', () => {
     expect(await texts(`Ports lose time.\n\nReferences\n${entry}`, ['Ports lose time.'])).toEqual(['Ports lose time.', claim]);
   });
 
+  it.each([
+    ['Samsung shipped 226 million phones in 2023.', 'In its 2023 fiscal year, Apple sold 231 million iPhones.'],
+    ['Samsung cut prices in 2023.', 'This year Apple sold 5 million Macs.'],
+    ['Newton published the Principia in 1687.', 'In his 1905 paper, Einstein explained the photoelectric effect.'],
+    ['OPEC cut output in 2023.', 'For their part, US producers pumped 13 million barrels a day.'],
+    ['Samsung cut prices in 2023.', 'That summer the port of Oslo closed.'],
+  ])('a word that points forward does not take the sentence before: %s %s', async (before, claim) => {
+    context = [];
+    await texts(`${before} ${claim}`, [before, claim]);
+    expect(contextOf(claim)).toBeUndefined();
+  });
+
+  it.each([['In it, 76% said yes.'], ['This year it sold 5 million cranes.'], ['Its population is 5.5 million.'], ['It was run by the Lind Institute.'], ['Of these, 12 percent closed.']])('one that points back does: %s', async (claim) => {
+    const before = 'Northwind Rail asked 400 ports in 2023.';
+    context = [];
+    await texts(`${before} ${claim}`, [before, claim]);
+    expect(contextOf(claim)).toEqual({ scope: before });
+  });
+
+  it.each([
+    ['Tesla published its 2023 Impact Report in May.', 'It employs 140,000 people.', 'Tesla'],
+    ['Norway tops the Human Development Index.', 'Its population is 5.5 million.', 'Norway'],
+  ])('a report that is only mentioned is not the scope of what follows: %s', async (before, claim, subject) => {
+    context = [{ id: 'c2', subject }];
+    await texts(`${before} ${claim}`, [before, claim]);
+    expect(contextOf(claim)).toEqual({ subject });
+  });
+
+  it.each<[string, string, string]>([
+    ['World Bank', 'World Health Organization. (2020). Global tuberculosis report. Geneva Press.', 'World Health Organization.'],
+    ['International Monetary Fund', 'International Energy Agency (2020). World energy outlook. Paris Press.', 'International Energy Agency'],
+    ['Smith & Lee', 'Smith, A. (2020). Slow harbours. Quay Press.', 'Smith, A.'],
+    ['van Dijk', 'Van den Berg, J. (2020). Slow harbours. Quay Press.', 'Van den Berg, J.'],
+  ])('a listed title is never given to another author: %s', async (cited, entry, listed) => {
+    const text = `Ports lose time (${cited}, 2020).\n\nReferences\n${entry}`;
+    const got = await texts(text, ['Ports lose time.', fact('c2', 'x', { citation: { authors: cited, year: '2020' } })]);
+    expect(got).toContain(`A work by ${cited} (2020) exists as cited.`);
+    expect(got.filter((t) => t.startsWith('The work'))).toEqual([expect.stringContaining(`by ${listed} (2020)`)]);
+  });
+
+  it.each([['Smith & Lee', 'Smith, A., & Lee, B. (2020). Slow harbours. Quay Press.'], ['World Bank', 'World Bank. (2020). Slow harbours. Quay Press.'], ['van den Berg', 'Van den Berg, J. (2020). Slow harbours. Quay Press.'], ['Alan Smith', 'Smith, A. (2020). Slow harbours. Quay Press.']])('its own title is: %s', async (cited, entry) => {
+    const text = `Ports lose time (${cited}, 2020).\n\nReferences\n${entry}`;
+    const got = await texts(text, ['Ports lose time.', fact('c2', 'x', { citation: { authors: cited, year: '2020' } })]);
+    expect(got.filter((t) => t.includes('exists as cited'))).toHaveLength(1);
+    expect(got.find((t) => t.includes('exists as cited'))).toContain('"Slow harbours"');
+  });
+
+  it('a denial does not stand for what it denies', async () => {
+    expect(await texts('Vaccines are common. They cause mild fever.', ['Vaccines are common.', 'Vaccines do not cause mild fever.'])).toContain('They cause mild fever.');
+  });
+
+  it('more titles, headings and source names', async () => {
+    const list = (entry: string) => `Ports lose time.\n\nReferences\n${entry}`;
+    expect(await texts(list('Reyes, M. (2020). Just Say No. Penguin.'), ['Ports lose time.'])).toContain('The work "Just Say No" by Reyes, M. (2020) exists as cited.');
+    expect(await texts(list('Reyes, M. (2020). Capt. Cook in Hawaii. Penguin.'), ['Ports lose time.'])).toContain('The work "Capt. Cook in Hawaii" by Reyes, M. (2020) exists as cited.');
+    expect(splitSentences('What we do not know\n\nSales grew 40% in 2025.')).toEqual(['Sales grew 40% in 2025.']);
+    expect(await texts('Sales grew.\n\n[Reuters Business News](https://example.com/r)', ['Sales grew.', '[Reuters Business News](https://example.com/r)'])).toEqual(['Sales grew.']);
+  });
+
   it('a list of 1,000 short items is read in well under a second or two', async () => {
     const lines = Array.from({ length: 1000 }, (_, i) => `It moved ${i % 90} crates through gate ${i % 7} in May.`);
     extracted = lines.map((l, i) => fact(`c${i}`, l));
