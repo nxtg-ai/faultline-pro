@@ -8,10 +8,10 @@ import { join, relative } from 'node:path';
 import type { Claim, VerificationResult, AnalysisState, RetrievalStatus } from '../types.js';
 import { generateComplianceReport, type ComplianceReport } from '../compliance/report_generator.js';
 import { calculateRisk } from '../lib/overall-risk.js';
-import { citationSpans, isCitationClaim, isInsideReferences } from '../lib/citation.js';
+import { citationSpans, completeReferences, isCitationClaim, isInsideReferences } from '../lib/citation.js';
 import { groundClaims } from '../lib/claim-grounding.js';
 import { stripAiMarkup } from '../lib/ai-markup.js';
-import { checkContextFields, contentTokens, contentWords, contextShapeOf, hasFirstPersonWord, holdsOwnLink, linksOf, needsContext, withoutAddresses, withoutLinks, withoutUrls } from '../lib/claim-context.js';
+import { checkContextFields, contentTokens, contentWords as contentWordsOnce, contextShapeOf, hasFirstPersonWord, holdsOwnLink, linksOf, needsContext, withoutAddresses, withoutLinks, withoutUrls } from '../lib/claim-context.js';
 import type { LLMProvider } from '../providers/base_provider.js';
 import { runAllRules, runRules, type Finding } from '../rules/index.js';
 import { ExtractionError, isExtractionError, type ExtractionErrorReason } from '../providers/extraction-error.js';
@@ -360,6 +360,8 @@ const LINKING_WORDS = 'of|for|from|in|on|at|to|and|or|by|with|as|about|between|v
  * has none of them.
  */
 const STATES = new RegExp(`(?<![\\p{L}\\p{N}])(?:(?:is|are|was|were|be|has|have|had|will|can|could|did|does|do|must|should|may|not|says?|said|shows?|found|made|built|rose|fell|grew|leads?|led|won|sold|cut|costs?|hit|lost|began|begins?|wrote|gave|took|came|went|saw|drew|ran|runs|held|kept|left|met|paid|sent|spent|stood|stands|taught|told|broke|chose|drove|flew|knew|spoke|threw|bought|brought|caught|fought|sang|sank|beat|became|means|needs|\\p{L}{2,40}ed)(?![\\p{L}\\p{N}])|\\p{L}{2,40}s\\s+(?!(?:${LINKING_WORDS})(?![\\p{L}\\p{N}]))\\p{L})|^(?:The|A|An|This|That|It|He|She|Our|My|Its)\\s+(?:\\p{L}+\\s+)?\\p{Ll}{2,40}s$`, 'u');
+/** The part of a heading that asks or announces ("How companies use agents", "...: where things stand"): its verb states nothing. A comma makes it a sentence. */
+const ANNOUNCES = /(?:^|[:\u2013\u2014-]\s{1,3})(?:what|how|why|where|when|who|which)\s[^,]*$/iu;
 const HEADING_WORDS = 8;
 const LABEL_ITEM_WORDS = 3;
 
@@ -377,7 +379,7 @@ function isHeading(sentence: string, block: Block, next: Block | undefined): boo
   const words = sentence.split(/\s+/).length;
   if (block.kind === 'prose' && (words > HEADING_WORDS || next === undefined)) return false;
   if (block.kind === 'item' && words > LABEL_ITEM_WORDS) return false;
-  if (STATES.test(sentence)) return false;
+  if (STATES.test(sentence.replace(ANNOUNCES, ''))) return false;
   return !(sentence.match(/\d[\d.,]*/g) ?? []).some((n) => !/^(?:1[5-9]|20)\d\d$/.test(n.replace(/[.,]$/, '')));
 }
 
@@ -495,7 +497,7 @@ export function carriesCheckableFact(sentence: string): boolean {
   return !OPINION_MARKER.test(sentence) || /\d/.test(sentence);
 }
 
-function normalizeSentence(s: string): string {
+function normalizeSentenceOnce(s: string): string {
   return s.toLowerCase().replace(/[^a-z0-9 ]/g, '').replace(/\s+/g, ' ').trim();
 }
 
@@ -511,6 +513,27 @@ function coverageText(s: string): string {
     .replace(/\s+/g, ' ')
     .trim();
 }
+
+/**
+ * Every claim is compared with every sentence, several times, so each text is read
+ * once per scan. claimsOfText empties these when it ends: no text of a customer
+ * stays in memory after its claims are made.
+ */
+const readTexts: Array<Map<string, unknown>> = [];
+function oncePerText<T>(read: (text: string) => T): (text: string) => T {
+  const seen = new Map<string, T>();
+  readTexts.push(seen as Map<string, unknown>);
+  return (text) => {
+    if (seen.has(text)) return seen.get(text)!;
+    const value = read(text);
+    seen.set(text, value);
+    return value;
+  };
+}
+const forgetTexts = (): void => { for (const seen of readTexts) seen.clear(); };
+const normalizeSentence = oncePerText(normalizeSentenceOnce);
+const coverageForm = oncePerText(coverageFormOnce);
+const contentWords = oncePerText(contentWordsOnce);
 
 const NEGATION_WORDS: ReadonlySet<string> = new Set(['not', 'no', 'never', 'none', 'nor', 'neither', 'nothing', 'nobody', 'cannot', 'false', 'untrue']);
 
@@ -540,10 +563,13 @@ interface CoverageForm {
   normalized: string;
 }
 
-/** Addresses are left out, a bare domain kept ("Node.js" is a name): a claim that drops its sentence's link still holds everything the sentence says. */
-function coverageForm(written: string): CoverageForm {
-  const text = withoutAddresses(written, true);
-  return { padded: ` ${coverageText(text)} `, negations: negationCount(text), normalized: normalizeSentence(text) };
+/** A bracket that only cites: "(Okafor et al., 2019)", "(see Smith & Jones, 2020, p. 4; Lee, 2021)". The work cited is a claim of its own. */
+const CITING_BRACKET = /\s?\((?:(?:see|cf\.?|e\.g\.,?)\s)?\p{Lu}[\p{L}'\u2019-]{1,40}(?:,? (?:et al\.?|&|and|\p{Lu}[\p{L}.'\u2019-]{0,40})){0,8},? \d{4}[a-z]?(?:[,;][^()]{0,200})?\)/gu;
+
+/** Addresses and citing brackets are left out, a bare domain kept ("Node.js" is a name): a claim that drops its sentence's link still holds everything the sentence says. */
+function coverageFormOnce(written: string): CoverageForm {
+  const text = withoutAddresses(written, true).replace(CITING_BRACKET, '');
+  return { padded: ` ${coverageText(text)} `, negations: negationCount(text), normalized: normalizeSentenceOnce(text) };
 }
 
 /**
@@ -687,7 +713,7 @@ export function sentenceIndexesOfClaim(sentences: string[], claimText: string): 
   return out;
 }
 
-export { contentWords };
+export { contentWordsOnce as contentWords };
 
 /** The share of a claim's content words a sentence must hold for the fallback match. */
 export const CONTENT_OVERLAP_MIN = 0.6;
@@ -804,6 +830,36 @@ function paragraphByWords(paragraphs: string[], claimText: string): string | und
   return !tied && most >= CONTENT_SHARED_MIN && most / words.size >= CONTENT_OVERLAP_MIN ? best : undefined;
 }
 
+/** Words that stand for something named elsewhere; "that bridge" stands for it with its noun. */
+const REFERENTS: ReadonlySet<string> = new Set(['it', 'its', 'he', 'him', 'his', 'she', 'her', 'hers', 'they', 'them', 'their', 'theirs']);
+const POINTING: ReadonlySet<string> = new Set(['this', 'that', 'these', 'those']);
+/** Bounds on a sentence that is compared this way, so the pattern below stays cheap. */
+const NAMED_MAX_WORDS = 80;
+const NAMED_MAX_REFERENTS = 3;
+
+/**
+ * A pattern for a claim that is `sentence` with a name (one to six words) in place
+ * of a word that stands for it, and every other word the same: "The Harbour Bridge
+ * is located in Sydney" for "It is located in Sydney". Undefined for a sentence
+ * without such a word, with more than NAMED_MAX_REFERENTS, or a very long one.
+ */
+function withReferentsNamed(sentence: CoverageForm): RegExp | undefined {
+  const words = sentence.padded.trim().split(' ');
+  if (words.length < 3 || words.length > NAMED_MAX_WORDS) return undefined;
+  const name = '(?:[a-z0-9]+ ){0,5}[a-z0-9]+';
+  let count = 0;
+  const parts: string[] = [];
+  for (let i = 0; i < words.length; i++) {
+    const word = words[i]!;
+    if (REFERENTS.has(word)) { count++; parts.push(name); } else if (POINTING.has(word) && i + 1 < words.length - 1) {
+      count++;
+      parts.push(`(?:${name} ${words[i + 1]}|${name})`);
+      i++;
+    } else parts.push(word);
+  }
+  return count === 0 || count > NAMED_MAX_REFERENTS ? undefined : new RegExp(`^${parts.join(' ')}$`);
+}
+
 /**
  * `claims` with each fact claim that only rewords one sentence replaced by that
  * sentence, as written: "Ninety-one percent of respondents said ..." from
@@ -819,9 +875,13 @@ function paragraphByWords(paragraphs: string[], claimText: string): string | und
 function inWritersWords(text: string, claims: Claim[]): Claim[] {
   const sentences = splitSentences(text);
   const forms = sentences.map(coverageForm);
+  const named = sentences.map((_, n) => withReferentsNamed(forms[n]!));
   const own = claims.map((c) => {
     if (c.type !== 'fact' || isCitationClaim(c)) return -1;
     const form = coverageForm(c.text);
+    // The sentence with a name where it says "it": the claim says the same, so the sentence stands for it.
+    const same = named.flatMap((pattern, n) => (pattern?.test(form.padded.trim()) && !holdsWholeSentence(form, forms[n]!) ? [n] : []));
+    if (same.length === 1) return same[0]!;
     const at = sentenceIndexesOfClaimWithFallback(sentences, c.text);
     if (at.length !== 1) return -1;
     return holdsWholeSentence(form, forms[at[0]!]!) ? -2 - at[0]! : at[0]!;
@@ -833,6 +893,7 @@ function inWritersWords(text: string, claims: Claim[]): Claim[] {
     if (at < 0 || own.filter((o) => o === at || o === -2 - at).length !== 1) return claim;
     const sentence = sentences[at]!;
     if (!carriesCheckableFact(sentence) || isInsideReferences(sentence, references)) return claim;
+    if (named[at]?.test(coverageForm(claim.text).padded.trim())) return { ...claim, text: sentence };
     const words = contentWords(sentence);
     const held = contentWords(claim.text);
     const shared = [...words].filter((w) => held.has(w)).length;
@@ -1001,12 +1062,16 @@ export function markFirstPersonSources(text: string, claims: Claim[]): Claim[] {
  * (markFirstPersonSources).
  */
 async function claimsOfText(input: string, provider: Pick<LLMProvider, 'extractClaims' | 'extractContext'>): Promise<Claim[]> {
-  // AI-tool leftovers (citation codes, invisible characters) are not the writer's words: no model and no sentence sees them.
-  const text = stripAiMarkup(input);
-  const extracted = (await provider.extractClaims(text)).filter((c) => isCitationClaim(c) || !isBareLink(c.text));
-  const grounded = groundClaims(text, extracted, sentencesOf(text).map((s) => s.text));
-  const covered = guaranteeFactCoverage(text, inWritersWords(text, grounded));
-  return markSourceSentences(text, markFirstPersonSources(text, markOwnLinks(text, await addClaimContext(text, covered, provider))));
+  try {
+    // AI-tool leftovers (citation codes, invisible characters) are not the writer's words: no model and no sentence sees them.
+    const text = stripAiMarkup(input);
+    const extracted = (await provider.extractClaims(text)).filter((c) => isCitationClaim(c) || !isBareLink(c.text));
+    const grounded = groundClaims(text, extracted, sentencesOf(text).map((s) => s.text));
+    const covered = guaranteeFactCoverage(text, inWritersWords(text, completeReferences(text, grounded)));
+    return markSourceSentences(text, markFirstPersonSources(text, markOwnLinks(text, await addClaimContext(text, covered, provider))));
+  } finally {
+    forgetTexts();
+  }
 }
 
 /**

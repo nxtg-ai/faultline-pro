@@ -426,6 +426,74 @@ function isReferenceLine(line: string, c: CitationRef): boolean {
   return authorSurnames(c.authors).some((surname) => words.has(surname));
 }
 
+/** A heading that opens a list of references. */
+const REFERENCE_HEADING = /^[\s#*_]*(?:references?|bibliography|works\s+cited|literature(?:\s+cited)?|sources|citations)[\s:*_]*$/i;
+/** An author written last name first with initials ("Okafor, N."). */
+const LISTED_AUTHOR = /\p{Lu}[\p{L}'\u2019-]+, (?:\p{Lu}\.[ -]?)+/u;
+
+/** One entry of a reference list in the form "Authors (year). Title. Venue ...". */
+interface ReferenceEntry { authors: string; year: string; title: string; raw: string }
+
+/**
+ * `line` read as a reference entry, or undefined. "Okafor, N., & Lind, T. (2019).
+ * Weather and Waiting at Sea. Harbour Press." A line of the text that only looks
+ * like one ("Okafor (2019). The port closed in May.") is not: outside a reference
+ * list (`listed`) the authors must be written last name first with initials.
+ */
+function referenceEntry(line: string, listed: boolean): ReferenceEntry | undefined {
+  if (line.length > MAX_RAW_CHARS) return undefined;
+  const raw = line.trim().replace(/^(?:[-*\u2022]|\[\d{1,3}\]|\d{1,3}[.)])\s+/, '');
+  const m = /^(\p{Lu}[^()]{1,400}?),? \((\d{4}[a-z]?)(?:, [^()]{1,30})?\)[.,:]? ["\u201c*_]{0,2}([^\s].{2,400}?)(?:([?!])|\.)["\u201d*_]{0,2}(?=\s|$)/u.exec(raw);
+  if (!m || (!listed && !LISTED_AUTHOR.test(m[1]!))) return undefined;
+  return { authors: m[1]!, year: m[2]!, title: `${m[3]!}${m[4] ?? ''}`.replace(/[*_]+$/, ''), raw };
+}
+
+/**
+ * `claims` with the reference list of `text` read by code. A citation the model
+ * returned without its title or authors takes them from its own entry, word for
+ * word: "A work by Kahneman, D. (2011)" cannot be looked up, its title can. Every
+ * citation of an entry gets the whole entry as `raw`, so no piece of it ("Harbour
+ * Press.") is checked as a statement. An entry the model left out is added as a
+ * coverage re-check, which is never billed.
+ */
+export function completeReferences(text: string, claims: Claim[]): Claim[] {
+  const entries: ReferenceEntry[] = [];
+  let listed = false;
+  for (const line of text.split(/\r?\n/)) {
+    if (REFERENCE_HEADING.test(line)) { listed = true; continue; }
+    if (/^\s*#/.test(line)) listed = false;
+    const entry = referenceEntry(line, listed);
+    if (entry) entries.push(entry);
+  }
+  if (entries.length === 0) return claims;
+  const plain = (s: string | undefined): string => plainWords(s ?? '');
+  const forms = new Map(entries.map((e) => [e, { title: plain(e.title), authors: plain(e.authors) }]));
+  const used = new Set<ReferenceEntry>();
+  const out = claims.map((claim) => {
+    if (!isCitationClaim(claim)) return claim;
+    const c = claim.citation!;
+    const title = plain(c.title);
+    const firstAuthor = plain(c.authors).split(' ')[0]!;
+    const entry = entries.find((e) => (c.title !== undefined ? title === forms.get(e)!.title
+      : c.year === e.year && firstAuthor !== '' && forms.get(e)!.authors.startsWith(firstAuthor)));
+    if (!entry) return claim;
+    // A second citation of the same entry (the inline one) keeps its own words and still covers the entry.
+    if (used.has(entry) && c.title === undefined) return { ...claim, citation: { ...c, raw: entry.raw } };
+    used.add(entry);
+    const citation: CitationRef = { ...c, title: c.title ?? entry.title, authors: c.authors ?? entry.authors, year: c.year ?? entry.year, raw: entry.raw };
+    return { ...claim, citation, text: citationClaimText(citation) };
+  });
+  const ids = new Set(out.map((c) => c.id));
+  let n = 1;
+  for (const entry of entries) {
+    if (used.has(entry)) continue;
+    while (ids.has(`r${n}`)) n++;
+    const id = `r${n++}`;
+    out.push({ id, text: citationClaimText(entry), type: 'fact', importance: 3, citation: { ...entry }, coverageRecheck: true });
+  }
+  return out;
+}
+
 /**
  * The stretches of `text` the citation claims account for, normalized like
  * the per-sentence guarantee normalizes sentences: each citation's `raw`, or,

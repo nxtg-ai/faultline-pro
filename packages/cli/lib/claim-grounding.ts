@@ -136,8 +136,7 @@ const NOT_NAMES: ReadonlySet<string> = new Set([
  * script, a spelled number or a size word (MAGNITUDES). Spelled numbers in the
  * input count as their digits.
  */
-export function inventedTokens(claim: string, input: string): string[] {
-  const held = inputForms(input);
+export function inventedTokens(claim: string, input: string, held: InputForms = inputForms(input)): string[] {
   const out = addressesIn(claim).filter((address) => !input.includes(address));
   const list = tokens(claim);
   list.forEach((t, i) => {
@@ -209,12 +208,13 @@ function segmentsOf(text: string): string[] {
  * `sentences` are the scan's own, headings included. Order and other ids are unchanged.
  */
 export function groundClaims(input: string, claims: Claim[], sentences: readonly string[]): Claim[] {
+  const held = inputForms(input);
   const checked = claims.map((claim): Claim | 'invented' | undefined => {
     if (isCitationClaim(claim)) {
       const citation = groundCitation(claim.citation!, input);
       return citation ? { ...claim, citation, text: citationClaimText(citation) } : undefined;
     }
-    return inventedTokens(claim.text, input).length === 0 ? claim : 'invented';
+    return inventedTokens(claim.text, input, held).length === 0 ? claim : 'invented';
   });
   if (!checked.includes('invented')) return checked.filter((c): c is Claim => c !== undefined && c !== 'invented');
 
