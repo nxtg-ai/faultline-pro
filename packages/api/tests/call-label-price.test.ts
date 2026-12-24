@@ -12,7 +12,7 @@ const LABELS = [...new Set([
 
 describe('the price of each cost label', () => {
   it('finds the labels the engine writes', () => {
-    expect(LABELS).toEqual(expect.arrayContaining(['extraction', 'grounded-retrieve:gemini', 'grounded-verify:gemini', 'same-subject:gemini', 'open-figure:gemini']));
+    expect(LABELS).toEqual(expect.arrayContaining(['extraction', 'grounded-retrieve:gemini', 'grounded-verify:gemini', 'same-subject:gemini', 'open-figure:gemini', 'witness:gemini']));
   });
 
   it.each(LABELS)('%s on a model without a rate of its own is priced at a known one, never at 0', (callType) => {

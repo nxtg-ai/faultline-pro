@@ -20,12 +20,14 @@ const DOWNWARD = /^(?:under|less|fewer|below)/iu;
 /** Words after a figure that name no unit ("over 40 in 2025"). */
 const NO_UNIT: ReadonlySet<string> = new Set(['in', 'of', 'to', 'and', 'or', 'by', 'on', 'at', 'from', 'for', 'as', 'per', 'with', 'the', 'a', 'an', 'was', 'were', 'is', 'are', 'had', 'has', 'have', 'that', 'which', 'during', 'after', 'before', 'since', 'worldwide', 'annually']);
 
-interface Figure { value: number; unit: string[] }
+/** `value` in full, `size` the size word it was written with (1 for none), so "15 million" is read as given to the million. */
+interface Figure { value: number; size: number; unit: string[] }
 
 function figureOf(money: string, digits: string, size: string | undefined, after: string): Figure {
   const unit = /^(?:%|percent(?!\p{L}))/iu.test(after) ? ['%'] : after.toLowerCase().split(/\s+/).filter(Boolean);
   const words = unit.slice(0, unit.findIndex((w) => NO_UNIT.has(w)) === -1 ? unit.length : unit.findIndex((w) => NO_UNIT.has(w)));
-  return { value: Number(digits.replace(/,/g, '')) * (SIZE[size?.toLowerCase() ?? ''] ?? 1), unit: [...(money ? [money] : []), ...words.map((w) => (w.length > 3 ? w.replace(/s$/, '') : w))] };
+  const times = SIZE[size?.toLowerCase() ?? ''] ?? 1;
+  return { value: Number(digits.replace(/,/g, '')) * times, size: times, unit: [...(money ? [money] : []), ...words.map((w) => (w.length > 3 ? w.replace(/s$/, '') : w))] };
 }
 
 /** The same thing counted: money in one currency, a share, or the same first unit word ("cubic yard" is not "cubic mile"). */
@@ -49,6 +51,29 @@ export function farOpenFigure(claimText: string, explanation: string): boolean {
   return [...explanation.matchAll(ANY)].map((x) => figureOf(x[1]!, x[2]!, x[3], x[4] ?? ''))
     .some((f) => f.value > 0 && sameUnit(said, f) && (tooLow ? f.value / said.value : said.value / f.value) >= FAR);
 }
+
+const decimalsOf = (n: number): number => (String(n).split('.')[1] ?? '').length;
+/** True when `exact`, given only as precisely as `rounded` was written, is `rounded`. */
+function roundsTo(exact: number, rounded: Figure): boolean {
+  const as = Number((rounded.value / rounded.size).toPrecision(12));
+  return exact !== rounded.value && Math.abs(Number((exact / rounded.size).toFixed(decimalsOf(as))) - as) < 1e-9;
+}
+
+/**
+ * True when every figure a judge's explanation sets against the claim is one of the
+ * claim's own, rounded: "rose 10%" in the source, "10.3%" in the text. Neither is wrong.
+ * A year or figure in the explanation that the claim's own do not round to means there is
+ * more to the contradiction than rounding.
+ */
+export function onlyRounded(claimText: string, explanation: string): boolean {
+  const figures = (t: string): Figure[] => [...t.matchAll(ANY)].map((x) => figureOf(x[1]!, x[2]!, x[3], x[4] ?? '')).filter((f) => f.value > 0);
+  const own = figures(claimText);
+  const others = figures(explanation).filter((f) => !own.some((o) => o.value === f.value));
+  return others.length > 0 && others.every((f) => own.some((o) => sameUnit(o, f) && roundsTo(o.value, f)));
+}
+
+/** Added to the judge's explanation when its source only rounds the text's figure. */
+export const ROUNDED_NOTE = 'The source gives the same figure, rounded.';
 
 /** The Gemini responseSchema for the open-figure question. */
 export const GEMINI_OPEN_FIGURE_SCHEMA = {

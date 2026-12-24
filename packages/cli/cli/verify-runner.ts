@@ -22,9 +22,9 @@ import type { GroundingMode } from './grounding.js';
 import { consensusVerify, type NamedProvider } from '../consensus/consensus_engine.js';
 import { classifyApiError } from '../providers/extraction-error.js';
 import { OUT_OF_CREDITS_VERIFY_MESSAGE } from '../services/verify-error.js';
-import { abstainWithoutSource, firstPersonVerdict, guardVerdict, isNotCheckable, otherSubjectVerdict, referenceNotFoundVerdict, unnamedReferenceVerdict } from '../lib/verdict-guard.js';
+import { abstainWithoutSource, firstPersonVerdict, guardVerdict, isNotCheckable, otherSubjectVerdict, referenceNotFoundVerdict, unnamedReferenceVerdict, WITNESS_NOTE } from '../lib/verdict-guard.js';
 import { isCitationClaim, isUnnamedReference } from '../lib/citation.js';
-import { farOpenFigure, OPEN_FIGURE_NOTE } from '../lib/open-figure.js';
+import { farOpenFigure, onlyRounded, OPEN_FIGURE_NOTE, ROUNDED_NOTE } from '../lib/open-figure.js';
 import { attachEvidence, type EvidenceOptions } from '../evidence/passage.js';
 import { attachIndependentEvidence, type IndependentEvidenceOptions } from '../evidence/independent.js';
 import { checkCitationDoi, DOI_RETRIEVER, resolveDoiCheck, type DoiCheckOptions } from '../evidence/doi.js';
@@ -582,7 +582,10 @@ function notCheckedResult(claim: Claim, explanation: string, reason: Verificatio
  *
  * A claim that comes back contradicted gets one more question, when the provider
  * can answer it (askSameSubject): is that evidence about the same subject and time?
- * Unless the answer is yes, the claim reads unverified (otherSubjectVerdict). A
+ * Unless the answer is yes, the claim reads unverified (otherSubjectVerdict). Beside it
+ * the second witness says what the model knows itself (askWitness): a claim it knows to be
+ * right reads mixed, never contradicted. A source that only rounds the text's figure
+ * supports it (onlyRounded). A
  * supported claim with an open figure far from one in the judge's explanation gets one
  * question too (askOpenFigure): is that figure a fair way to put it? If not, it is contradicted.
  */
@@ -643,8 +646,13 @@ export async function retrieveThenVerify(
   // the judge, whose request is unchanged, and only then. No answer: the claim is not checked.
   if (judged.status === 'contradicted' && !isCitationClaim(claim) && typeof provider.askSameSubject === 'function') {
     try {
-      const answer = await provider.askSameSubject(claim, judged.explanation ?? '', sources);
+      const [answer, witness] = await Promise.all([
+        provider.askSameSubject(claim, judged.explanation ?? '', sources),
+        provider.askWitness ? provider.askWitness(claim).catch(() => 'unknown' as const) : 'unknown' as const,
+      ]);
       if (answer !== 'yes') judged = otherSubjectVerdict(judged, answer);
+      else if (onlyRounded(claim.text, judged.explanation ?? '')) judged = { ...judged, status: 'supported', explanation: `${judged.explanation} ${ROUNDED_NOTE}` };
+      else if (witness === 'supported') judged = { ...judged, status: 'mixed', explanation: `${judged.explanation} ${WITNESS_NOTE}` };
     } catch (err) {
       return notCheckedResult(claim, sanitizeVerifyError(err), classifyApiError(err));
     }

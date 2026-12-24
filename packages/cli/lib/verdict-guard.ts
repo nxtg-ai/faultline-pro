@@ -517,6 +517,9 @@ export function otherSubjectVerdict<T extends VerificationResult>(result: T, ans
   return { ...result, status: 'unverified', explanation: answer === 'no' ? OTHER_SUBJECT_EXPLANATION : SUBJECT_UNKNOWN_EXPLANATION };
 }
 
+/** Added to the explanation when the sources disagree with a claim the model knows to be right. */
+export const WITNESS_NOTE = 'A second check, made without these sources, holds the statement to be right, so it is not called wrong. Look at the sources.';
+
 /** The explanation a citation claim carries when the reference gives no title and no DOI, so no search can tell which work it means. */
 export const REFERENCE_UNNAMED_EXPLANATION =
   'This reference was read without a title or a DOI. The search found work by these authors, but that does not show that the cited work exists. Add its title or DOI to have it checked.';

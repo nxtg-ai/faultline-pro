@@ -12,7 +12,7 @@ import type { RetrievalOutcome } from '../providers/base_provider';
 import { RetrievalError } from '../providers/retrieval-error';
 import { abstainWithoutSource, notCheckableVerdict } from '../lib/verdict-guard';
 import { GEMINI_OPEN_FIGURE_SCHEMA, openFigureAnswerOf, openFigurePrompt } from '../lib/open-figure';
-import { GEMINI_CONTEXT_CALL_SCHEMA, GEMINI_SAME_SUBJECT_SCHEMA, contextCallPrompt, contextJudgeBlock, contextSearchTerms, ownLinkJudgeLine, sameSubjectAnswerOf, sameSubjectPrompt, type SameSubjectAnswer } from '../lib/claim-context';
+import { GEMINI_CONTEXT_CALL_SCHEMA, GEMINI_SAME_SUBJECT_SCHEMA, GEMINI_WITNESS_SCHEMA, contextCallPrompt, contextJudgeBlock, contextSearchTerms, ownLinkJudgeLine, sameSubjectAnswerOf, sameSubjectPrompt, witnessAnswerOf, witnessPrompt, type SameSubjectAnswer, type WitnessAnswer } from '../lib/claim-context';
 
 /**
  * The model used when FAULTLINE_GEMINI_MODEL is unset, and the one taken when
@@ -866,6 +866,10 @@ async function askJudge<A>(apiKey: string, prompt: string, schema: unknown, call
 /** Asked about a claim the judge has just called contradicted: is the evidence about the same subject and time (lib/claim-context.ts sameSubjectPrompt)? */
 export const askSameSubject = (claim: Claim, explanation: string, sources: Array<{ title: string; uri: string; snippet?: string }>, apiKey: string): Promise<SameSubjectAnswer> =>
   askJudge(apiKey, sameSubjectPrompt(claim, explanation, sources), GEMINI_SAME_SUBJECT_SCHEMA, 'same-subject:gemini', sameSubjectAnswerOf);
+
+/** The second witness about a claim the judge has just called contradicted: what the model knows itself (lib/claim-context.ts witnessPrompt). */
+export const askWitness = (claim: Claim, apiKey: string): Promise<WitnessAnswer> =>
+  askJudge(apiKey, witnessPrompt(claim), GEMINI_WITNESS_SCHEMA, 'witness:gemini', witnessAnswerOf);
 
 /** Asked about a supported claim with a far-off open figure: is it a fair way to put it (lib/open-figure.ts openFigurePrompt)? */
 export const askOpenFigure = (claim: Claim, explanation: string, apiKey: string): Promise<'yes' | 'no'> =>

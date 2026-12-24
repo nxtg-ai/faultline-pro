@@ -377,6 +377,40 @@ export function sameSubjectAnswerOf(reply: unknown): SameSubjectAnswer | undefin
   return SAME_SUBJECT_ANSWERS.find((a) => a === same?.same);
 }
 
+/** What the second witness can answer (witnessPrompt). */
+export const WITNESS_ANSWERS = ['supported', 'contradicted', 'unknown'] as const;
+export type WitnessAnswer = (typeof WITNESS_ANSWERS)[number];
+
+/** The Gemini responseSchema for the second witness. */
+export const GEMINI_WITNESS_SCHEMA = {
+  type: 'OBJECT',
+  properties: { known: { type: 'STRING' }, verdict: { type: 'STRING', enum: [...WITNESS_ANSWERS] } },
+  required: ['known', 'verdict'],
+  propertyOrdering: ['known', 'verdict'],
+} as const;
+
+/**
+ * The second witness, asked only about a claim the judge has just called contradicted:
+ * what does the model know about it itself? It sees neither the sources nor the judge's
+ * reason, so it cannot repeat a mistake made with them. A claim it knows to be right is
+ * never called false. On 80 right alarms it said "supported" 0 times, on 23 wrong ones
+ * 10 times and "contradicted" 0 times (2026-12-24, gemini-3.1-pro-preview).
+ */
+export function witnessPrompt(claim: Pick<Claim, 'text' | 'context'>): string {
+  const about = contextEntries(claim).map(([field, value]) => `- ${FIELD_LABELS[field]}: ${value.trim()}`).join('\n');
+  return `From what you know, without searching: does this claim hold up?
+
+Claim: ${JSON.stringify(claim.text)}
+${about ? `What it is about, copied from the text it was taken from:\n${about}\n` : ''}
+Answer with JSON: "known" (what you know about exactly this, one sentence, or "nothing") and "verdict": "supported" (you know it is right, also when a figure is rounded or put in the usual words), "contradicted" (you know a different fact), or "unknown" (you do not know this fact well enough).`;
+}
+
+/** The answer in a reply to witnessPrompt, or undefined when it holds none. */
+export function witnessAnswerOf(reply: unknown): WitnessAnswer | undefined {
+  const verdict = ((Array.isArray(reply) ? reply[0] : reply) as { verdict?: unknown } | null | undefined)?.verdict;
+  return WITNESS_ANSWERS.find((a) => a === verdict);
+}
+
 /**
  * The line the judge prompt gets for a claim whose source sentence holds its
  * own markdown link or bare URL (Claim.ownLink), each line prefixed by

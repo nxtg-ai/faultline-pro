@@ -1,4 +1,4 @@
-import type { SameSubjectAnswer } from '../lib/claim-context';
+import type { SameSubjectAnswer, WitnessAnswer } from '../lib/claim-context';
 import type { Claim, VerificationResult, Source, RetrievalStatus } from '../types';
 
 export interface ImageInput {
@@ -93,6 +93,12 @@ export interface LLMProvider {
    * without it keeps its verdict.
    */
   askSameSubject?(claim: Claim, explanation: string, sources: Source[]): Promise<SameSubjectAnswer>;
+  /**
+   * The second witness (optional), asked about the same claims as askSameSubject: what the
+   * model knows itself, shown neither the sources nor the reason. A claim it knows to be
+   * right is never called false. When it rejects, the evidence alone decides.
+   */
+  askWitness?(claim: Claim): Promise<WitnessAnswer>;
   /**
    * Asked (optional) only about a supported claim whose open figure is far from one in the
    * judge's explanation (lib/open-figure.ts farOpenFigure): is it a fair way to state that
