@@ -22,6 +22,11 @@ export GEMINI_API_KEY=your-key
 faultline scan --input report.txt
 ```
 
+Two things to know with your own Gemini key (0.12.4):
+
+- **Turn on billing for the key.** Google's web search is not part of the free tier.
+- **With a Gemini key alone, most claims read `unverified` for now.** The newer Gemini models often answer without searching, and Faultline gives no verdict without a source. The next release changes how it searches. Two ways give sources today: a hosted key (`FAULTLINE_API_KEY`), or `FAULTLINE_GROUNDING=parallel` with your own `PARALLEL_API_KEY` beside the Gemini key.
+
 With no provider key and no `FAULTLINE_API_KEY`, `scan` and `guard` say that nothing was checked and exit. They do not invent a verdict. `--provider mock` is the explicit, labelled-synthetic option for CI wiring.
 
 Check piped agent output and gate on the verdict:
@@ -39,7 +44,7 @@ Set `FAULTLINE_API_KEY` to run `scan --input`, `scan --file` and `guard` on the 
 Faultline decomposes AI-generated text into atomic claims, then runs a four-phase forensic pipeline:
 
 1. **Extract** — Break text into atomic claims classified by type (fact, interpretation, opinion) and importance (1--5).
-2. **Verify** — Verify each claim against live web sources. Produce a verdict (supported, contradicted, mixed, unverified) with a calibrated confidence score.
+2. **Verify** — Search the web for each claim and judge it on the sources found. Produce a verdict (supported, contradicted, mixed, unverified) with a calibrated confidence score. A claim with no source found reads unverified.
 3. **Synthesize** — Score overall risk (Low / Medium / High / Critical). Detect the weakest-link claim. Map claim dependencies into a graph.
 4. **Refine** — Classify under EU AI Act risk tiers. Generate a critique of failed claims and an improved prompt that forces rigor.
 

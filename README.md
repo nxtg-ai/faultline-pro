@@ -135,6 +135,8 @@ Switch providers with `--provider <name>`. No code changes required. With no pro
 
 **Step 1:** Get a Gemini key: [aistudio.google.com/apikey](https://aistudio.google.com/apikey). Turn on billing for it: Google's web search is not part of the free tier, and without a search no claim gets a verdict.
 
+With a Gemini key alone, most claims read `unverified` in 0.12.4: the newer Gemini models often answer without searching, and Faultline gives no verdict without a source. The next release changes how it searches. Two ways give sources today: a hosted key (`FAULTLINE_API_KEY`), or `FAULTLINE_GROUNDING=parallel` with your own `PARALLEL_API_KEY` beside the Gemini key.
+
 **Step 2:**
 
 ```bash
