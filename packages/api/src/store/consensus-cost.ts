@@ -104,6 +104,8 @@ export const CALLTYPE_DEFAULT_MODEL: Record<string, string> = {
   'grounded-verify:openai': 'gpt-4o-mini',
   'grounded-verify:claude': 'claude-opus-4-8',
   'grounded-verify:gemini': 'gemini-3.5-flash-lite',
+  'grounded-retrieve:gemini': 'gemini-3.5-flash-lite',
+  'critique:gemini':        'gemini-3.5-flash-lite',
   'web_search':             'gpt-4o',
   // A Parallel leg always carries its mode label; this is the default mode, for a leg that lost it.
   'parallel-search':        'parallel-search-advanced',
