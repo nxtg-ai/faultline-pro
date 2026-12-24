@@ -160,8 +160,10 @@ function repeatsAuthors(title: string | undefined, authors: string | undefined):
   return names !== '' && nameWordsOf(title) === names;
 }
 
-/** A web address, a site ("nature.com") or a markdown link: where a source is, not what it is called. */
-const ADDRESS = /^(?:\[[^\]]*\]\(\S*\)?|https?:\S+|www\.\S+|[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|net|edu|gov|int|info|io|ai|eu|uk|us|ca|au|de|fr)(?:\/\S*)?)$/u;
+/** The text of a title given as a markdown link ("[Deep learning](https://...)"). */
+const LINKED_TITLE = /^\[([^\]]*)\]\(\S*\)?$/;
+/** A web address or a site ("nature.com"): where a source is, not what it is called. */
+const ADDRESS = /^(?:https?:\S+|www\.\S+|[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|net|edu|gov|int|info|io|ai|eu|uk|us|ca|au|de|fr)(?:\/\S*)?)$/u;
 
 /** What an in-text citation has and a title does not: "et al.", or a year at its end. */
 const CITED_BY_NAME = /\bet al\b|\b(?:\d{4}[a-z]?|n\.d\.?)\)?$/i;
@@ -185,7 +187,8 @@ export function sanitizeCitation(value: unknown): CitationRef | undefined {
     doi: normalizeDoi(v.doi) ?? (raw ? findDoiInText(raw) : null) ?? undefined,
     raw,
   };
-  if (citation.title && ADDRESS.test(citation.title)) delete citation.title;
+  const title = citation.title?.replace(LINKED_TITLE, '$1').trim();
+  citation.title = title && !ADDRESS.test(title) ? title : undefined;
   if (repeatsAuthors(citation.title, citation.authors)) {
     // Asked for a title, the model gave "Vaswani et al., 2017" for that in-text citation in
     // 2 of 16 replies (2026-12-24): no work is called that. Otherwise the work has no
