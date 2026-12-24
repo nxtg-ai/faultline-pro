@@ -328,8 +328,8 @@ export const extractClaims = async (text: string, apiKey: string, image?: { data
 
 /** How a claim's search is asked for. The second wording runs only when the first came back without a source. */
 const SEARCH_REQUESTS: ReadonlyArray<(claim: string) => string> = [
-  (claim) => `Search the web for evidence relevant to this claim. Return what you found: one line for each source, with its site and the exact figures, dates and names it gives.\n\nClaim: "${claim}"`,
-  (claim) => `Use Google Search now. Search query: ${claim}\n\nReturn what the results say: one line for each source, with its site and the exact figures, dates and names it gives.`,
+  (claim) => `Search the web for evidence relevant to this claim. Return what you found: one line for each source, with its site and what it says about the claim, in a full sentence with its exact figures, dates and names.\n\nClaim: "${claim}"`,
+  (claim) => `Use Google Search now. Search query: ${claim}\n\nReturn what the results say: one line for each source, with its site and what it says about the claim, in a full sentence with its exact figures, dates and names.`,
 ];
 
 /** The model Google says answered, or the one that was asked when the reply does not say. */
@@ -365,7 +365,7 @@ function groundedSourcesOf(response: any): Array<{ title: string; uri: string }>
  * would send such a user round in circles.
  */
 export const SEARCH_REFUSED_EXPLANATION =
-  "Google refused the web search for this claim, so it was not checked. Web search is not part of Google's free tier: turn on billing for the key. If billing is on, this is a rate limit: run the scan again shortly.";
+  "Google refused the web search for this claim, so it was not checked. Web search is not part of Google's free tier: turn on billing for the key. If billing is on, a limit was reached: a limit per minute clears shortly, Google's daily limit on searches at midnight Pacific time.";
 
 /** The search of verifyClaim was refused with a rate or quota limit. */
 class SearchRefusedError extends Error {}

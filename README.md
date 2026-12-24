@@ -24,8 +24,8 @@ The hosted API ships three governance records as code: a risk register export (`
 | Item | State | How checked |
 |---|---|---|
 | Release stage | **Alpha.** Limits and features may change; no SLA | `GET /health` reports `stage: alpha` |
-| CLI on npm | `@nxtg/faultline` 0.12.5 | `npm view @nxtg/faultline version` |
-| Hosted API | `https://faultline-api.fly.dev`, version 0.12.5 | `curl https://faultline-api.fly.dev/health` |
+| CLI on npm | `@nxtg/faultline` 0.12.6 | `npm view @nxtg/faultline version` |
+| Hosted API | `https://faultline-api.fly.dev`, version 0.12.6 | `curl https://faultline-api.fly.dev/health` |
 | Hosted MCP endpoint | `https://faultline-api.fly.dev/mcp` (streamable HTTP, header `X-API-Key`, tool `verify_claims`); listed in the official MCP Registry as `io.github.nxtg-ai/faultline`. A request without a key gets `401` | `server.json`; live `initialize` 2026-11-20 |
 | Web app | https://faultline.nxtg.ai (separate repo, `faultline-web`, on Vercel) | live pricing page read 2026-11-20 |
 | Plans | Free 5 scans/month (3 without an account). Personal $19/mo, 100 scans. Pro $49/mo, 500 scans. No plan includes an API key today. Enterprise: custom, scan allowance set in the contract | https://faultline.nxtg.ai/pricing |
@@ -292,7 +292,7 @@ Input: AI-generated text / PDF / image
 
 ```
 packages/
-├── cli/                  # @nxtg/faultline (npm 0.12.5): CLI + scan engine
+├── cli/                  # @nxtg/faultline (npm 0.12.6): CLI + scan engine
 │   ├── cli/              # Commands: scan, guard, report, watch, critique, graph, weakest, compare…
 │   ├── providers/        # Gemini, Claude, OpenAI, Perplexity, Mock adapters
 │   ├── compliance/       # EU AI Act risk categories

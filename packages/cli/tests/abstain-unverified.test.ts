@@ -46,10 +46,11 @@ const NO_RESULTS = '{"status":"contradicted","explanation":"No search results we
  * arm run, before and after on the same seeded 200 claims, is owed before this wording ships.
  * The own-search wording is now three prompts: the search, its second wording, and geminiGrounded,
  * the judge (was 9688389c9afec158). It was measured on 61 claims on 2026-12-24 (GoPMO 1.18.11.36).
+ * 0.12.6 changed the two search wordings (were b82f00adcfecdf5a and cfcd4af13ebb9c55), measured on the same 61 claims that day.
  */
 const FINGERPRINTS = {
-  geminiSearch: 'b82f00adcfecdf5a',
-  geminiSearchAgain: 'cfcd4af13ebb9c55',
+  geminiSearch: 'f8aefe53c2e3dc92',
+  geminiSearchAgain: 'c7d713557108873d',
   geminiGrounded: '2a687501058a3837',
   geminiParallel: 'e32c1d64f20a71f8',
   geminiConsensus: 'a32aa1bab5a7acde',
