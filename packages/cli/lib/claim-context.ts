@@ -292,7 +292,7 @@ export function selfIntroducedName(text: string): string | undefined {
 export const CONTEXT_FIELD_RULE = `A reader will see each claim alone. For each claim, copy from the text, word for word, what that reader needs to know what the claim is about:
 - subject: the NAME of the thing, person, organization, place, study or event the claim is about. Look in the headings and in the sentences before the claim, also far before it. Give the most specific name the text gives. A plain noun is not a name ("Output", "Visitors", "Fuel spend"): give the name of the company, place, study or project whose output, visitors or fuel spend it is. This includes first person (I, we, our, ours, us, my, me): copy the name of the person or organization the text says is speaking. For a share or a count with no group ("Ninety-seven percent saw ..."), copy the group that was asked or measured
 - scope: the group, place or condition the claim is limited to. When the claim is a finding or a figure of one survey, study, trial or report the text names, copy that name with its publisher
-- time: the year, period or date the claim is about, as a year, a date or a named period; never a relative one ("a year earlier")
+- time: the year, period or date the claim is about, as a year, a date or a named period; never a relative one ("a year earlier"). A figure nearly always belongs to one: when the claim gives none, take it from the sentence before, the heading or the title
 - baseline: what a comparison or change in the claim is measured against
 Leave out any field the claim's own text already states, and any field the text does not give. Never use words that are not in the text.`;
 
