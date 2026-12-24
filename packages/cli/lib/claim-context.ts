@@ -519,10 +519,9 @@ const FIELD_LABELS: Record<ContextField, string> = {
 /**
  * The judge prompt's context block, each line prefixed by `indent`, starting
  * with a blank line. '' when the claim has no context, so a prompt built with it
- * is byte-identical to one built without it. `searchHint` adds the line that asks
- * a judge with its own search tool to search for the context terms.
+ * is byte-identical to one built without it.
  */
-export function contextJudgeBlock(claim: Pick<Claim, 'text' | 'context'>, indent: string, searchHint = false): string {
+export function contextJudgeBlock(claim: Pick<Claim, 'text' | 'context'>, indent: string): string {
   const entries = contextEntries(claim);
   if (entries.length === 0) return '';
   const lines = [
@@ -530,8 +529,6 @@ export function contextJudgeBlock(claim: Pick<Claim, 'text' | 'context'>, indent
     ...entries.map(([field, value]) => `- ${FIELD_LABELS[field]}: ${value.trim()}`),
     'Evidence about a different subject, scope, time or baseline neither supports nor contradicts the claim.',
   ];
-  const terms = searchHint ? contextSearchTerms(claim) : '';
-  if (terms !== '') lines.push(`When you search, include: ${terms}`);
   return `\n\n${lines.map((line) => `${indent}${line}`).join('\n')}`;
 }
 
