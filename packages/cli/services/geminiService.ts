@@ -326,17 +326,79 @@ export const extractClaims = async (text: string, apiKey: string, image?: { data
   return parseExtractedClaims(cleanJson(response.text));
 };
 
+/** How a claim's search is asked for. The second wording runs only when the first came back without a source. */
+const SEARCH_REQUESTS: ReadonlyArray<(claim: string) => string> = [
+  (claim) => `Search the web for evidence relevant to this claim. Return what you found: one line for each source, with its site and the exact figures, dates and names it gives.\n\nClaim: "${claim}"`,
+  (claim) => `Use Google Search now. Search query: ${claim}\n\nReturn what the results say: one line for each source, with its site and the exact figures, dates and names it gives.`,
+];
+
+/** The pages a grounded reply lists, each once. A chunk without a web uri is not a source the reader can open. */
+function groundedSourcesOf(response: any): Array<{ title: string; uri: string }> {
+  const chunks = response?.candidates?.[0]?.groundingMetadata?.groundingChunks;
+  if (!Array.isArray(chunks)) return [];
+  const sources = chunks
+    .filter((chunk: any) => typeof chunk?.web?.uri === 'string' && chunk.web.uri.length > 0)
+    .map((chunk: any) => ({ title: chunk.web.title || 'Source', uri: chunk.web.uri as string }));
+  return sources.filter((v, i, a) => a.findIndex((t) => t.uri === v.uri) === i);
+}
+
+/**
+ * The search half of verifyClaim: Google Search through the judge model, asked
+ * only to report what it finds. Asked to search and judge in one request, the
+ * Gemini 3 models searched for about half of the claims and answered the rest
+ * from memory, which gives no source and so no verdict (GoPMO 1.18.11.36).
+ * `reply` is the last one; `sources` is empty when neither request searched.
+ */
+async function searchForClaim(claimText: string, ai: ReturnType<typeof getClient>): Promise<{ reply: any; sources: Array<{ title: string; uri: string }>; truncated: boolean }> {
+  let reply: any;
+  for (const ask of SEARCH_REQUESTS) {
+    const answered = await callJudge(ai, (model) => ({
+      model,
+      contents: ask(claimText),
+      config: { ...geminiCeilingConfig('verify'), tools: [{ googleSearch: {} }] },
+    }), true);
+    reply = answered.response;
+    recordGeminiUsage(reply, true, 'grounded-retrieve:gemini', answered.model);
+    if (isGeminiTruncated(reply)) return { reply, sources: [], truncated: true };
+    const sources = groundedSourcesOf(reply);
+    if (sources.length > 0) return { reply, sources, truncated: false };
+  }
+  return { reply, sources: [], truncated: false };
+}
+
+/**
+ * Verify one claim with Google alone: search first (searchForClaim), then judge
+ * the claim against what the search reported, in a second request that has no
+ * search tool. No source found: no judge call, and the claim is reported as
+ * unverified (abstainWithoutSource).
+ */
 export const verifyClaim = async (claim: Claim, apiKey: string): Promise<VerificationResult> => {
   if (!apiKey) throw new Error("API Key required");
 
-  const prompt = `
+  try {
+    const ai = getClient(apiKey);
+    const search = await searchForClaim(claim.text, ai);
+    // A search cut at its ceiling is not a search that found nothing.
+    if (search.truncated) return truncatedVerdict(claim.id);
+    const retrievedAt = new Date().toISOString();
+    if (search.sources.length === 0) {
+      return abstainWithoutSource({
+        claimId: claim.id, status: 'supported', explanation: '', sources: [],
+        ...searchSuggestionsOf(search.reply?.candidates?.[0]?.groundingMetadata),
+        provenance: { provider: 'gemini', model: GEMINI_MODEL, verifiedAt: retrievedAt, retriever: 'gemini-grounding', retrievedAt },
+      });
+    }
+
+    const prompt = `
     You are a structural engineer for information integrity.
-    Stress-test this claim using the provided Google Search tool.
+    Stress-test this claim using ONLY the search findings below. Do not use your own knowledge.
 
     Claim: "${claim.text}"
 
-    1. Search for evidence.
-    2. Determine if the claim holds up ("supported"), fails ("contradicted"), or is inconclusive ("mixed").
+    Search findings:
+    ${String(search.reply.text ?? '').trim()}
+
+    Determine if the claim holds up ("supported"), fails ("contradicted"), or is inconclusive ("mixed").
 
     CALIBRATION RULE — apply before returning status:
     Use "mixed" when ANY of these conditions hold:
@@ -347,40 +409,25 @@ export const verifyClaim = async (claim: Claim, apiKey: string): Promise<Verific
     - Scientific consensus is actively contested in peer-reviewed literature or has shifted in the last decade
     Use "contradicted" ONLY when the preponderance of robust, consistent evidence clearly refutes the claim with no meaningful body of contrary peer-reviewed evidence.
     When in doubt between "contradicted" and "mixed", always choose "mixed".
+    ROUNDING RULE: a figure in the claim that the finding's figure rounds to agrees with it (8,849 and 8,848.86).
 
     ${SOURCES_ADDRESS_RULE}
 
-    OUTPUT INSTRUCTION:
-    Return strictly a JSON object. Do not include markdown formatting or preamble.
-    JSON Format:
-    {
-      "status": "supported" | "contradicted" | "mixed" | "unverified",
-      "${SOURCES_ADDRESS_KEY}": true | false,
-      "explanation": "Concise engineering assessment (max 2 sentences)."
-    }
+    Return strictly a JSON object. No markdown, no preamble.
+    { "status": "supported" | "contradicted" | "mixed" | "unverified", "${SOURCES_ADDRESS_KEY}": true | false, "explanation": "Concise engineering assessment (max 2 sentences)." }
   `;
-
-  try {
-    const ai = getClient(apiKey);
     // A rate limit on GEMINI_MODEL is retried once on GEMINI_FALLBACK_MODEL (callJudge).
     const { response, model, fallback } = await callJudge(ai, (judgeModel) => ({
       model: judgeModel,
       contents: prompt,
-      config: {
-        ...geminiCeilingConfig('verify'),
-        tools: [{ googleSearch: {} }],
-        // As before, no responseMimeType or responseSchema with the googleSearch tool;
-        // whether the models in use accept a schema with it has not been re-checked.
-        // We rely on the prompt and cleanJson; readVerdictReply takes a one-element array.
-      }
+      // No search tool here, so Gemini can be held to one JSON object (as in verifyClaimGrounded).
+      config: { ...geminiCeilingConfig('verifyGrounded'), responseMimeType: 'application/json', responseSchema: geminiVerdictSchema(true) },
     }), true);
 
     // Priced at the rates of the model that answered, the fallback included.
-    recordGeminiUsage(response, true, 'grounded-verify:gemini', model);
+    recordGeminiUsage(response, false, 'grounded-verify:gemini', model);
     // A reply cut at its ceiling is not a verdict, even if the part that arrived parses.
     if (isGeminiTruncated(response)) return truncatedVerdict(claim.id);
-    // The grounded request searched and judged in one call, so retrieval and
-    // verdict share this moment (Honor System #2, GoPMO 1.18.11.3 P1a).
     const returnedAt = new Date().toISOString();
     const servedModel = typeof (response as { modelVersion?: unknown }).modelVersion === 'string'
       && (response as { modelVersion: string }).modelVersion.length > 0
@@ -395,24 +442,6 @@ export const verifyClaim = async (claim: Claim, apiKey: string): Promise<Verific
       return unparseableVerdict(claim.id);
     }
 
-    const sources: Array<{ title: string; uri: string }> = [];
-
-    // Extract sources from grounding chunks
-    const chunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks;
-    if (chunks) {
-      chunks.forEach((chunk: any) => {
-        // A chunk without a web uri is not a source the reader can open.
-        if (typeof chunk.web?.uri === 'string' && chunk.web.uri.length > 0) {
-          sources.push({
-            title: chunk.web.title || 'Source',
-            uri: chunk.web.uri
-          });
-        }
-      });
-    }
-
-    const uniqueSources = sources.filter((v, i, a) => a.findIndex(t => t.uri === v.uri) === i);
-
     // A definite verdict with no source the reader can open is reported as
     // unverified (abstainWithoutSource); absence of evidence is not a verdict.
     // A reply saying the sources do not address the claim makes it not
@@ -421,10 +450,10 @@ export const verifyClaim = async (claim: Claim, apiKey: string): Promise<Verific
       claimId: claim.id,
       status: verdict.status,
       explanation: verdict.explanation,
-      sources: uniqueSources.slice(0, 3),
-      ...searchSuggestionsOf(response.candidates?.[0]?.groundingMetadata),
+      sources: search.sources.slice(0, 3),
+      ...searchSuggestionsOf(search.reply.candidates?.[0]?.groundingMetadata),
       provenance: {
-        provider: 'gemini', model: servedModel, verifiedAt: returnedAt, retriever: 'gemini-grounding', retrievedAt: returnedAt,
+        provider: 'gemini', model: servedModel, verifiedAt: returnedAt, retriever: 'gemini-grounding', retrievedAt,
         ...(fallback ? { judgeFallback: true } : {}),
       },
       ...(verdict.sourcesAddressClaim === false ? { notCheckable: true } : {}),
