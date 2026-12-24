@@ -33,6 +33,8 @@ npm publishing runs in GitHub Actions with OIDC trusted publishing (npm retired 
 5. `git tag -a vX.Y.Z -m vX.Y.Z && git push origin vX.Y.Z`.
 6. `gh release create vX.Y.Z --title vX.Y.Z --notes-file <the CHANGELOG section> --prerelease`. Keep `--prerelease` while the release stage is alpha or beta (release-stage skill §3.7).
 
+**The package's own model names** (GoPMO 1.18.11.35). A user's own key runs the default models built into the package, not the ones our server is set to. When a default changes in `packages/cli/services/geminiService.ts` or in a provider file, change the rows `faultline/npm-default-*` in the fleet's model registry (`~/ASIF/governance/production-models.json`) in the same step: the weekly check of model end dates reads that file. 0.12.3 asked for a retired model for five weeks because no row named it.
+
 **Release stage** (dx3-pm owns the value; registry `~/ASIF/governance/product-maturity-registry.yml`): Faultline is **alpha**. The one constant is `packages/cli/cli/release-stage.ts`; it drives `faultline version` and `GET /health` `stage`. `packages/cli/tests/release-stage.test.ts` fails until README, npm README, llms.txt and the CHANGELOG stage line match it. Never put the stage in the SemVer string. On a promotion: registry first (dx3-pm, founder rules beta and up), then flip the constant, fix what the test names, release.
 7. `gh workflow run publish.yml --ref vX.Y.Z`, then `gh run watch`.
 8. Verify all four agree: `npm view @nxtg/faultline version`, `/health` version, tag, then `gh workflow run version-parity.yml` must pass.
