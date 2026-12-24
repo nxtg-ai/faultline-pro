@@ -83,7 +83,7 @@ export const AREAS = {
   ],
   judging: [
     /^packages\/cli\/(providers|consensus|evidence|analysis|services|rules|compliance)\//,
-    /^packages\/cli\/lib\/(citation|overall-risk|verdict-guard|recheck-allowance)\.ts$/,
+    /^packages\/cli\/lib\/(citation|overall-risk|verdict-guard|recheck-allowance|claim-[^/]+|open-figure|self-copy|ai-markup|disposition)\.ts$/,
     /^packages\/cli\/cli\/(scan|full-scan|local-scan|extract|verify-runner|verify-cap|verdict|grounding|aggregate|critique|weakest)\.ts$/,
     /^packages\/cli\/types\.ts$/,
     /^packages\/api\/src\/(lib|plugins)\/(evidence|grounding|extraction-failure|verify-cap|consensus-voters)\.ts$/,
