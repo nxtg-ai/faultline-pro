@@ -517,9 +517,13 @@ export function isReadFromAddress(text: string, claimText: string): boolean {
 
 /** The text's sentences in place of `count` facts read out of its addresses: that many are claims like any other, further ones free re-checks. */
 function sentencesInstead(text: string, claims: Claim[], count: number): Claim[] {
-  let left = count;
-  return guaranteeClaimPerSentence(text, claims).map((claim) => {
-    if (claim.coverageRecheck !== true || left-- <= 0) return claim;
+  const covered = guaranteeClaimPerSentence(text, claims);
+  const free = covered.filter((c) => c.coverageRecheck === true);
+  // A sentence with an address in it comes first: the wording was read there.
+  const linked = (c: Claim): boolean => withoutAddresses(c.text) !== c.text;
+  const chosen = new Set([...free.filter(linked), ...free.filter((c) => !linked(c))].slice(0, count));
+  return covered.map((claim) => {
+    if (!chosen.has(claim)) return claim;
     const { coverageRecheck: _free, ...own } = claim;
     return own;
   });
@@ -1337,8 +1341,9 @@ async function claimsOfText(input: string, provider: Pick<LLMProvider, 'extractC
     const facts = (list: Claim[]): number => list.filter((c) => c.type === 'fact').length;
     const grounded = groundClaims(text, stated, sentencesOf(text).map((s) => s.text)).filter((c) => !isNamedSourceOnly(text, c));
     const own = inWritersWords(text, mergeRepeatedCitations(grounded));
-    // The reply did hold facts, all of them read out of addresses: that is no failed extraction.
-    const covered = facts(stated) === 0 && facts(extracted) > 0 ? sentencesInstead(text, own, facts(extracted)) : guaranteeFactCoverage(text, own);
+    // A reply whose facts were read out of addresses is no failed extraction.
+    const dropped = facts(extracted) - facts(stated);
+    const covered = facts(own) === 0 && dropped > 0 ? sentencesInstead(text, own, dropped) : guaranteeFactCoverage(text, own);
     return markSourceSentences(text, markFirstPersonSources(text, markOwnLinks(text, await addClaimContext(text, covered, provider))));
   } finally {
     forgetTexts();

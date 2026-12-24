@@ -282,11 +282,13 @@ describe('a bare address never becomes a claim with a label of ours', () => {
   it.each([
     ['The company closed its Oslo office last year (https://example.org/northwind-closed-oslo-office).', ['Northwind closed Oslo office'], 1],
     ['The company closed its Oslo office last year (https://example.org/northwind-closed-oslo-office). Its fleet grew to 40 ships in 2025.', ['Northwind closed Oslo office'], 1],
+    ['Here is this week\'s reading for you all. The company closed its Oslo office last year (https://example.org/northwind-closed-oslo-office).', ['Northwind closed Oslo office'], 1],
+    ['The company closed its Oslo office last year.\nSource: [Harbour News](https://example.org/northwind-closed-oslo-office)', ['Northwind closed Oslo office', { title: 'Harbour News' }], 1],
     ['https://example.org/harbour-gift-trends-2026', ['harbour gift trends 2026'], 0],
   ])('scan(): when that wording was the only fact, the text\'s own sentences are checked: %s', async (text, extracted, billed) => {
     registerProvider('only-address-fixture', () => ({
       name: 'Only address fixture', modelId: 'fixture-v1',
-      extractClaims: async (): Promise<Claim[]> => extracted.map((t, i) => ({ id: `c${i + 1}`, text: t, type: 'fact', importance: 2 })),
+      extractClaims: async (): Promise<Claim[]> => extracted.map((t, i) => (typeof t === 'string' ? { id: `c${i + 1}`, text: t, type: 'fact', importance: 2 } : { id: `c${i + 1}`, text: `The work "${t.title}" exists as cited.`, type: 'fact', importance: 3, citation: t })),
       verifyClaim: async (c: Claim) => ({ claimId: c.id, status: 'supported', explanation: 'ok', sources: [] }),
       generateCritiqueAndPrompt: async () => ({ critique: '', improvedPrompt: '' }),
     }) as never);
@@ -295,7 +297,7 @@ describe('a bare address never becomes a claim with a label of ours', () => {
       const { claims } = await scan(text, 'only-address-fixture');
       expect(claims.map((c) => c.text)).not.toContain(extracted[0]);
       expect(claims.filter((c) => c.coverageRecheck !== true)).toHaveLength(billed);
-      if (billed > 0) expect(claims[0]!.text).toContain('The company closed its Oslo office last year');
+      if (billed > 0) expect(claims.find((c) => c.coverageRecheck !== true)!.text).toContain('The company closed its Oslo office last year');
       if (text.includes('fleet')) expect(claims.some((c) => c.text.includes('40 ships') && c.coverageRecheck === true)).toBe(true);
     } finally { if (saved === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = saved; }
   });
