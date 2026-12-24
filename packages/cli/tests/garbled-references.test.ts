@@ -88,6 +88,11 @@ describe('what the model leaves out is never guessed from the reference', () => 
       expect(claimOf({ title, authors: 'World Health Organization', year: '2024' }).citation).toEqual({ authors: 'World Health Organization', year: '2024' });
     });
 
+  it('a title printed as a link is its text', () => {
+    expect(claimOf({ title: '[Attention Is All You Need](https://arxiv.org/abs/1706.03762)', authors: 'Vaswani et al.', year: '2017' }).text)
+      .toBe('The work "Attention Is All You Need" by Vaswani et al. (2017) exists as cited.');
+  });
+
   it.each(['Silence', 'Node.js', 'Node.js in practice', 'St. Louis', 'U.S. trade', 'E.T.'])('%s is a title', (title) => {
     expect(claimOf({ title }).citation).toEqual({ title });
   });
