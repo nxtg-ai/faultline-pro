@@ -140,10 +140,10 @@ describe('wired into the server', () => {
       const second = buildServer();
       await second.ready();
       await second.close();
-      await captureUsage(async () => { recordUsage(judgeLeg('gemini-2.5-flash')); });
+      await captureUsage(async () => { recordUsage(judgeLeg('gemini-3.5-flash-lite')); });
       const body = (await server.inject({ method: 'GET', url: '/usage', headers: { 'x-api-key': 'judge-count-admin-key' } })).json();
       expect(body.judgeModels.total).toBe(1);
-      expect(body.judgeModels.byModel).toEqual({ 'gemini-2.5-flash': 1 });
+      expect(body.judgeModels.byModel).toEqual({ 'gemini-3.5-flash-lite': 1 });
       expect(body.judgeModels.fallbackCalls).toBe(0);
       expect(body.judgeModels.alertShare).toBe(0.10);
     } finally {

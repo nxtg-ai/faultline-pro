@@ -104,7 +104,7 @@ describe('buildManagedCostEvent: fallback estimate priced by the stage providers
     const expected = computeScanCost(tokensIn, tokensOut, 0, 'gemini') + computeScanCost(0, 0, 5, 'gemini');
     expect(expected).toBeGreaterThan(0);
     expect(ev.costUsd).toBeCloseTo(expected, 10);
-    expect(ev.modelId).toBe('gemini-2.5-flash');
+    expect(ev.modelId).toBe('gemini-3.5-flash-lite');
   });
 
   it('matches the single-provider estimate when every stage runs on the outer provider', () => {

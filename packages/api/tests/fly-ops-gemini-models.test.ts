@@ -175,7 +175,7 @@ describe('gemini-4-carbon in the spend ledger', () => {
 // CONFIGURED id, gemini-4-carbon, which is the key the rate table prices. The Google-grounded judge's
 // provenance records the SERVED modelVersion Google returns, e.g. gemini-4-carbon-001, which has no
 // row. A leg carrying the served version would miss the carbon row and be priced at its call type's
-// default model (gemini-2.5-flash), another model's rate (docs/PROVIDERS.md).
+// default model (gemini-3.5-flash-lite), another model's rate (docs/PROVIDERS.md).
 describe('a carbon fallback verdict: configured id priced, served version in provenance', () => {
   const ENV = ['FAULTLINE_GEMINI_MODEL', 'FAULTLINE_GEMINI_FALLBACK_MODEL'] as const;
   const saved = Object.fromEntries(ENV.map((k) => [k, process.env[k]]));
@@ -213,7 +213,7 @@ describe('a carbon fallback verdict: configured id priced, served version in pro
     // The served version has no row: a leg carrying it misses the carbon price.
     expect(CONSENSUS_MODEL_RATES[SERVED_CARBON]).toBeUndefined();
     const served = summarizeScanUsage([{ ...legs[0], model: SERVED_CARBON }]);
-    expect(served.primaryModel).toBe('gemini-2.5-flash');
+    expect(served.primaryModel).toBe('gemini-3.5-flash-lite');
     expect(served.costUsd).not.toBeCloseTo(usage.costUsd, 6);
   });
 });

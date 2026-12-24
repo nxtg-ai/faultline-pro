@@ -64,9 +64,6 @@ export const CONSENSUS_MODEL_RATES: Record<string, Rate> = {
   // gemini-3.8-flash rises to 1.50 / 7.50 on 2027-01-01: re-pin this row before then. Pro-preview's
   // rate is for prompts up to 200k tokens.
   'gemini-3.5-flash-lite':  { inputPerM: 0.30, outputPerM: 2.50, groundingPerCall: 0, groundingPerQuery: 0.014 },
-  // Google's pointer to its newest model of this size, taken when the built-in default is refused as gone;
-  // it answered as gemini-3.5-flash-lite on 2026-12-24. Re-pin when Google moves it.
-  'gemini-flash-lite-latest': { inputPerM: 0.30, outputPerM: 2.50, groundingPerCall: 0, groundingPerQuery: 0.014 },
   'gemini-3.8-flash':       { inputPerM: 0.75, outputPerM: 3.75, groundingPerCall: 0, groundingPerQuery: 0.014 },
   'gemini-3.1-pro-preview': { inputPerM: 2.00, outputPerM: 12.00, groundingPerCall: 0, groundingPerQuery: 0.014 },
   // gemini-4-argon, the judge's rate-limit fallback until the switch to gemini-4-carbon (ruling Dx3
