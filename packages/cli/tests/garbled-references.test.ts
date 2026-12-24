@@ -82,6 +82,16 @@ describe('what the model leaves out is never guessed from the reference', () => 
     expect(claimOf({ title, authors, year: '2017' }).text).toBe(text);
   });
 
+  it.each(['https://arxiv.org/abs/1706.03762', '[nature.com](https://www.nature.com/articles/171737a0)', 'nature.com', 'www.who.int/malaria'])(
+    'an address is no title: %s', (title) => {
+      expect(claimOf({ raw: title, title }).citation).toBeUndefined();
+      expect(claimOf({ title, authors: 'World Health Organization', year: '2024' }).citation).toEqual({ authors: 'World Health Organization', year: '2024' });
+    });
+
+  it.each(['Silence', 'Node.js', 'Node.js in practice', 'St. Louis', 'U.S. trade', 'E.T.'])('%s is a title', (title) => {
+    expect(claimOf({ title }).citation).toEqual({ title });
+  });
+
   it('authors are not made from a title', () => {
     expect(claimOf({ raw: 'Interpersonal skills. (2019). Harbour Press.', title: 'Interpersonal skills', year: '2019' }).citation!.authors).toBeUndefined();
   });

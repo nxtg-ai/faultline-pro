@@ -30,13 +30,16 @@ export const CITATION_EXTRACTION_RULE = `CITATIONS RULE: A bibliography or refer
  * on inside `year` ("2021IndexError: ...") in 36 of 60 replies and left out the
  * fields after it (the DOI in 27); with it first, in 0 of 60. `title` must be given,
  * null when the reference prints none: left optional, 14 of 60 printed titles were
- * left out; required, 0 of 90 (repeatsAuthors holds the one thing it made up)
- * (2026-12-24, gemini-3.5-flash-lite, GoPMO 1.18.11.7.169).
+ * left out; required, 0 of 90. Its description keeps the address of a plain link from
+ * being given as one: 0 of 48 with it, 9 made-up titles without it (2026-12-24, gemini-3.5-flash-lite, GoPMO 1.18.11.7.169).
  */
 export const GEMINI_CITATION_SCHEMA = {
   type: 'OBJECT',
   properties: {
-    title: { type: 'STRING', nullable: true },
+    title: {
+      type: 'STRING', nullable: true,
+      description: 'The title of the work exactly as printed, or null when the reference prints no title. A web address, a site name or an author with a year is not a title.',
+    },
     authors: { type: 'STRING' },
     year: { type: 'STRING' },
     venue: { type: 'STRING' },
@@ -226,6 +229,9 @@ function repeatsAuthors(title: string | undefined, authors: string | undefined):
   return names !== '' && nameWordsOf(title) === names;
 }
 
+/** A web address, a site ("nature.com") or a markdown link: where a source is, not what it is called. */
+const ADDRESS = /^(?:\[[^\]]*\]\(\S*\)?|https?:\S+|www\.\S+|[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|net|edu|gov|int|info|io|ai|eu|uk|us|ca|au|de|fr)(?:\/\S*)?)$/u;
+
 /** What an in-text citation has and a title does not: "et al.", or a year at its end. */
 const CITED_BY_NAME = /\bet al\b|\b(?:\d{4}[a-z]?|n\.d\.?)\)?$/i;
 
@@ -248,6 +254,7 @@ export function sanitizeCitation(value: unknown): CitationRef | undefined {
     doi: normalizeDoi(v.doi) ?? (raw ? findDoiInText(raw) : null) ?? undefined,
     raw,
   };
+  if (citation.title && ADDRESS.test(citation.title)) delete citation.title;
   if (repeatsAuthors(citation.title, citation.authors)) {
     // Asked for a title, the model gave "Vaswani et al., 2017" for that in-text citation in
     // 2 of 16 replies (2026-12-24): no work is called that. Otherwise the work has no
