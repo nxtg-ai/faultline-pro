@@ -5,7 +5,7 @@ const generateContent = vi.fn();
 vi.mock('@google/genai', () => ({ GoogleGenAI: class { models = { generateContent }; } }));
 
 import { retrieveThenVerify } from '../cli/verify-runner';
-import { isInventedLabel, scan } from '../cli/scan';
+import { isInventedLabel, isReadFromAddress, scan } from '../cli/scan';
 import { registerProvider } from '../providers/registry';
 import { sameSubjectAnswerOf, sameSubjectPrompt, claimQuestionOf, claimQuestionPrompt, secondOpinionOf, secondOpinionPrompt } from '../lib/claim-context';
 import { isBillableVerdict, OTHER_SUBJECT_EXPLANATION, SUBJECT_UNKNOWN_EXPLANATION, KNOWN_RIGHT_NOTE, SECOND_OPINION_NOTE } from '../lib/verdict-guard';
@@ -261,5 +261,35 @@ describe('a bare address never becomes a claim with a label of ours', () => {
     for (const t of ['Northwind news reference', 'Northwind report preview reference', 'Harbour statistics link']) expect(isInventedLabel(TEXT, t)).toBe(true);
     for (const t of ['Bees prefer wild sources.', 'The bridge is a rail link', 'Northwind has a reference']) expect(isInventedLabel(TEXT, t)).toBe(false);
     for (const t of ['Northwind cites source 3', 'The harbour was linked to source 2', 'Northwind relies on three sources.', 'The report cites 12 references.', 'Northwind counted 40 ships in 2025.', 'Oslo is linked to Bergen by 2 links']) expect(isInventedLabel(TEXT, t)).toBe(false);
+  });
+
+  const LINKED = 'The harbour counted 40 ships, and 86% of owners were asked. https://example.org/blog/harbour-gift-trends-2026| Mooring rose. [Port survey](https://example.org/a%20port-ownership-statistics) See example.com/news/quay-wall-report too.';
+
+  it('words that stand only in an address are not a claim of the writer', () => {
+    for (const t of ['harbour gift trends 2026', 'Harbour Gift Trends 2026.', 'port ownership statistics', 'quay wall report']) expect(isReadFromAddress(LINKED, t)).toBe(true);
+  });
+
+  it('words the text itself says, a claim that names an address, and words of neither, stay', () => {
+    for (const t of ['The harbour counted 40 ships', 'Port survey', 'Mooring rose.', 'example.com/news/quay-wall-report exists', 'Example.com', 'Harbour trends rose in 2026', '', '...']) expect(isReadFromAddress(LINKED, t)).toBe(false);
+    // Said in the text and again in the address: the writer's own words.
+    expect(isReadFromAddress('Mooring fees rose 5%. https://example.org/mooring-fees-rose-5', 'Mooring fees rose 5%')).toBe(false);
+  });
+
+  it('scan(): the address wording is dropped; a sentence whose only claim it was is checked as written', async () => {
+    registerProvider('address-fixture', () => ({
+      name: 'Address fixture', modelId: 'fixture-v1',
+      extractClaims: async (): Promise<Claim[]> => ['The harbour counted 40 ships in 2025.', 'harbour gift trends 2026', 'Northwind buys Southwind'].map((text, i) => ({ id: `c${i + 1}`, text, type: 'fact', importance: 2 })),
+      verifyClaim: async (c: Claim) => ({ claimId: c.id, status: 'supported', explanation: 'ok', sources: [] }),
+      generateCritiqueAndPrompt: async () => ({ critique: '', improvedPrompt: '' }),
+    }) as never);
+    const saved = process.env.GEMINI_API_KEY; process.env.GEMINI_API_KEY = 'fixture-unused';
+    try {
+      const text = 'The harbour counted 40 ships in 2025. https://example.org/harbour-gift-trends-2026\n\nNorthwind bought Southwind for 3 million dollars. https://example.org/northwind-buys-southwind';
+      const claims = (await scan(text, 'address-fixture')).claims.map((c) => c.text);
+      expect(claims.filter((c) => /^harbour gift trends|^Northwind buys/i.test(c))).toEqual([]);
+      expect(claims).toHaveLength(2);
+      expect(claims[0]).toBe('The harbour counted 40 ships in 2025.');
+      expect(claims[1]).toContain('Northwind bought Southwind for 3 million dollars.');
+    } finally { if (saved === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = saved; }
   });
 });

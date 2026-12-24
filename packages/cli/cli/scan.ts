@@ -499,6 +499,20 @@ const SOURCE_LABEL = /^((?:\S+\s+){0,7})(?:references?|sources?|links?|citations
 /** Verbs that make a short text a statement about sources ("The report cites source 3"). */
 const SOURCE_VERB = /(?<![\p{L}])(?:cites?|uses?|gives?|lists?|names?|needs?|links?|relies|shows?|says?|comes?|holds?|contains?|includes?|adds?)(?![\p{L}])/iu;
 
+/** The words of `text` in order, lower case, one space before and after each ("a-title%202026" gives " a title 2026 "). */
+const wordRun = (text: string): string => ` ${(text.replace(/%[0-9a-f]{2}/giu, ' ').toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).join(' ')} `;
+
+/**
+ * True when a claim's words stand in the text only inside an address: a model read them out of a
+ * link ("harbour trends 2026" from ".../harbour-trends-2026"), and the writer says nothing of the kind.
+ * A claim that holds an address or a domain itself is not such a one. A sentence that loses its
+ * only claim this way is still checked as written (guaranteeFactCoverage).
+ */
+export function isReadFromAddress(text: string, claimText: string): boolean {
+  const claim = wordRun(claimText);
+  return claim.trim() !== '' && claim === wordRun(withoutAddresses(claimText)) && wordRun(text).includes(claim) && !wordRun(withoutAddresses(text)).includes(claim);
+}
+
 /** True when a claim is a label a model made for a bare address: it only names a source, and the text does not hold it. */
 export function isInventedLabel(text: string, claimText: string): boolean {
   const claim = claimText.trim();
@@ -1306,7 +1320,7 @@ async function claimsOfText(input: string, provider: Pick<LLMProvider, 'extractC
     // AI-tool leftovers (citation codes, invisible characters) are not the writer's words: no model and no sentence sees them.
     const text = stripAiMarkup(input);
     const listed = sourceListOf(blocksOf(text)).map((block) => plainLine(block.text));
-    const extracted = (await provider.extractClaims(text)).filter((c) => isCitationClaim(c) || !(isBareLink(c.text) || isInventedLabel(text, c.text) || isListedSource(listed, c.text)));
+    const extracted = (await provider.extractClaims(text)).filter((c) => isCitationClaim(c) || !(isBareLink(c.text) || isInventedLabel(text, c.text) || isReadFromAddress(text, c.text) || isListedSource(listed, c.text)));
     const grounded = groundClaims(text, extracted, sentencesOf(text).map((s) => s.text)).filter((c) => !isNamedSourceOnly(text, c));
     const covered = guaranteeFactCoverage(text, inWritersWords(text, mergeRepeatedCitations(grounded)));
     return markSourceSentences(text, markFirstPersonSources(text, markOwnLinks(text, await addClaimContext(text, covered, provider))));
