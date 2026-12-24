@@ -80,8 +80,8 @@ describe('geminiService.verifyClaim — unreadable replies', () => {
       const result = await verifyClaim(CLAIM, 'key');
       expect(['supported', 'contradicted']).toContain(result.status);
       expect('parseFallback' in result).toBe(false);
-      // provenance joined the shape on 2026-10-14 (GoPMO 1.18.11.3 P1a); parseFallback stays absent.
-      expect(Object.keys(result).sort()).toEqual(['claimId', 'explanation', 'provenance', 'sources', 'status']);
+      // provenance joined the shape on 2026-10-14 (GoPMO 1.18.11.3 P1a), searched on 2026-12-24 (1.18.11.36); parseFallback stays absent.
+      expect(Object.keys(result).sort()).toEqual(['claimId', 'explanation', 'provenance', 'searched', 'sources', 'status']);
     }
   });
 

@@ -277,8 +277,10 @@ describe('default Gemini verify path (consensus off): unchanged', () => {
       }],
     };
     const r = await verifyClaim(CLAIM, 'k');
-    // Recorded from the code before this change.
-    expect(JSON.stringify(r)).toBe(RECORDED_VERIFY_BYTES);
+    // Recorded from the code before this change; the mark that a search ran came on 2026-12-24 (GoPMO 1.18.11.36).
+    const { searched, ...recorded } = r;
+    expect(searched).toBe(true);
+    expect(JSON.stringify(recorded)).toBe(RECORDED_VERIFY_BYTES);
   });
 });
 
