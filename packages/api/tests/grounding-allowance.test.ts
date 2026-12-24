@@ -9,6 +9,7 @@
  * is checked against what was actually sent, not against itself.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { ONE_SOURCE, requestKind, searchThenJudge } from '../../cli/tests/gemini-search-judge.js';
 import { mkdtempSync, readFileSync, writeFileSync, rmSync, appendFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -24,15 +25,16 @@ vi.mock('@google/genai', () => ({
           sdk.rejectedCalls += 1;
           throw new Error('429 RESOURCE_EXHAUSTED');
         }
-        const grounded = (params.config?.tools ?? []).some((t) => 'googleSearch' in t);
-        if (grounded) {
-          sdk.groundedCalls += 1;
-          return {
+        const kind = requestKind(params);
+        if (kind === 'search') sdk.groundedCalls += 1;
+        else sdk.plainCalls += 1;
+        if (kind !== 'extract') {
+          return searchThenJudge({
             text: '{"status":"supported","explanation":"Matches the record."}',
             usageMetadata: { promptTokenCount: 90, candidatesTokenCount: 20 },
-          };
+            candidates: ONE_SOURCE,
+          })(params);
         }
-        sdk.plainCalls += 1;
         return {
           text: JSON.stringify([
             { id: 'c1', text: 'The Eiffel Tower was completed in 1889.', type: 'fact', importance: 4 },
@@ -184,9 +186,9 @@ describe('the counter is wired to the engine usage sink', () => {
     installGroundingCounter();
     const result = await scan('The Eiffel Tower was completed in 1889. Mount Everest is the highest mountain above sea level.', 'gemini');
     expect(Object.keys(result.verifications ?? {}).length).toBeGreaterThan(0);
-    expect(sdk.groundedCalls).toBeGreaterThan(0);
-    expect(sdk.plainCalls).toBeGreaterThan(0); // extraction ran and was NOT counted
-    expect(getGroundingAllowanceLedger().dayCount()).toBe(sdk.groundedCalls);
+    expect(sdk.groundedCalls).toBe(2); // one search for each of the two claims
+    expect(sdk.plainCalls).toBe(3); // extraction and two judges ran and were NOT counted
+    expect(getGroundingAllowanceLedger().dayCount()).toBe(2);
   });
 
   it('does not count a grounded request Google rejected (429: no response, not billed)', async () => {

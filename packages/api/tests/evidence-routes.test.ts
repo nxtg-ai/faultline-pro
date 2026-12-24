@@ -11,6 +11,7 @@
  * route, engine and guard are real.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { requestKind, searchThenJudge } from '../../cli/tests/gemini-search-judge.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -22,9 +23,8 @@ vi.mock('@google/genai', () => ({
   GoogleGenAI: class {
     models = {
       generateContent: async (params: { config?: { tools?: Array<Record<string, unknown>> } }) => {
-        const grounded = (params.config?.tools ?? []).some((t) => 'googleSearch' in t);
-        if (grounded) {
-          return {
+        if (requestKind(params) !== 'extract') {
+          return searchThenJudge({
             // The model's own words name a phrase the page does not contain.
             text: '{"status":"supported","explanation":"Opened on 31 March 1889 to great acclaim."}',
             modelVersion: 'gemini-2.5-flash',
@@ -33,7 +33,7 @@ vi.mock('@google/genai', () => ({
               { web: { title: 'kestrelvane.example', uri: REDIRECT } },
               { web: { title: 'internal.example', uri: PRIVATE_HOP } },
             ] } }],
-          };
+          })(params);
         }
         return {
           text: JSON.stringify([{ id: 'c1', text: 'The Eiffel Tower was completed in 1889.', type: 'fact', importance: 5 }]),
