@@ -246,7 +246,7 @@ describe('grounding — verdicts without evidence must not read as evidence', ()
   it('Gemini that answered without searching is not grounded, and the summary says so', async () => {
     const out = await scanWith({});
     expect(out.grounded).toBe(false);
-    expect(out.summary).toMatch(/NOT GROUNDED: no page and no search came back/);
+    expect(out.summary).toMatch(/NOT GROUNDED: no search came back/);
     expect(out.summary).not.toMatch(/Set GEMINI_API_KEY/);
   });
 
@@ -257,6 +257,15 @@ describe('grounding — verdicts without evidence must not read as evidence', ()
     ['a retriever that always searches', { provenance: { provider: 'gemini', model: 'm', verifiedAt: 't', retriever: 'parallel-search' } }],
   ])('grounded when one claim names %s', async (_name, over) => {
     expect((await scanWith(over)).grounded).toBe(true);
+  });
+
+  it.each(['gemini', 'openai'])('%s: a claim its DOI confirmed has a page to open, so nothing is warned of; one without a page still is', async (provider) => {
+    const doi = { status: 'supported' as const, explanation: 'registered', sources: [{ title: 'S', uri: 'https://doi.org/10.1/x' }], provenance: { provider, model: 'm', verifiedAt: 't', retriever: 'doi-resolver' } };
+    const run = (c2: Record<string, unknown>) => verifyClaims({ text: 'x', provider }, { scanFn: async () => scanResult({ provider, verifications: { c1: { claimId: 'c1', ...doi }, c2: { claimId: 'c2', ...c2 } } as never }) });
+    const pages = await run(doi);
+    expect(pages.grounded).toBe(false);
+    expect(pages.summary).not.toMatch(/NOT GROUNDED/);
+    expect((await run({ status: 'unverified', explanation: 'none', sources: [] })).summary).toMatch(/NOT GROUNDED/);
   });
 
   it('one failed claim does not hide that the others rest on no search', async () => {

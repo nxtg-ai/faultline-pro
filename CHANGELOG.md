@@ -27,7 +27,7 @@ A repair release: with your own Gemini key, claims now get sources and verdicts.
   - **Cost to your key:** a text with 8 claims takes about 0.22 USD at list prices, before about 0.13 USD. Nearly all of it is Google's price for searches (0.014 USD each after 5,000 free a month).
   - **With a free key no claim is checked.** Google refuses every request with web search on its free tier (61 of 61). Each claim now says so and names billing; it said "try again shortly".
   - **The `grounded` field of `verify_claims` says whether a web search came back** (a page, or its queries). It was true for every Gemini scan, also when Google had returned neither.
-  - **Corrected:** the notes of 0.12.4 said the newer Gemini models often answer without searching. That was a wrong conclusion of ours. In 24 test calls (2026-12-24, `gemini-3.1-pro-preview`) the answers were right, on facts the model cannot know by itself, and Google reported a search only once. It searches and does not always say so.
+  - **Corrected:** the notes of 0.12.4 said the newer Gemini models often answer without searching. That was a wrong conclusion of ours. In 24 test calls (2026-12-24, `gemini-3.1-pro-preview`) the answers were right, on facts the model cannot know by itself, and Google reported a search only once. So that model searches and does not always say so; we did not test the others.
   - A search that Google blocks or stops reads as not checked, never as "no source found". The three pages shown are the ones most of the findings rest on.
   - The hosted API runs with `FAULTLINE_GROUNDING=parallel`, which does not use this path and is unchanged. A server without that setting uses it.
 

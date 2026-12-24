@@ -147,14 +147,15 @@ function buildSummary(o: Omit<VerifyClaimsOutput, 'summary'>, synthetic = false)
     out =
       'SYNTHETIC: the "mock" provider checked nothing, so these verdicts are made up for testing. ' +
       out;
-  } else if (!o.grounded && o.unchecked_count >= o.claims_total) {
-    // No claim was checked: nothing to warn of, or the line above already says what failed.
+  } else if (!o.grounded && (o.unchecked_count >= o.claims_total || o.claims.every((c) => c.verdict === 'UNCHECKED' || c.evidence_urls.length > 0))) {
+    // No claim was checked (the line above says what failed), or every checked one has a page to
+    // open, such as the registry page of a DOI: nothing to warn of.
   } else if (!o.grounded && isGrounded(o.provider)) {
-    out += ' · NOT GROUNDED: no page and no search came back for these claims, so nothing here can be looked up. Run it again, or set FAULTLINE_API_KEY.';
+    out += ' · NOT GROUNDED: no search came back, and the claims without a page cannot be looked up. Run it again, or set FAULTLINE_API_KEY.';
   } else if (!o.grounded) {
     out +=
       ` · NOT GROUNDED: provider "${o.provider}" judged from model knowledge without retrieving` +
-      ' sources, so these verdicts carry no evidence. Set GEMINI_API_KEY for source-backed verification.';
+      ' sources, so a verdict without a page carries no evidence. Set GEMINI_API_KEY for source-backed verification.';
   } else if (o.unsourced_count > 0) {
     out += ` · ${o.unsourced_count} verdict(s) carry no supporting source URL.`;
   }
