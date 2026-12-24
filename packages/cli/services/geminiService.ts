@@ -12,7 +12,7 @@ import type { RetrievalOutcome } from '../providers/base_provider';
 import { RetrievalError } from '../providers/retrieval-error';
 import { abstainWithoutSource, notCheckableVerdict } from '../lib/verdict-guard';
 import { GEMINI_OPEN_FIGURE_SCHEMA, openFigureAnswerOf, openFigurePrompt } from '../lib/open-figure';
-import { GEMINI_CONTEXT_CALL_SCHEMA, GEMINI_SAME_SUBJECT_SCHEMA, GEMINI_CLAIM_QUESTION_SCHEMA, GEMINI_SECOND_OPINION_SCHEMA, contextCallPrompt, contextJudgeBlock, contextSearchTerms, ownLinkJudgeLine, sameSubjectAnswerOf, sameSubjectPrompt, claimQuestionOf, claimQuestionPrompt, secondOpinionOf, secondOpinionPrompt, type ClaimQuestion, type SameSubjectAnswer, type SecondOpinion } from '../lib/claim-context';
+import { GEMINI_CONTEXT_CALL_SCHEMA, GEMINI_SAME_SUBJECT_SCHEMA, GEMINI_ABOUT_SPEAKER_SCHEMA, GEMINI_CLAIM_QUESTION_SCHEMA, GEMINI_SECOND_OPINION_SCHEMA, contextCallPrompt, contextJudgeBlock, contextSearchTerms, ownLinkJudgeLine, sameSubjectAnswerOf, sameSubjectPrompt, aboutSpeakerOf, aboutSpeakerPrompt, claimQuestionOf, claimQuestionPrompt, secondOpinionOf, secondOpinionPrompt, type AboutSpeakerAnswer, type ClaimQuestion, type SameSubjectAnswer, type SecondOpinion } from '../lib/claim-context';
 
 /**
  * The model used when FAULTLINE_GEMINI_MODEL is unset, and the one taken when
@@ -902,6 +902,10 @@ async function askJudge<A>(apiKey: string, prompt: string, schema: unknown, call
 /** Asked about a claim the judge has just called contradicted: is the evidence about the same subject and time (lib/claim-context.ts sameSubjectPrompt)? */
 export const askSameSubject = (claim: Claim, explanation: string, sources: Array<{ title: string; uri: string; snippet?: string }>, apiKey: string): Promise<SameSubjectAnswer> =>
   askJudge(apiKey, sameSubjectPrompt(claim, explanation, sources), GEMINI_SAME_SUBJECT_SCHEMA, 'same-subject:gemini', sameSubjectAnswerOf);
+
+/** Asked about a contradicted first-person claim no source ties to its speaker: is the wrong part about the speaker (lib/claim-context.ts aboutSpeakerPrompt)? */
+export const askAboutSpeaker = (claim: Claim, explanation: string, apiKey: string): Promise<AboutSpeakerAnswer> =>
+  askJudge(apiKey, aboutSpeakerPrompt(claim, explanation), GEMINI_ABOUT_SPEAKER_SCHEMA, 'about-speaker:gemini', aboutSpeakerOf);
 
 /** A second opinion on a claim the judge has just called contradicted, from the findings of its own search and what the model knows (lib/claim-context.ts secondOpinionPrompt). */
 export const askSecondOpinion = (claim: Claim, sources: Source[], apiKey: string): Promise<SecondOpinion> =>

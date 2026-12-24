@@ -14,7 +14,6 @@ import {
   abstainWithoutSource, billingSummary, firstPersonVerdict, isBillableVerdict, notCheckableVerdict,
 } from '../lib/verdict-guard';
 import { runVerification, type Verifier } from '../cli/verify-runner';
-import { markFirstPersonSources } from '../cli/scan';
 import type { LLMProvider, Retriever } from '../providers/base_provider';
 
 const claim = (text: string, subject?: string): Claim => ({ id: 'c1', text, type: 'fact', importance: 3, ...(subject ? { context: { subject } } : {}) });
@@ -440,30 +439,41 @@ describe('review round 1 (PR #176, fresh codex seat)', () => {
   });
 });
 
-// 2026-12-24, ce's guide text: a false fact in a ", which ..." clause was silenced because the sentence began with "We".
-describe('a clause about something else in a first-person sentence', () => {
+// 2026-12-24, ce's guide text: a false public fact was silenced because its sentence began with "We".
+describe('a contradicted first-person claim: is the wrong part about the speaker?', () => {
   const S = 'We also moved to Python 3.13, which removed the global interpreter lock by default.';
-  const text = `${S} The database now runs on PostgreSQL 17.`;
-  const mark = (t: string, from = text) => markFirstPersonSources(from, [claim(t)])[0]!.firstPersonSource;
+  const run = async (answer: string | Error, status: VerificationResult['status'] = 'contradicted', text = S, over: Partial<Verifier> = {}) => {
+    const asked: unknown[][] = [];
+    const provider = { name: 'f', modelId: 'm', verifyClaim: async () => verdict(status, [src('Release notes')]), askAboutSpeaker: async (...a: unknown[]) => { asked.push(a); if (answer instanceof Error) throw answer; return answer; } } as unknown as LLMProvider;
+    const { verifications } = await runVerification([claim(text)], { provider, consensusRig: null, providerName: 'gemini', ...over } as Verifier, {});
+    return { asked, v: verifications.c1! };
+  };
 
-  it('a claim that says only the clause is judged like any other; one that says the first part is not', () => {
-    expect(mark('Python 3.13 removed the global interpreter lock by default.')).toBeUndefined();
-    for (const t of [S, 'We moved to Python 3.13.', 'The team moved to Python 3.13, which removed the global interpreter lock by default.', 'The author moved to Python 3.13.']) expect(mark(t) === true || firstPersonVerdict(claim(t), verdict('supported', [src('Release notes')])).status === 'unverified').toBe(true);
-    // The speaker's own number stays the speaker's, also with a clause behind it.
-    const own = 'I work alongside more than 30 other AI agents, which run on two machines.';
-    expect(mark('The author works alongside more than 30 other AI agents.', own)).toBe(true);
-    expect(mark('More than 30 AI agents work alongside the fleet on two machines.', own)).toBe(true);
+  it("only a clear 'other' lets the verdict stand", async () => {
+    const { asked, v } = await run('other');
+    expect(v).toMatchObject({ status: 'contradicted', explanation: 'The judge explanation.' });
+    expect(asked).toEqual([[claim(S), 'The judge explanation.']]);
+    for (const answer of ['speaker', 'cannot tell', new Error('503')]) {
+      const r = await run(answer);
+      expect(r.v.status).toBe('unverified');
+      expect(r.v.apiError).toBeUndefined();
+    }
   });
 
-  it('on the whole sentence only "contradicted" stands: a page cannot show that "we" did anything', () => {
-    expect(firstPersonVerdict(claim(S), verdict('contradicted', [src('Release notes')])).status).toBe('contradicted');
-    for (const status of ['supported', 'mixed'] as const) expect(firstPersonVerdict(claim(S), verdict(status, [src('Release notes')])).status).toBe('unverified');
-    for (const t of ['We moved to Python 3.13.', 'We moved the team to Oslo, which we like.', 'We sold 40 ships in 2025, which was a record for our yard.', 'We sold 40 ships, which pleased us.', 'We sold 40 ships in 2025, which broke every sales record.']) expect(firstPersonVerdict(claim(t), verdict('contradicted', [src('Release notes')])).status).toBe('unverified');
+  it('nothing else is asked, and support never passes this way', async () => {
+    for (const status of ['supported', 'mixed', 'unverified'] as const) { const r = await run('other', status); expect(r.asked).toEqual([]); expect(r.v.status).toBe('unverified'); }
+    const plain = await run('other', 'contradicted', 'Python 3.13 removed the global interpreter lock by default.');
+    expect(plain.asked).toEqual([]);
+    expect(plain.v.status).toBe('contradicted');
   });
 
-  it('reads a long text with many commas in linear time', () => {
-    const t = Date.now();
-    mark(`We ${'a, '.repeat(400)}which ${'b '.repeat(400)}.`, `We ${'a, '.repeat(5000)}which ${'b '.repeat(5000)}.`);
-    expect(Date.now() - t).toBeLessThan(500);
+  it('the prompt holds the whole sentence when the claim is a reworded part of it, and only three answers count', async () => {
+    const { ABOUT_SPEAKER_ANSWERS, aboutSpeakerOf, aboutSpeakerPrompt } = await import('../lib/claim-context');
+    const p = aboutSpeakerPrompt({ text: 'Python 3.13 removed the lock.', sourceSentences: [{ sentence: S, neighbours: [] }] }, 'The lock stays by default.');
+    expect(p).toContain(`Sentence: ${JSON.stringify(S)}`);
+    expect(p).toContain('Claim: "Python 3.13 removed the lock."');
+    expect(aboutSpeakerPrompt({ text: S }, 'x')).not.toContain('Sentence:');
+    for (const a of ABOUT_SPEAKER_ANSWERS) expect(aboutSpeakerOf({ wrongPart: 'x', about: a })).toBe(a);
+    for (const r of [{ about: 'nobody' }, {}, null, 'other', []]) expect(aboutSpeakerOf(r)).toBeUndefined();
   });
 });

@@ -202,33 +202,6 @@ const EVERYONE: readonly RegExp[] = [
   /(?<![\p{L}\p{N}_])(?:we\s+all\s+know|as\s+we\s+know\s+it)(?![\p{L}\p{N}_])/giu,
 ];
 
-/** "We moved to Python 3.13, which removed the lock by default.": what stands before and after the comma. */
-const RELATIVE_CLAUSE = /^([^\n]{1,1000}?),\s+(?:which|who|whose|where)\s+([^\n]{1,1000})$/iu;
-
-/**
- * The clause of a first-person sentence that speaks of something else: `about` is the last
- * words before it (the thing it is about is among them), `clause` the clause itself. Undefined
- * when the sentence has none, its first part is not in the first person, or the clause is, or
- * those last words hold no name: "We sold 40 ships, which broke every record" is still about us.
- */
-export function clauseOnOther(sentence: string): { about: string; clause: string } | undefined {
-  const m = RELATIVE_CLAUSE.exec(sentence.trim());
-  if (m === null || !hasFirstPersonWord(m[1]!) || hasFirstPersonWord(m[2]!) || contentWords(m[2]!).size < 2) return undefined;
-  const about = m[1]!.trim().split(/\s+/).slice(-3);
-  if (!about.some((w) => /^["'(\u201c]?\p{Lu}/u.test(w) && !hasFirstPersonWord(w))) return undefined;
-  return { about: about.join(' '), clause: m[2]! };
-}
-
-/** True when a claim says only what the clause of its first-person sentence says ("Python 3.13 removed the lock by default."). */
-export function saysOnlyTheClause(sentence: string, claimText: string): boolean {
-  const other = clauseOnOther(sentence);
-  if (other === undefined || hasFirstPersonWord(claimText) || hasSpeakerReferent(claimText)) return false;
-  const clause = contentWords(other.clause);
-  const about = contentWords(other.about);
-  const claim = [...contentWords(claimText)];
-  return claim.filter((w) => clause.has(w)).length >= 2 && claim.every((w) => clause.has(w) || about.has(w));
-}
-
 /**
  * True when `text` has a first-person word (FIRST_PERSON_WORDS, whole words,
  * any case) outside quotation marks and outside URLs (withoutUrls). Not counted:
@@ -403,6 +376,43 @@ Answer with JSON: "claimIsAbout" (the subject and time of the claim, or unknown)
 export function sameSubjectAnswerOf(reply: unknown): SameSubjectAnswer | undefined {
   const same = (Array.isArray(reply) ? reply[0] : reply) as { same?: unknown } | null | undefined;
   return SAME_SUBJECT_ANSWERS.find((a) => a === same?.same);
+}
+
+/** Whom the contradicted part of a first-person claim is about (aboutSpeakerPrompt). */
+export const ABOUT_SPEAKER_ANSWERS = ['speaker', 'other', 'cannot tell'] as const;
+export type AboutSpeakerAnswer = (typeof ABOUT_SPEAKER_ANSWERS)[number];
+
+/** The Gemini responseSchema for the question about the speaker. */
+export const GEMINI_ABOUT_SPEAKER_SCHEMA = {
+  type: 'OBJECT',
+  properties: { wrongPart: { type: 'STRING' }, about: { type: 'STRING', enum: [...ABOUT_SPEAKER_ANSWERS] } },
+  required: ['wrongPart', 'about'],
+  propertyOrdering: ['wrongPart', 'about'],
+} as const;
+
+/**
+ * Asked only when a first-person claim is about to lose its "contradicted" because no source
+ * names the speaker: "We moved to Python 3.13, which removed the lock by default." is wrong
+ * about Python whoever "we" are. A word pattern cannot tell that from "We are Northwind,
+ * which has 40 staff", so the judge is asked, and only a clear 'other' lets the verdict stand.
+ */
+export function aboutSpeakerPrompt(claim: Pick<Claim, 'text' | 'sourceSentences'>, explanation: string): string {
+  const sentence = claim.sourceSentences?.[0]?.sentence;
+  return `A sentence is written in the first person by an unknown speaker. A fact checker called the claim taken from it contradicted. Whom is the contradicted part about?
+
+${sentence && sentence !== claim.text ? `Sentence: ${JSON.stringify(sentence)}\n` : ''}Claim: ${JSON.stringify(claim.text)}
+Why it was called contradicted: ${JSON.stringify(explanation)}
+
+Answer with JSON: "wrongPart" (the part of the claim that is contradicted, in the claim's own words) and "about":
+"speaker": it says something about the speaker, or about anything the speaker is, has, makes, runs, bought, decided, measured or did: their company, team, product, office, customers, prices, results. Also when that thing has a name, and also what a public thing did for them ("the new version cut build times by a third").
+"other": it is a general fact about a public thing that is not the speaker's, and it would be just as wrong if anybody else had written it.
+"cannot tell": it could be either.`;
+}
+
+/** The answer in a reply to aboutSpeakerPrompt, or undefined when it holds none. */
+export function aboutSpeakerOf(reply: unknown): AboutSpeakerAnswer | undefined {
+  const about = ((Array.isArray(reply) ? reply[0] : reply) as { about?: unknown } | null | undefined)?.about;
+  return ABOUT_SPEAKER_ANSWERS.find((a) => a === about);
 }
 
 /** What the second opinion can say (secondOpinionPrompt). */

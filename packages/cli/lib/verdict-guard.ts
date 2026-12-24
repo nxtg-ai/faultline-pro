@@ -9,7 +9,7 @@
  * 1.18.11.3).
  */
 import type { ClaimStatus, ProviderVote, VerificationResult } from '../types.js';
-import { clauseOnOther, hasFirstPersonWord, hasSpeakerReferent, normaliseForMatch, selfIntroducedName } from './claim-context.js';
+import { hasFirstPersonWord, hasSpeakerReferent, normaliseForMatch, selfIntroducedName } from './claim-context.js';
 
 /** The only statuses a completed verdict may carry. `loading` and `skipped` are UI states, never verdicts. */
 export const VERDICT_STATUSES = ['supported', 'contradicted', 'mixed', 'unverified'] as const;
@@ -486,9 +486,6 @@ export function firstPersonVerdict<T extends VerificationResult>(
   if (!claim || !isFirstPersonClaim(claim)) return result;
   const notCheckable = isNotCheckable(result);
   if (!notCheckable && !BILLABLE_STATUSES.has(result.status as string)) return result;
-  // "We moved to Python 3.13, which removed the lock by default.": a page can show the second part wrong
-  // whoever "we" are. It cannot show the first part right, so only "contradicted" stands.
-  if (!notCheckable && result.status === 'contradicted' && clauseOnOther(claim.text) !== undefined) return result;
   // With no context subject, a self-introduction in the claim ("I'm Emma Sol, ...") names the speaker.
   const named = typeof claim.context?.subject === 'string' && claim.context.subject.trim() !== ''
     ? claim.context.subject : selfIntroducedName(claim.text) ?? '';

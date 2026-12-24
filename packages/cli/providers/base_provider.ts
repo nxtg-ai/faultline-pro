@@ -1,4 +1,4 @@
-import type { ClaimQuestion, SameSubjectAnswer, SecondOpinion } from '../lib/claim-context';
+import type { AboutSpeakerAnswer, ClaimQuestion, SameSubjectAnswer, SecondOpinion } from '../lib/claim-context';
 import type { Claim, VerificationResult, Source, RetrievalStatus } from '../types';
 
 export interface ImageInput {
@@ -101,6 +101,12 @@ export interface LLMProvider {
    */
   askClaimQuestion?(claim: Claim): Promise<ClaimQuestion>;
   askSecondOpinion?(claim: Claim, sources: Source[]): Promise<SecondOpinion>;
+  /**
+   * Asked (optional) only about a contradicted first-person claim that no source ties to its
+   * speaker: is the wrong part about the speaker, or a public fact? Only 'other' lets
+   * "contradicted" stand; a rejection counts as no answer.
+   */
+  askAboutSpeaker?(claim: Claim, explanation: string): Promise<AboutSpeakerAnswer>;
   /**
    * Asked (optional) only about a supported claim whose open figure is far from one in the
    * judge's explanation (lib/open-figure.ts farOpenFigure): is it a fair way to state that

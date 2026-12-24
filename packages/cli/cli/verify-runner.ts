@@ -782,6 +782,22 @@ async function verifyOneClaimByMode(
 }
 
 /**
+ * The first-person gate (firstPersonVerdict), with one question before it takes a
+ * "contradicted" away: is the wrong part about the speaker? A public fact in the same sentence
+ * is as wrong whoever wrote it. Without a clear 'other', and for every other status, the gate
+ * decides as before.
+ */
+async function firstPersonOutcome(claim: Claim, result: VerificationResult, provider: LLMProvider | undefined): Promise<VerificationResult> {
+  const gated = firstPersonVerdict(claim, result);
+  if (gated === result || result.status !== 'contradicted' || typeof provider?.askAboutSpeaker !== 'function') return gated;
+  try {
+    return await provider.askAboutSpeaker(claim, result.explanation ?? '') === 'other' ? result : gated;
+  } catch {
+    return gated;
+  }
+}
+
+/**
  * Verify `claims` in order with `options.concurrency` workers (default
  * VERIFY_CONCURRENCY). Every claim is
  * attempted unless `signal` aborts, in which case the rest are reported in
@@ -823,7 +839,7 @@ export async function runVerification(
           continue;
         }
       }
-      const guarded = firstPersonVerdict(claims[i], abstainWithoutSource(guardVerdict(await verifyOneClaim(claims[i], verifier, flagExhaustedRetries, doi), claims[i].id)));
+      const guarded = await firstPersonOutcome(claims[i], abstainWithoutSource(guardVerdict(await verifyOneClaim(claims[i], verifier, flagExhaustedRetries, doi), claims[i].id)), verifier.consensusRig ? undefined : verifier.provider);
       // A reference with no title and no DOI: support for "a work by these authors
       // exists" says nothing about the cited one.
       const checked = guarded.status === 'supported' && isUnnamedReference(claims[i].citation) ? unnamedReferenceVerdict(guarded) : guarded;
