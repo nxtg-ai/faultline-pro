@@ -26,6 +26,8 @@ import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 
 const MAX_WORKERS = 4;
+/** One line to the terminal: file names and counts, nothing a customer sent. */
+const say = (line) => process.stdout.write(`${line}\n`);
 const P = path.posix;
 
 // ── What each kind of file means ─────────────────────────────────────────────
@@ -451,11 +453,11 @@ function runVitest(root, tests) {
   const slot = tests ? undefined : slotFile(root);
   if (slot) {
     if (!slotIsOurs(slot)) {
-      console.log('Everything runs in the slot for full suites. Waiting for it.');
+      say('Everything runs in the slot for full suites. Waiting for it.');
       command = ['flock', slot, ...command];
     }
   } else {
-    if (!tests) console.log(`No slot is set (FAULTLINE_TEST_SLOT, or git config faultline.testSlot), so at most ${MAX_WORKERS} workers.`);
+    if (!tests) say(`No slot is set (FAULTLINE_TEST_SLOT, or git config faultline.testSlot), so at most ${MAX_WORKERS} workers.`);
     command.push(`--maxWorkers=${MAX_WORKERS}`, ...(tests ?? []));
   }
   try {
@@ -493,22 +495,22 @@ function main(argv) {
   }
 
   if (argv.includes('--json')) {
-    console.log(JSON.stringify({ changes, ...(choice ?? { everything: false, tests: [], why: [] }) }, null, 2));
+    say(JSON.stringify({ changes, ...(choice ?? { everything: false, tests: [], why: [] }) }, null, 2));
     if (dryRun) return 0;
   }
   if (!choice) {
-    console.log(`Nothing differs from ${option('--range') ? 'the start of the range' : base}. No test to run.`);
+    say(`Nothing differs from ${option('--range') ? 'the start of the range' : base}. No test to run.`);
     return 0;
   }
 
-  console.log(`${count(changes.length, 'changed file')}:`);
-  for (const line of choice.why) console.log(`  ${line}`);
-  if (!argv.includes('--json')) for (const test of choice.everything ? [] : choice.tests) console.log(`    ${test}`);
+  say(`${count(changes.length, 'changed file')}:`);
+  for (const line of choice.why) say(`  ${line}`);
+  if (!argv.includes('--json')) for (const test of choice.everything ? [] : choice.tests) say(`    ${test}`);
   const total = choice.tests && choice.everything ? choice.tests.length : countTests(root);
   let summary = choice.everything
     ? `EVERYTHING: ${choice.why[0]}`
     : `Chosen: ${choice.tests.length} of ${count(total, 'test file')} for ${count(changes.length, 'changed file')}.`;
-  console.log(summary);
+  say(summary);
   if (dryRun) return 0;
   if (!choice.everything && choice.tests.length === 0) return 0;
 
@@ -517,15 +519,15 @@ function main(argv) {
     const missing = choice.tests.filter((t) => !result.ran.has(t));
     if (result.code === 0 && missing.length) {
       summary = `EVERYTHING: vitest did not run ${missing[0]}, which was chosen`;
-      console.log(summary);
+      say(summary);
       result = runVitest(root, undefined);
     }
   }
   // The push hook shows only the last 20 lines, so what matters is said again here.
-  console.log(summary);
-  for (const line of result.failed.slice(0, 12)) console.log(`  FAILED ${line}`);
-  if (result.failed.length > 12) console.log(`  and ${result.failed.length - 12} more files`);
-  console.log(`${result.code === 0 ? 'Green' : 'RED'}: ${count(result.ran.size, 'test file')} in ${Math.round((Date.now() - started) / 1000)} s.`);
+  say(summary);
+  for (const line of result.failed.slice(0, 12)) say(`  FAILED ${line}`);
+  if (result.failed.length > 12) say(`  and ${result.failed.length - 12} more files`);
+  say(`${result.code === 0 ? 'Green' : 'RED'}: ${count(result.ran.size, 'test file')} in ${Math.round((Date.now() - started) / 1000)} s.`);
   return result.code;
 }
 
