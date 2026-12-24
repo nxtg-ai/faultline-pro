@@ -236,6 +236,8 @@ describe('a bare address never becomes a claim with a label of ours', () => {
     for (const t of ['United Nations source 1', 'Harbour Office source #1']) expect(isInventedLabel(TEXT, t)).toBe(true);
     expect(isInventedLabel(TEXT, 'Source 2')).toBe(false);
     expect(isInventedLabel(TEXT, 'Northwind harbour report source 1')).toBe(true);
+    for (const t of ['Northwind news reference', 'Northwind report preview reference', 'Harbour statistics link']) expect(isInventedLabel(TEXT, t)).toBe(true);
+    for (const t of ['Bees prefer wild sources.', 'The bridge is a rail link', 'Northwind has a reference']) expect(isInventedLabel(TEXT, t)).toBe(false);
     for (const t of ['Northwind cites source 3', 'The harbour was linked to source 2', 'Northwind relies on three sources.', 'The report cites 12 references.', 'Northwind counted 40 ships in 2025.', 'Oslo is linked to Bergen by 2 links']) expect(isInventedLabel(TEXT, t)).toBe(false);
   });
 });

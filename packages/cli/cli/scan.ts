@@ -480,7 +480,8 @@ export function isInventedLabel(text: string, claimText: string): boolean {
   // Capitalised words name ("United Nations source 1"); only the others can be a verb.
   const plain = label[1]!.split(/\s+/).filter((w) => /^\p{Ll}/u.test(w)).join(' ');
   // A numbered one may hold plain words ("Harbour industry report source 1"); one without a number only names.
-  if (label[2] !== undefined) return !HEADLINE_VERB.test(plain) && !SOURCE_VERB.test(plain);
+  // So may one that ends in "reference" or "link" ("Harbour news reference"); "sources" also ends a statement ("Bees prefer wild sources").
+  if (label[2] !== undefined || /(?:references?|links?|citations?|footnotes?|urls?)[.:]?$/iu.test(claim)) return !HEADLINE_VERB.test(plain) && !SOURCE_VERB.test(plain);
   return label[1]!.split(/\s+/).every((w) => !/^\p{Ll}/u.test(w) || TITLE_SMALL_WORDS.has(w.toLowerCase()));
 }
 
