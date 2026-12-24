@@ -745,6 +745,20 @@ export const groundedSourceLine = (
   return excerpt ? `${line}\n    Excerpt: ${excerpt}` : line;
 };
 
+/** How a consensus vote reads the shared sources: from them alone. */
+const ONLY_SOURCES_RULE = `Stress-test this claim using ONLY the retrieved sources below. Do not perform
+    your own search; judge against the shared evidence set.`;
+
+/**
+ * How the Parallel mode's judge reads them: with what the model knows. Told to judge from the
+ * excerpts alone, it took another company's figure for this one's (GoPMO 1.18.11.38: 5 true
+ * statements of six reports called false in the first build that did so, 0 with this rule).
+ */
+const KNOWING_JUDGE_RULE = `Stress-test this claim with the retrieved sources below and with what you know
+    yourself. Do not perform your own search. "contradicted" only when a source about
+    the very same subject and time gives another fact and you do not know the claim to
+    be right. Where the sources and your own knowledge disagree, say "mixed".`;
+
 /**
  * Verify a claim AGAINST a shared, pre-retrieved set of sources.
  * Unlike `verifyClaim` (which runs its own googleSearch), this judges using
@@ -768,8 +782,7 @@ export const verifyClaimGrounded = async (
 
   const prompt = `
     You are a structural engineer for information integrity.
-    Stress-test this claim using ONLY the retrieved sources below. Do not perform
-    your own search; judge against the shared evidence set.
+    ${sourcesRule ? KNOWING_JUDGE_RULE : ONLY_SOURCES_RULE}
 
     Claim: "${claim.text}"${opts.claimContext === true ? contextJudgeBlock(claim, '    ') : ''}${opts.ownLinkRule === true ? ownLinkJudgeLine(claim, '    ') : ''}
 
