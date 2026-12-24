@@ -136,7 +136,7 @@ export const isInvalidVerdictError = (err: unknown): err is InvalidVerdictError 
   err instanceof Error && (err as { code?: unknown }).code === 'invalid_verdict';
 
 /** The verdicts that can be billed. `unverified` never is: it says the claim could not be settled. */
-const BILLABLE_STATUSES: ReadonlySet<string> = new Set(['supported', 'contradicted', 'mixed']);
+const BILLABLE_STATUSES: ReadonlySet<string> = new Set(['supported', 'contradicted', 'mixed', 'unverified']);
 
 /**
  * Longest claim id a scan may carry. The claim meter keys each usage row by
