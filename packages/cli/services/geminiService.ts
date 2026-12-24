@@ -14,7 +14,15 @@ import { abstainWithoutSource, notCheckableVerdict } from '../lib/verdict-guard'
 import { GEMINI_OPEN_FIGURE_SCHEMA, openFigureAnswerOf, openFigurePrompt } from '../lib/open-figure';
 import { GEMINI_CONTEXT_CALL_SCHEMA, GEMINI_SAME_SUBJECT_SCHEMA, contextCallPrompt, contextJudgeBlock, ownLinkJudgeLine, sameSubjectAnswerOf, sameSubjectPrompt, type SameSubjectAnswer } from '../lib/claim-context';
 
-const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
+/**
+ * The model used when FAULTLINE_GEMINI_MODEL is unset, and the one taken when
+ * Google refuses it because it is gone. gemini-2.5-flash was the default until
+ * 0.12.3: newer keys get a 404 for it, and its last day was 2026-12-01 (GoPMO
+ * 1.18.11.35). The second name is Google's own pointer to its newest model of
+ * the same size, so an installed copy keeps working after the first is retired.
+ */
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+export const NEXT_GEMINI_MODEL = 'gemini-flash-lite-latest';
 
 /** Resolved Gemini model ID, overridable via FAULTLINE_GEMINI_MODEL env var. */
 export const GEMINI_MODEL: string =
@@ -59,6 +67,54 @@ export function rateLimitQuotaOf(error: unknown): string {
   return id ? `quotaId=${id}${value ? ` quotaValue=${value}` : ''}` : 'quota not named';
 }
 
+const envSet = (name: string): boolean => typeof process !== 'undefined' && !!process.env?.[name]?.trim();
+/** True when `model` is the built-in default and nobody named it, for a judge call or an extraction call. */
+const isBuiltIn = (model: string, extraction: boolean): boolean => model === DEFAULT_GEMINI_MODEL
+  && !envSet('FAULTLINE_GEMINI_MODEL')
+  && !(extraction && envSet(GEMINI_EXTRACTION_MODEL === model ? 'FAULTLINE_GEMINI_EXTRACTION_MODEL' : 'FAULTLINE_GEMINI_EXTRACTION_FALLBACK_MODEL'));
+/** Set once Google has refused the built-in default as gone; later calls go straight to NEXT_GEMINI_MODEL. */
+let builtInModelGone = false;
+const warnedGone = new Set<string>();
+
+/** True when Google says the model does not exist (any more): a 404, never a rate limit, a bad key or an outage. */
+export function isModelGoneError(error: unknown): boolean {
+  if ((error as { status?: unknown } | null)?.status === 404) return true;
+  return /"code"\s*:\s*404\b/.test(String((error as { message?: unknown } | null)?.message ?? ''));
+}
+
+function warnGone(model: string, next: string | null): void {
+  if (warnedGone.has(model)) return;
+  warnedGone.add(model);
+  // Straight to stderr: a line for the person at the terminal, with model names only.
+  if (typeof process === 'undefined' || !process.stderr) return;
+  process.stderr.write(next !== null
+    ? `faultline: Google no longer offers ${model} to this key. Using ${next} instead. Set FAULTLINE_GEMINI_MODEL to choose a model.\n`
+    : `faultline: Google does not offer the model ${model} to this key. Set FAULTLINE_GEMINI_MODEL (and FAULTLINE_GEMINI_EXTRACTION_MODEL, if you set it) to another model.\n`);
+}
+
+/**
+ * Run one call on `model`. When that is the built-in default and Google refuses
+ * it as gone, the call is repeated on NEXT_GEMINI_MODEL, and stderr says which
+ * model runs. A model named in the environment is never replaced: the refusal is
+ * thrown, and stderr says what to set. Returns the reply and the model that gave it.
+ */
+async function onModel<T>(model: string, call: (model: string) => Promise<T>, extraction = false): Promise<{ response: T; model: string }> {
+  const builtIn = isBuiltIn(model, extraction);
+  let current = builtIn && builtInModelGone ? NEXT_GEMINI_MODEL : model;
+  for (;;) {
+    try {
+      return { response: await call(current), model: current };
+    } catch (error) {
+      if (!isModelGoneError(error)) throw error;
+      const next = builtIn && current === DEFAULT_GEMINI_MODEL ? NEXT_GEMINI_MODEL : null;
+      warnGone(current, next);
+      if (next === null) throw error;
+      builtInModelGone = true;
+      current = next;
+    }
+  }
+}
+
 /**
  * One extraction call with rate-limit handling: on a rate limit, wait and retry
  * once on the extraction model, then run once on GEMINI_EXTRACTION_FALLBACK_MODEL.
@@ -76,7 +132,7 @@ async function callExtraction(
     const model = attempts[i];
     if (i === 1) await new Promise((resolve) => setTimeout(resolve, extractionRetryDelayMs()));
     try {
-      return { response: await ai.models.generateContent(request(model)), model };
+      return await onModel(model, (m) => ai.models.generateContent(request(m)), true);
     } catch (error) {
       lastError = error;
       if (!isRateLimitError(error)) throw error;
@@ -123,7 +179,7 @@ async function callJudge(
   allowFallback: boolean,
 ): Promise<JudgeReply> {
   try {
-    return { response: await ai.models.generateContent(request(GEMINI_MODEL)), model: GEMINI_MODEL, fallback: false };
+    return { ...await onModel(GEMINI_MODEL, (m) => ai.models.generateContent(request(m))), fallback: false };
   } catch (error) {
     if (!allowFallback || GEMINI_FALLBACK_MODEL === null || !isRateLimitError(error)) throw error;
     const model = GEMINI_FALLBACK_MODEL;
@@ -478,11 +534,11 @@ export const retrievalBlockedReason = (response: unknown): string | null => {
  */
 const callSourceSearch = (claimText: string, apiKey: string) => {
   const prompt = `Search the web for evidence relevant to this claim. Return a one-sentence summary of what you found.\n\nClaim: "${claimText}"`;
-  return getClient(apiKey).models.generateContent({
-    model: GEMINI_MODEL,
+  return onModel(GEMINI_MODEL, (model) => getClient(apiKey).models.generateContent({
+    model,
     contents: prompt,
     config: { ...geminiCeilingConfig('retrieve'), tools: [{ googleSearch: {} }] },
-  });
+  }));
 };
 
 /**
@@ -502,9 +558,9 @@ export const retrieveSources = async (claimText: string, apiKey: string): Promis
   if (!claimText) return [];
 
   try {
-    const response = await callSourceSearch(claimText, apiKey);
+    const { response, model } = await callSourceSearch(claimText, apiKey);
 
-    recordGeminiUsage(response, true, 'grounded-retrieve:gemini');
+    recordGeminiUsage(response, true, 'grounded-retrieve:gemini', model);
     // A blocked prompt, no candidate, or a stop for any reason other than a normal
     // finish is a failed retrieval, not a search that found nothing.
     const blocked = retrievalBlockedReason(response);
@@ -547,13 +603,14 @@ export const retrieveSourcesWithStatus = async (claimText: string, apiKey: strin
   if (!claimText) return { status: 'provider_error', sources: [], detail: 'no claim text' };
 
   let response: unknown;
+  let model: string;
   try {
-    response = await callSourceSearch(claimText, apiKey);
+    ({ response, model } = await callSourceSearch(claimText, apiKey));
   } catch (error) {
     return logRetrieveFailure(classifyGeminiRetrieveError(error));
   }
 
-  recordGeminiUsage(response, true, 'grounded-retrieve:gemini');
+  recordGeminiUsage(response, true, 'grounded-retrieve:gemini', model);
   const outcome = classifyGeminiRetrieval(response);
   return outcome.status === 'hits' || outcome.status === 'zero' ? outcome : logRetrieveFailure(outcome);
 };
@@ -700,10 +757,12 @@ ${sourcesRule ? `
       status: verdict.status,
       explanation: verdict.explanation,
       sources,
-      // Only a fallback verdict names its model here, so the parallel mode does
+      // Only a verdict from another model than GEMINI_MODEL names it here, so the parallel mode does
       // not attribute it to GEMINI_MODEL (retrieveThenVerify keeps this model).
       // A primary verdict is left as before: the caller names the configured model.
-      ...(fallback ? { provenance: { provider: 'gemini', model, verifiedAt: new Date().toISOString(), judgeFallback: true } } : {}),
+      ...(fallback || model !== GEMINI_MODEL
+        ? { provenance: { provider: 'gemini', model, verifiedAt: new Date().toISOString(), ...(fallback ? { judgeFallback: true } : {}) } }
+        : {}),
     };
     // The judge said these sources are not about the claim: not checkable, no sources kept.
     return sourcesRule && verdict.sourcesAddressClaim === false ? notCheckableVerdict(result) : result;
@@ -754,8 +813,6 @@ export const askOpenFigure = (claim: Claim, explanation: string, apiKey: string)
 export const generateCritiqueAndPrompt = async (originalText: string, failedClaims: Claim[], apiKey: string): Promise<{ critique: string; improvedPrompt: string }> => {
   if (!apiKey) return { critique: "Auth Error", improvedPrompt: "Missing API Key" };
 
-  const model = GEMINI_MODEL;
-
   const prompt = `
     I have performed a structural integrity test on a text and found these fractures (contradicted or mixed claims):
     ${failedClaims.map(c => `- ${c.text}`).join('\n')}
@@ -770,12 +827,12 @@ export const generateCritiqueAndPrompt = async (originalText: string, failedClai
 
   try {
     const ai = getClient(apiKey);
-    const response = await ai.models.generateContent({
-      model,
+    const { response, model } = await onModel(GEMINI_MODEL, (m) => ai.models.generateContent({
+      model: m,
       contents: prompt,
       config: { ...geminiCeilingConfig('critique'), responseMimeType: "application/json" }
-    });
-    recordGeminiUsage(response, false, 'critique:gemini');
+    }));
+    recordGeminiUsage(response, false, 'critique:gemini', model);
     // A cut-off critique takes the fallback below, like any failed critique.
     if (isGeminiTruncated(response)) throw new OutputTruncatedError('gemini', 'critique');
     const cleanedText = cleanJson(response.text || '{}');

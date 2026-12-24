@@ -31,10 +31,10 @@ export interface Rate {
  * from what costs.ts assumes; the divergence is a G2 finding (see below).
  */
 export const ENGINE_DEFAULT_MODELS = {
-  extraction: 'gemini-2.5-flash',            // geminiService.ts:5 DEFAULT_GEMINI_MODEL
+  extraction: 'gemini-3.5-flash-lite',       // geminiService.ts DEFAULT_GEMINI_MODEL
   'grounded-verify:openai': 'gpt-4o-mini',   // openai_provider.ts:12 DEFAULT_MODEL
   'grounded-verify:claude': 'claude-opus-4-8', // claude_provider.ts:20 DEFAULT_MODEL  ← NOT haiku
-  'grounded-verify:gemini': 'gemini-2.5-flash',
+  'grounded-verify:gemini': 'gemini-3.5-flash-lite',
   web_search: 'gpt-4o',                      // openai_web_search_retriever.ts:19 DEFAULT_MODEL
 } as const;
 

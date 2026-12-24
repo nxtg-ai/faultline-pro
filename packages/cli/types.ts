@@ -219,6 +219,8 @@ export interface ProviderVote {
   status: ClaimStatus;
   sources: Source[];
   explanation?: string;
+  /** The model that voted, only when it is not the provider's configured one. */
+  model?: string;
   /** True when this provider's grounded verify never ran (quota/auth/5xx) or its reply was unreadable. */
   apiError?: boolean;
   /** The provider's own reason, when it reported one (e.g. 'provider_unparseable'). */

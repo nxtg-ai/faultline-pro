@@ -40,7 +40,7 @@ There are two ways to run a check, chosen by credential:
 - **Hosted API.** Set `FAULTLINE_API_KEY` and the scan runs on `https://faultline-api.fly.dev` (override with `FAULTLINE_API_URL`) using Faultline's server-side provider keys.
 
 ```bash
-export GEMINI_API_KEY="..."   # free key: https://aistudio.google.com/apikey
+export GEMINI_API_KEY="..."   # https://aistudio.google.com/apikey; web search needs billing turned on
 ```
 
 **Use Gemini or Perplexity.** They retrieve live sources during verification (Gemini through the `googleSearch` tool, Perplexity through its own web search). OpenAI and Claude judge from the model's own knowledge and return verdicts with **no evidence behind them**. The server tells you which mode you are in — `grounded: false` on the response, and a warning on startup:

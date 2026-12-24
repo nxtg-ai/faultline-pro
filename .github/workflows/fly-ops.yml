@@ -159,7 +159,7 @@ jobs:
       # extraction model in one secrets call, so it is one release. Each must be a model the spend
       # ledger prices at its own rate (CONSENSUS_MODEL_RATES), so no call is priced at another
       # model's rate; the list below is pinned to that table by a test. "unset" returns all three
-      # to the engine default (gemini-2.5-flash, no fallback). GET /health shows the result as models.
+      # to the engine default (gemini-3.5-flash-lite, no fallback). GET /health shows the result as models.
       - name: Gemini models set
         if: inputs.action == 'gemini-models-set'
         env:

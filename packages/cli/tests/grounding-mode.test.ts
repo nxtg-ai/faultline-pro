@@ -117,7 +117,7 @@ describe('scan() in the parallel mode', () => {
     expect(verdicts[0]).toMatchObject({
       status: 'contradicted',
       sources: [{ uri: 'https://p.example/eiffel', title: 'P', publishDate: '2021-03-04', excerpts: ['Completed 1889.'], snippet: 'Completed 1889.' }],
-      provenance: { provider: 'gemini', model: 'gemini-2.5-flash', retriever: 'parallel-search', retrieverModel: 'parallel-search-advanced' },
+      provenance: { provider: 'gemini', model: 'gemini-3.5-flash-lite', retriever: 'parallel-search', retrieverModel: 'parallel-search-advanced' },
     });
     expect(sdk.configs.length).toBeGreaterThan(0);
     expect(googleSearchCalls()).toBe(0);

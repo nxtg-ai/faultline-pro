@@ -31,7 +31,7 @@ vi.mock('@google/genai', () => ({
         if (grounded) {
           return {
             text: '{"status":"supported","explanation":"Google grounded."}',
-            modelVersion: 'gemini-2.5-flash',
+            modelVersion: 'gemini-3.5-flash-lite',
             usageMetadata: { promptTokenCount: 90, candidatesTokenCount: 20 },
             candidates: [{ finishReason: 'STOP', groundingMetadata: { groundingChunks: [{ web: { title: 'G', uri: 'https://google-grounded.example/page' } }] } }],
           };
@@ -186,7 +186,7 @@ async function postScan(server: ReturnType<typeof buildServer>, key: string) {
 function expectParallelVerdict(v: Record<string, any>): void {
   expect(v.apiError).not.toBe(true);
   expect(v.status).toBe('supported');
-  expect(v.provenance).toMatchObject({ provider: 'gemini', model: 'gemini-2.5-flash', retriever: 'parallel-search', retrieverModel: 'parallel-search-advanced' });
+  expect(v.provenance).toMatchObject({ provider: 'gemini', model: 'gemini-3.5-flash-lite', retriever: 'parallel-search', retrieverModel: 'parallel-search-advanced' });
   expect(typeof v.provenance.retrievedAt).toBe('string');
   expect(v.sources.length).toBeGreaterThan(0);
   expect(v.sources[0]).toMatchObject({
@@ -385,7 +385,7 @@ describe('FAULTLINE_GROUNDING=parallel: Parallel then Gemini, no googleSearch, o
       expect(rows.length).toBeGreaterThan(0);
       expect(rows).toHaveLength(1);
       const row = rows[0];
-      // Extraction 150 in / 40 out, two judges 80 in / 20 out, gemini-2.5-flash $0.30/$2.50 per 1M;
+      // Extraction 150 in / 40 out, two judges 80 in / 20 out, gemini-3.5-flash-lite $0.30/$2.50 per 1M;
       // two Parallel searches at $0.005 (advanced). No grounding surcharge on any Gemini call.
       const geminiTokens = (150 * 0.30 + 40 * 2.50 + 2 * (80 * 0.30 + 20 * 2.50)) / 1_000_000;
       expect(row.costUsd).toBeCloseTo(2 * 0.005 + geminiTokens, 10);
@@ -489,7 +489,7 @@ describe('FAULTLINE_GROUNDING unset: Google grounding everywhere, as before', ()
     await withServer(async (server) => {
       const first = await server.inject({ method: 'POST', url: '/admin/verify-claims', headers, payload: body });
       expect(first.statusCode).toBe(200);
-      expect(first.json().results[0].judgeModel).toBe('gemini-2.5-flash');
+      expect(first.json().results[0].judgeModel).toBe('gemini-3.5-flash-lite');
       expect(first.json().results[0].usage.groundingCalls).toBe(1);
       expect(parallelBodies).toHaveLength(1);
       process.env.FAULTLINE_RETRIEVAL_CACHE_MODE = 'read';

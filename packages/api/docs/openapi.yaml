@@ -1106,7 +1106,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
               example:
-                error: 'No API key found for "gemini". Get a free key at https://aistudio.google.com/apikey'
+                error: 'No API key found for "gemini". Get a key at https://aistudio.google.com/apikey (web search needs billing turned on)'
         "503":
           description: >
             API key not configured on the server (neither `FAULTLINE_API_KEY`

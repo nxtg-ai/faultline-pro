@@ -130,7 +130,7 @@ function noProviderKeyOutput(command: string): { exitCode: number; output: strin
       `faultline ${command}: no provider key found — NOTHING WAS CHECKED.\n\n` +
       'Faultline verifies claims against live sources, which needs a provider key.\n' +
       'It will not invent verdicts without one.\n\n' +
-      '  Free Gemini key:  https://aistudio.google.com/apikey\n' +
+      '  Gemini key (web search needs billing turned on):  https://aistudio.google.com/apikey\n' +
       '    export GEMINI_API_KEY="your-key"\n\n' +
       '  Or use the hosted API:\n' +
       '    export FAULTLINE_API_KEY="your-key"\n\n' +
@@ -144,7 +144,7 @@ function checkApiKey(providerName: string | undefined): { exitCode: number; outp
   const envVar = API_KEY_MAP[resolved] || 'GEMINI_API_KEY';
   if (process.env[envVar]) return null;
   const hint = resolved === 'gemini'
-    ? `Get a free Gemini key at https://aistudio.google.com/apikey\n  Then: export GEMINI_API_KEY=your-key`
+    ? `Get a Gemini key at https://aistudio.google.com/apikey (web search needs billing turned on)\n  Then: export GEMINI_API_KEY=your-key`
     : `Set ${envVar} in your environment`;
   return { exitCode: 1, output: `No API key found for provider "${resolved}".\n\n  ${hint}\n\nFor CI/testing without an API key: --provider mock` };
 }
@@ -188,7 +188,7 @@ function degradedGateFailure(
 function usage(): string {
   return `Faultline CLI v${VERSION} — We check the receipts on AI output.
 
-Quick start (free Gemini key: https://aistudio.google.com/apikey):
+Quick start (Gemini key with billing turned on: https://aistudio.google.com/apikey):
   export GEMINI_API_KEY="your-key"
   faultline scan --input doc.txt --provider gemini
 
@@ -250,7 +250,7 @@ Config:
 Environment:
   FAULTLINE_API_KEY    Hosted API key — scans run on our servers, no provider key needed
   FAULTLINE_API_URL    Hosted API base URL (default: https://faultline-api.fly.dev)
-  GEMINI_API_KEY       API key for Gemini provider (free: https://aistudio.google.com/apikey)
+  GEMINI_API_KEY       API key for Gemini provider (https://aistudio.google.com/apikey; web search needs billing turned on)
   ANTHROPIC_API_KEY    API key for Claude provider
   OPENAI_API_KEY       API key for OpenAI provider
   PERPLEXITY_API_KEY   API key for Perplexity provider
@@ -471,7 +471,7 @@ export async function main(args: string[]): Promise<{ exitCode: number; output: 
 
       const nextSteps = configured.length > 0
         ? `faultline scan --input your-file.txt  (auto-detects ${configured[0]})`
-        : `export GEMINI_API_KEY=your-key  # Get free key: https://aistudio.google.com/apikey\nfaultline scan --input your-file.txt`;
+        : `export GEMINI_API_KEY=your-key  # Get a key: https://aistudio.google.com/apikey (web search needs billing turned on)\nfaultline scan --input your-file.txt`;
 
       return {
         exitCode: 0,

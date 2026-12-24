@@ -100,14 +100,14 @@ export const CONSENSUS_MODEL_RATES: Record<string, Rate> = {
  * of a KNOWN engine default — never a silent guess that drops the leg's cost.
  */
 export const CALLTYPE_DEFAULT_MODEL: Record<string, string> = {
-  'extraction':             'gemini-2.5-flash',
+  'extraction':             'gemini-3.5-flash-lite',
   'grounded-verify:openai': 'gpt-4o-mini',
   'grounded-verify:claude': 'claude-opus-4-8',
-  'grounded-verify:gemini': 'gemini-2.5-flash',
-  'grounded-retrieve:gemini': 'gemini-2.5-flash',
-  'critique:gemini':        'gemini-2.5-flash',
-  'same-subject:gemini':    'gemini-2.5-flash',
-  'open-figure:gemini':     'gemini-2.5-flash',
+  'grounded-verify:gemini': 'gemini-3.5-flash-lite',
+  'grounded-retrieve:gemini': 'gemini-3.5-flash-lite',
+  'critique:gemini':        'gemini-3.5-flash-lite',
+  'same-subject:gemini':    'gemini-3.5-flash-lite',
+  'open-figure:gemini':     'gemini-3.5-flash-lite',
   'web_search':             'gpt-4o',
   // A Parallel leg always carries its mode label; this is the default mode, for a leg that lost it.
   'parallel-search':        'parallel-search-advanced',
