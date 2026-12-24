@@ -19,6 +19,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
+import '../cli/index'; // loaded here, so no test pays for it inside its time limit
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';

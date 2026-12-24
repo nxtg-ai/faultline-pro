@@ -29,7 +29,7 @@ npm publishing runs in GitHub Actions with OIDC trusted publishing (npm retired 
 1. Bump `packages/cli/package.json`, `packages/api/package.json` and the root `server.json` `version` to the same version (`agent-discovery.test.ts` MR7 fails if `server.json` lags); bump `packages/mcp/package.json`'s `@nxtg/faultline` dependency; `npm install --package-lock-only --ignore-scripts`.
 2. Roll `CHANGELOG.md` `[Unreleased]` into `## [vX.Y.Z] — YYYY-MM-DD`, leave an empty `[Unreleased]`.
 3. Update pinned versions in `README.md`, `CLAUDE.md`, `packages/*/README.md` (`grep -rn "<old version>"`). Re-render the audit-report demo, whose Renderer row prints the version: `for f in md html pdf; do node packages/cli/bin/faultline.js audit-report --scan docs/demo/audit-scan.json --out docs/demo/audit-report.$f; done` (`tests/audit-report.test.ts` compares the committed samples byte for byte).
-4. Run `packages/api` and `packages/cli` vitest; commit `release: vX.Y.Z`; push `main` (the api `package.json` change triggers the Fly deploy).
+4. Commit `release: vX.Y.Z`; push `main`: the push gate runs the tests the release can break, see Tests below (the api `package.json` change triggers the Fly deploy).
 5. `git tag -a vX.Y.Z -m vX.Y.Z && git push origin vX.Y.Z`.
 6. `gh release create vX.Y.Z --title vX.Y.Z --notes-file <the CHANGELOG section> --prerelease`. Keep `--prerelease` while the release stage is alpha or beta (release-stage skill §3.7).
 
@@ -41,6 +41,15 @@ npm publishing runs in GitHub Actions with OIDC trusted publishing (npm retired 
 9. After the Fly deploy serves the new version, `gh workflow run mcp-registry-publish.yml --ref main`; it reads the entry back from `registry.modelcontextprotocol.io`.
 
 Push quirk: the pre-push hook chain can print `failed to push some refs` and still let later `&&` steps run. After any push, check `git status -sb` shows no `[ahead N]`.
+
+## Tests
+
+`docs/testing.md` explains which tests run where, and why.
+
+- **Push gate:** the hook runs the first line of `.asif-ci`, the typecheck and then `scripts/test-changed.mjs`. It runs the tests the change can break, with 4 workers and no slot, so start a push without taking the machine's slot for it.
+- **Everything instead:** a new dependency, a config change or anything the script cannot place runs the whole suite. That run takes the slot by itself, if the machine has told it where: `git config faultline.testSlot <lock file>`, once per clone, or `FAULTLINE_TEST_SLOT` in the environment. A push already started under `flock` on that file does not take it twice.
+- **See the choice first:** `node scripts/test-changed.mjs --dry-run`.
+- **Before a merge:** `ci.yml` runs every test on the pull request. **Every night:** `full-suite.yml` runs every test with the coverage limits; `gh workflow run full-suite.yml --ref <branch>` runs it now.
 
 ## Docs ship with the code
 

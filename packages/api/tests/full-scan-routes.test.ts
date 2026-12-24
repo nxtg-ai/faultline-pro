@@ -226,7 +226,7 @@ const start = (estimateId: string, idempotencyKey: string | undefined, caller: C
 const poll = (jobId: string, caller: Caller = {}) => call('GET', `/scan/full/${jobId}`, caller);
 const stop = (jobId: string, caller: Caller = {}) => call('POST', `/scan/full/${jobId}/stop`, caller);
 
-async function waitFor(check: () => Promise<boolean>, timeoutMs = 5_000): Promise<void> {
+async function waitFor(check: () => Promise<boolean>, timeoutMs = 4_500): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!(await check())) {
     if (Date.now() > deadline) throw new Error('waitFor timed out');
@@ -491,14 +491,30 @@ describe('units and unserved claims', () => {
       if (c.id === 'c2') throw new Error('429 Too Many Requests');
       return supported(c);
     });
-    const jobId = await startJob(sentences(3), 'idem-throw');
-    const done = await untilTerminal(jobId, {}, 12_000);
+    // The ladder waits 1 to 1.5 s, then 2 to 2.5 s. The waits are recorded and skipped.
+    const waits: number[] = [];
+    const setTimer = globalThis.setTimeout;
+    vi.spyOn(globalThis, 'setTimeout').mockImplementation(((run: () => void, ms = 0, ...args: unknown[]) => {
+      const ladder = ms >= 1000 && ms < 2500;
+      if (ladder) waits.push(ms);
+      return setTimer(run, ladder ? 0 : ms, ...args);
+    }) as typeof setTimeout);
+    let done: Json;
+    try {
+      const jobId = await startJob(sentences(3), 'idem-throw');
+      done = await untilTerminal(jobId);
+    } finally {
+      vi.mocked(globalThis.setTimeout).mockRestore();
+    }
+    expect(waits).toHaveLength(2);
+    expect(waits[0]).toBeLessThan(1500);
+    expect(waits[1]).toBeGreaterThanOrEqual(2000);
 
     expect(verifyClaim.mock.calls.filter(([c]) => c.id === 'c2')).toHaveLength(3);
     expect(done.status).toBe('done');
     expect(done.unserved).toEqual([{ claimId: 'c2', reason: 'rate_limited' }]);
     expect(done.units).toEqual({ charged: 1, served: 1, refund: 0 });
-  }, 15_000);
+  });
 
   it('a run that throws outright is failed: served 0, every unit refunded, no result', async () => {
     const est = await estimate(sentences(9));

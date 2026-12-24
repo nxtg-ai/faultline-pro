@@ -121,8 +121,22 @@ const ENV_KEYS = [
 let saved: Record<string, string | undefined>;
 let dir: string;
 
-beforeAll(() => { process.env.FAULTLINE_CUSTOMER_KEYS = 'on'; });
-afterAll(() => { delete process.env.FAULTLINE_CUSTOMER_KEYS; });
+// The sweep calls every route there is. One of them reads the whole git history from the disk and
+// some call other hosts (npm, a webhook's address). None of that is what these tests are about, and
+// a slow disk or network would fail them.
+vi.mock('../src/lib/changelog.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/lib/changelog.js')>()),
+  buildChangelog: () => [],
+}));
+
+beforeAll(() => {
+  process.env.FAULTLINE_CUSTOMER_KEYS = 'on';
+  vi.stubGlobal('fetch', async () => { throw new TypeError('no network in this test'); });
+});
+afterAll(() => {
+  delete process.env.FAULTLINE_CUSTOMER_KEYS;
+  vi.unstubAllGlobals();
+});
 
 beforeEach(() => {
   saved = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
@@ -449,14 +463,24 @@ async function sweepLedgerDown(app: FastifyInstance, verifying: RouteRow[], key:
 }
 
 describe('every verifying route is metered', () => {
-  it('finds the verifying routes by behaviour, and each refuses a zero-cap key before any provider call', async () => {
-    verified.length = 0;
-    resetState();
-    const { app, rows } = await serverWithRoutes(false);
-    try {
+  // One server and one sweep for these tests, which run in order: 1, 2, 4, 5, 3, as when they were one
+  // test. Each step is a test of its own, so no single one walks every route five times.
+  describe('the real server', () => {
+    let app: FastifyInstance;
+    let rows: RouteRow[] = [];
+    let verifying: RouteRow[] = [];
+    let names: string[] = [];
+
+    afterAll(async () => { await app?.close(); });
+
+    it('step 1: finds the verifying routes by behaviour', async () => {
+      verified.length = 0;
+      resetState();
+      // Built here, not in beforeAll: the server reads settings the file's beforeEach makes.
+      ({ app, rows } = await serverWithRoutes(false));
       const roomy = getKeyStore().create('roomy', ['scan', 'pro'], undefined, { claimCap: 1_000_000, metered: true });
-      const verifying = await findVerifyingRoutes(app, rows, roomy);
-      const names = verifying.map((r) => `${r.method} ${r.url}`);
+      verifying = await findVerifyingRoutes(app, rows, roomy);
+      names = verifying.map((r) => `${r.method} ${r.url}`);
       // The sweep must actually reach the routes the meter is for (a broken sampler would pass vacuously).
       expect(names).toEqual(expect.arrayContaining([
         'POST /scan', 'GET /scan/stream', 'POST /scan/stream', 'POST /scan/deep', 'POST /scan/batch', 'POST /scan/upload',
@@ -472,19 +496,28 @@ describe('every verifying route is metered', () => {
       expect(totals.refusedIdentifiers).toBe(0);
       const scans = new Set(getClaimMeter().page(0, 1000).records.map((r) => r.scanId));
       expect(scans.size).toBeGreaterThanOrEqual(verifying.length);
+    });
 
+    it('step 2: each refuses a zero-cap key before any provider call', async () => {
+      expect(verifying.length).toBeGreaterThan(0);
       const zero = getKeyStore().create('zero', ['scan', 'pro'], undefined, { claimCap: 0, metered: true });
       expect(await sweepZeroCap(app, verifying, zero)).toEqual([]);
+    });
 
-      // Step 4: a payer rebound, or cleared, while a route's provider call is in flight bills nothing to the new binding.
+    it('step 4: a payer rebound, or cleared, while a provider call is in flight bills nothing to the new binding', async () => {
+      expect(verifying.length).toBeGreaterThan(0);
       expect(await sweepRebind(app, verifying, (i) => `cus_Rebound${i}`)).toEqual([]);
       expect(await sweepRebind(app, verifying, () => null)).toEqual([]);
+    });
 
-      // Step 5: with the usage record unwritable, no route serves a verdict anywhere.
+    it('step 5: with the usage record unwritable, no route serves a verdict anywhere', async () => {
+      expect(verifying.length).toBeGreaterThan(0);
       const unwritable = getKeyStore().create('unwritable', ['scan', 'pro'], undefined, { claimCap: 1_000_000, metered: true });
       expect(await sweepLedgerDown(app, verifying, unwritable)).toEqual([]);
+    });
 
-      // Step 3: nothing else reaches a provider unless it is listed with a reason.
+    it('step 3: nothing else reaches a provider unless it is listed with a reason', async () => {
+      expect(names.length).toBeGreaterThan(0);
       resetState();
       const server = { id: 'admin', key: process.env.FAULTLINE_API_KEY as string };
       const roomy2 = getKeyStore().create('roomy-2', ['scan', 'pro'], undefined, { claimCap: 1_000_000, metered: true });
@@ -496,10 +529,8 @@ describe('every verifying route is metered', () => {
       expect(Object.keys(NOT_METERED).filter((route) => !providerRoutes.includes(route))).toEqual([]);
       expect(Object.keys(NOT_METERED).filter((route) => names.includes(route))).toEqual([]);
       for (const reason of Object.values(NOT_METERED)) expect(reason.length).toBeGreaterThan(20);
-    } finally {
-      await app.close();
-    }
-  }, 90_000);
+    });
+  });
 
   it('red control: a route that calls the engine without the meter is flagged', async () => {
     verified.length = 0;

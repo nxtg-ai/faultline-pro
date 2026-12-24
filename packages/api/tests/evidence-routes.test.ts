@@ -151,7 +151,7 @@ describe('POST /scan evidence passages', () => {
       expect(s.evidence).toEqual({ status: 'not_fetched', reason: 'provider_terms', passage: null });
     }
     expect(requested).toHaveLength(0);
-  }, 30_000);
+  });
 
   it('a link from another retriever is fetched and quoted from the page, not the model', async () => {
     const body = await postScan('mock');
@@ -169,7 +169,7 @@ describe('POST /scan evidence passages', () => {
     // Its robots.txt is refused by the same guard, before it is requested.
     expect(requested).not.toContain('https://internal.example/robots.txt');
     expect(requested).toContain('https://kestrelvane.example/robots.txt');
-  }, 30_000);
+  });
 
   it('a page the publisher\'s robots.txt disallows is never requested: not_fetched / robots', async () => {
     publisherRobots = 'User-agent: FaultlineEvidence\nDisallow: /eiffel\n';
@@ -178,7 +178,7 @@ describe('POST /scan evidence passages', () => {
     expect(publisher.evidence).toEqual({ status: 'not_fetched', reason: 'robots', passage: null, finalUri: 'https://kestrelvane.example/eiffel' });
     expect(requested).toContain('https://kestrelvane.example/robots.txt');
     expect(requested).not.toContain('https://kestrelvane.example/eiffel');
-  }, 30_000);
+  });
 
   it('FAULTLINE_EVIDENCE_FETCH=off fetches nothing and attaches no evidence', async () => {
     process.env.FAULTLINE_EVIDENCE_FETCH = 'off';
@@ -186,5 +186,5 @@ describe('POST /scan evidence passages', () => {
     expect(body.verifications.c1.sources.length).toBeGreaterThan(0);
     for (const s of body.verifications.c1.sources) expect(s.evidence).toBeUndefined();
     expect(requested).toHaveLength(0);
-  }, 30_000);
+  });
 });

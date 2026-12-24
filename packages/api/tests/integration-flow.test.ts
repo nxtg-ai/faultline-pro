@@ -276,7 +276,8 @@ describe('F3: Webhook delivery on scan.complete', () => {
       body: JSON.stringify({ text: 'Webhook trigger text.', provider: 'mock' }),
     });
 
-    // Allow fire-and-forget dispatch to complete
+    // Dispatch is fire-and-forget: wait for it, then long enough for a second one to show
+    await vi.waitFor(() => expect(mockFetch).toHaveBeenCalled(), { timeout: 4_000 });
     await new Promise(resolve => setTimeout(resolve, 30));
 
     expect(mockFetch).toHaveBeenCalledOnce(); // Gate 2: fetch was actually called
@@ -584,15 +585,16 @@ describe('F9: Schedule trigger flow', () => {
   });
 
   it('F9.3 GET /schedules/:id/history shows the run (Gate 2)', async () => {
-    // Wait briefly for async trigger to complete
-    await new Promise(resolve => setTimeout(resolve, 50));
-    const res = await server.inject({
-      method: 'GET', url: `/schedules/${scheduleId}/history`,
-      headers: ah(),
-    });
-    expect(res.statusCode).toBe(200);
-    const body = JSON.parse(res.body);
-    expect(body.history.length).toBeGreaterThan(0); // Gate 2
+    // The trigger answers before the run ends, so ask until the run is there
+    await vi.waitFor(async () => {
+      const res = await server.inject({
+        method: 'GET', url: `/schedules/${scheduleId}/history`,
+        headers: ah(),
+      });
+      expect(res.statusCode).toBe(200);
+      const body = JSON.parse(res.body);
+      expect(body.history.length).toBeGreaterThan(0); // Gate 2
+    }, { timeout: 4_000 });
   });
 
   it('F9.4 GET /schedules/:id shows incremented runCount (Gate 2)', async () => {

@@ -10,6 +10,7 @@
  */
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import '../src/server.js'; // loaded here, so no test pays for it inside its time limit
 import { KeyRotationNotifier } from '../src/store/key-rotation-notifier.js';
 import { getKeyStore, resetKeyStore } from '../src/store/keys.js';
 import {
@@ -176,8 +177,8 @@ describe('key.rotation_due — catalogue and integration', () => {
     const notifier = new KeyRotationNotifier();
     notifier.check();
 
-    // Allow microtasks to settle (dispatch is async but fire-and-forget)
-    await new Promise(r => setTimeout(r, 10));
+    // Dispatch is fire-and-forget: wait for its record
+    await vi.waitFor(() => expect(getNotificationStore().getHistory(k.id).length).toBeGreaterThan(0), { timeout: 4_000 });
 
     const history = getNotificationStore().getHistory(k.id);
     expect(history.length).toBeGreaterThanOrEqual(1);

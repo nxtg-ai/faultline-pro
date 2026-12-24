@@ -14,7 +14,10 @@ const { mockExtractClaims, mockVerifyClaim } = vi.hoisted(() => ({
   mockVerifyClaim: vi.fn(),
 }));
 
-vi.mock('../providers/registry.js', () => ({
+// The rest of the module stays real. A verdict passes through builtInProviderIdOf, and without it
+// every verify failed and the test waited out the retry pauses.
+vi.mock('../providers/registry.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../providers/registry.js')>()),
   getProvider: vi.fn(() => ({
     name: 'cli-extraction-test-provider',
     modelId: 'cli-extraction-v1',

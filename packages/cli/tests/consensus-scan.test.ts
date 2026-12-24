@@ -25,6 +25,8 @@ const { mockExtract, mockVerify, mockVerifyGrounded, mockRetrieve } = vi.hoisted
 }));
 
 vi.mock('../providers/registry.js', () => ({
+  // Every verdict asks this. Without it every verify failed and the test waited out the retry pauses.
+  builtInProviderIdOf: () => undefined,
   getProvider: vi.fn((_key: string, name?: string) => ({
     name: name ?? 'mock',
     modelId: `${name ?? 'mock'}-v1`,
@@ -115,6 +117,7 @@ describe('scan — consensus mode (additive opt-in)', () => {
     const r = await scan('A single factual claim about the subject matter.', 'gemini');
 
     const verdict = r.verifications['c1'];
+    expect(verdict.apiError).toBeUndefined();
     expect(verdict.consensus).toBeUndefined();
     expect(verdict.providerVotes).toBeUndefined();
     expect(mockVerify).toHaveBeenCalled();        // single-provider verify used

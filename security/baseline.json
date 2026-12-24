@@ -864,14 +864,6 @@
     },
     {
       "tool": "bearer",
-      "ruleId": "javascript_lang_http_insecure",
-      "uri": "scripts/grounding-allowance-check.mjs",
-      "fp": "f394d2550260260a0ac0ee966079cb91_0",
-      "disposition": "false-positive",
-      "reason": "false-positive, triaged 2026-10-13 (fp): the only http:// target is the Dx3 REST API at its Tailscale address (100.123.83.34:8004), reached over the WireGuard-encrypted tailnet from this hand-run cron script; the body is an alert handoff with counts, no key"
-    },
-    {
-      "tool": "bearer",
       "ruleId": "javascript_lang_logger_leak",
       "uri": "scripts/grounding-allowance-check.mjs",
       "fp": "937cc6b29ffdba51be8a432f143c6644_4",
@@ -965,6 +957,38 @@
       "fp": "5d5e299d6b3650e1e6d808f89ef4a091_0",
       "disposition": "false-positive",
       "reason": "false-positive, triaged 2026-11-14 (fp): path.join joins the operator's own FAULTLINE_RETRIEVAL_CACHE_DIR with a sha256 hex file name; no request input reaches the path, and the cache is off in production (NODE_ENV production or the variable unset)"
+    },
+    {
+      "tool": "bearer",
+      "ruleId": "javascript_lang_path_traversal",
+      "uri": "scripts/test-changed.mjs",
+      "fp": "88a53796948015c5c9f2f84f7c583ce3_0",
+      "disposition": "false-positive",
+      "reason": "false-positive, triaged 2026-12-24 (fp): a developer script on our own clone; every path is one `git diff` or `git ls-files` lists in the same checkout, or a file under node_modules; no remote input reaches a path"
+    },
+    {
+      "tool": "bearer",
+      "ruleId": "javascript_lang_path_traversal",
+      "uri": "scripts/test-changed.mjs",
+      "fp": "88a53796948015c5c9f2f84f7c583ce3_1",
+      "disposition": "false-positive",
+      "reason": "false-positive, triaged 2026-12-24 (fp): a developer script on our own clone; every path is one `git diff` or `git ls-files` lists in the same checkout, or a file under node_modules; no remote input reaches a path"
+    },
+    {
+      "tool": "bearer",
+      "ruleId": "javascript_lang_path_traversal",
+      "uri": "scripts/test-changed.mjs",
+      "fp": "88a53796948015c5c9f2f84f7c583ce3_2",
+      "disposition": "false-positive",
+      "reason": "false-positive, triaged 2026-12-24 (fp): a developer script on our own clone; every path is one `git diff` or `git ls-files` lists in the same checkout, or a file under node_modules; no remote input reaches a path"
+    },
+    {
+      "tool": "bearer",
+      "ruleId": "javascript_lang_path_traversal",
+      "uri": "scripts/test-changed.mjs",
+      "fp": "88a53796948015c5c9f2f84f7c583ce3_3",
+      "disposition": "false-positive",
+      "reason": "false-positive, triaged 2026-12-24 (fp): a developer script on our own clone; every path is one `git diff` or `git ls-files` lists in the same checkout, or a file under node_modules; no remote input reaches a path"
     }
   ]
 }

@@ -108,7 +108,7 @@ describe('POST /scan: the examiner probe A1', () => {
     } finally {
       await server.close();
     }
-  }, 30_000);
+  });
 });
 
 describe('each store refuses an invalid verdict at its write method', () => {

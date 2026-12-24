@@ -5,6 +5,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, it, expect } from 'vitest';
+import '../cli/index'; // loaded here, so no test pays for it inside its time limit
 import { RELEASE_STAGE } from '../cli/release-stage';
 
 const repoRoot = join(__dirname, '..', '..', '..');
