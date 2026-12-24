@@ -14,6 +14,7 @@ vi.mock('@google/genai', () => ({
   GoogleGenAI: class { models = { generateContent: mockGenerateContent }; },
 }));
 
+import { requestKind, searchThenJudge, type GeminiRequest } from './gemini-search-judge.js';
 import { getProvider, registerProvider, listProviders, isBuiltInProviderName, builtInProviderIdOf } from '../providers/registry.js';
 import { loadPlugin, loadPluginsFromConfig, resetPluginRegistry } from '../plugins/loader.js';
 import { runVerification, bindEngineProvenance } from '../cli/verify-runner.js';
@@ -188,15 +189,14 @@ describe('the real built-in gemini path is unchanged and billable', () => {
   });
   beforeEach(() => {
     mockGenerateContent.mockReset();
-    mockGenerateContent.mockImplementation(async (req: { config?: { tools?: unknown[] } }) => {
-      const grounded = Array.isArray(req.config?.tools) && req.config!.tools!.length > 0;
-      if (!grounded) return { text: JSON.stringify([CLAIM]), candidates: [] };
-      return {
-        text: '{"status":"supported","explanation":"Completed in 1889."}',
-        modelVersion: 'gemini-2.5-flash-001',
-        candidates: [{ groundingMetadata: { groundingChunks: [{ web: SOURCE }] } }],
-      };
+    const verify = searchThenJudge({
+      text: '{"status":"supported","explanation":"Completed in 1889."}',
+      modelVersion: 'gemini-2.5-flash-001',
+      candidates: [{ groundingMetadata: { groundingChunks: [{ web: SOURCE }] } }],
     });
+    mockGenerateContent.mockImplementation(async (req: GeminiRequest) => (
+      requestKind(req) === 'extract' ? { text: JSON.stringify([CLAIM]), candidates: [] } : verify(req)
+    ));
   });
 
   it('scan(text, "gemini") binds gemini-grounding at the call site and bills the claim', async () => {

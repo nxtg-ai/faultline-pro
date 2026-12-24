@@ -26,6 +26,7 @@ vi.mock('@google/genai', () => ({
   },
 }));
 
+import { ONE_SOURCE, requestKind, searchThenJudge } from './gemini-search-judge.js';
 import { extractClaims, verifyClaim } from '../services/geminiService.js';
 import type { Claim } from '../types.js';
 import {
@@ -54,10 +55,10 @@ describe('geminiService.ts — cleanJson branches + verifyClaim fallbacks', () =
   });
 
   it('GS1: cleanJson extracts JSON from ```json code block (line 18)', async () => {
-    mockGenerateContent.mockResolvedValue({
+    mockGenerateContent.mockImplementation(searchThenJudge({
       text: '```json\n{"status":"contradicted","explanation":"The Earth is spherical."}\n```',
       candidates: [{ groundingMetadata: { groundingChunks: [{ web: { title: 'Refuting source', uri: 'https://refute.example/a' } }] } }],
-    });
+    }));
 
     const result = await verifyClaim(CLAIM, 'test-key');
 
@@ -67,11 +68,11 @@ describe('geminiService.ts — cleanJson branches + verifyClaim fallbacks', () =
 
   it('GS2: cleanJson fallback path when response has no JSON delimiters (line 42)', async () => {
     // Text with no { or [ → cleanJson strips ```json markers and trims → JSON.parse fails
-    // → catch block fires → response.text used as explanation (status: mixed)
-    mockGenerateContent.mockResolvedValue({
+    // → the claim is reported as not checked
+    mockGenerateContent.mockImplementation(searchThenJudge({
       text: 'plain prose with no JSON structure here',
-      candidates: [],
-    });
+      candidates: ONE_SOURCE,
+    }));
 
     const result = await verifyClaim(CLAIM, 'test-key');
 
@@ -81,11 +82,11 @@ describe('geminiService.ts — cleanJson branches + verifyClaim fallbacks', () =
     expect(result.explanation).not.toContain('plain prose');
   });
 
-  it('GS3: broken JSON triggers catch → response.text becomes explanation (lines 155-159)', async () => {
-    mockGenerateContent.mockResolvedValue({
+  it('GS3: broken JSON from the judge is unchecked, not a verdict', async () => {
+    mockGenerateContent.mockImplementation(searchThenJudge({
       text: '{status: contradicted, missing: quotes}',
-      candidates: [],
-    });
+      candidates: ONE_SOURCE,
+    }));
 
     const result = await verifyClaim(CLAIM, 'test-key');
 
@@ -95,7 +96,7 @@ describe('geminiService.ts — cleanJson branches + verifyClaim fallbacks', () =
   });
 
   it('GS4: grounding chunks → sources array populated (line 167)', async () => {
-    mockGenerateContent.mockResolvedValue({
+    mockGenerateContent.mockImplementation(searchThenJudge({
       text: '{"status":"supported","explanation":"Confirmed by sources."}',
       candidates: [{
         groundingMetadata: {
@@ -105,7 +106,7 @@ describe('geminiService.ts — cleanJson branches + verifyClaim fallbacks', () =
           ],
         },
       }],
-    });
+    }));
 
     const result = await verifyClaim(CLAIM, 'test-key');
 
@@ -120,7 +121,7 @@ describe('geminiService.ts — cleanJson branches + verifyClaim fallbacks', () =
   const CHIP = '<style>.container{display:flex}</style><div class="container"><a class="chip" href="https://www.google.com/search?q=earth+shape">earth shape</a></div>';
 
   it('GS4b: Search Suggestions pass through byte-for-byte with the verdict', async () => {
-    mockGenerateContent.mockResolvedValue({
+    mockGenerateContent.mockImplementation(searchThenJudge({
       text: '{"status":"contradicted","explanation":"The Earth is an oblate spheroid."}',
       candidates: [{
         groundingMetadata: {
@@ -129,7 +130,7 @@ describe('geminiService.ts — cleanJson branches + verifyClaim fallbacks', () =
           webSearchQueries: ['earth shape', 'is the earth flat'],
         },
       }],
-    });
+    }));
 
     const result = await verifyClaim(CLAIM, 'test-key');
 
@@ -142,25 +143,26 @@ describe('geminiService.ts — cleanJson branches + verifyClaim fallbacks', () =
   // No grounded explanation or source is shown for an unreadable reply, so there is
   // nothing the Search Suggestions would have to accompany.
   it('GS4c: an unreadable reply carries no sources and no Search Suggestions', async () => {
-    mockGenerateContent.mockResolvedValue({
+    mockGenerateContent.mockImplementation(searchThenJudge({
       text: 'plain prose verdict',
-      candidates: [{ groundingMetadata: { searchEntryPoint: { renderedContent: CHIP }, webSearchQueries: ['q'] } }],
-    });
+      candidates: [{ groundingMetadata: { ...ONE_SOURCE[0].groundingMetadata, searchEntryPoint: { renderedContent: CHIP }, webSearchQueries: ['q'] } }],
+    }));
 
     const result = await verifyClaim(CLAIM, 'test-key');
 
     expect(result.parseFallback).toBe(true);
+    expect(result.sources).toEqual([]);
     expect(result.apiErrorReason).toBe('provider_unparseable');
     expect('searchEntryPoint' in result).toBe(false);
     expect('webSearchQueries' in result).toBe(false);
   });
 
   it('GS4d: no suggestions in the response means no fields on the verdict', async () => {
-    mockGenerateContent.mockResolvedValue({
+    mockGenerateContent.mockImplementation(searchThenJudge({
       text: '{"status":"supported","explanation":"ok"}',
       // One web source, so the supported verdict stands and only the empty suggestion fields are under test.
       candidates: [{ groundingMetadata: { groundingChunks: [{ web: { title: 'S', uri: 'https://s.example/a' } }], webSearchQueries: [], searchEntryPoint: { renderedContent: '' } } }],
-    });
+    }));
 
     const result = await verifyClaim(CLAIM, 'test-key');
 
@@ -247,67 +249,74 @@ describe('rules/registry.ts — YAML loader branches', () => {
 // cancer — IARC Group 2A, conflicting meta-analyses, dose-dependent effects).
 // ===========================================================================
 
+/** The one judge prompt a verify sent. The search prompt carries no rule. */
+function judgePrompt(): string {
+  const requests = mockGenerateContent.mock.calls.map((c) => c[0] as { contents: string });
+  expect(requests.map(requestKind)).toEqual(['search', 'judge']);
+  return requests[1]!.contents;
+}
+
 describe('verifyClaim — N-215 calibration prompt hardening (CAL-1–CAL-5)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
   it('CAL-1: prompt contains multi-point CALIBRATION RULE header', async () => {
-    mockGenerateContent.mockResolvedValue({
+    mockGenerateContent.mockImplementation(searchThenJudge({
       text: '{"status":"mixed","explanation":"Conflicting meta-analyses."}',
-      candidates: [],
-    });
+      candidates: ONE_SOURCE,
+    }));
 
     await verifyClaim(
       { id: 'c1', text: 'Coffee consumption increases cancer risk.', type: 'fact', importance: 4 },
       'test-key'
     );
 
-    const callArgs = mockGenerateContent.mock.calls[0]![0] as { contents: string };
-    expect(callArgs.contents).toContain('CALIBRATION RULE');
-    expect(callArgs.contents).toContain('"mixed"');
-    expect(callArgs.contents).toContain('"contradicted"');
+    const prompt = judgePrompt();
+    expect(prompt).toContain('CALIBRATION RULE');
+    expect(prompt).toContain('"mixed"');
+    expect(prompt).toContain('"contradicted"');
   });
 
   it('CAL-2: prompt includes IARC and dose-dependent calibration triggers', async () => {
-    mockGenerateContent.mockResolvedValue({
+    mockGenerateContent.mockImplementation(searchThenJudge({
       text: '{"status":"mixed","explanation":"IARC Group 2A classification applies."}',
-      candidates: [],
-    });
+      candidates: ONE_SOURCE,
+    }));
 
     await verifyClaim(
       { id: 'c2', text: 'Hot beverages at temperatures above 65°C are carcinogenic.', type: 'fact', importance: 4 },
       'test-key'
     );
 
-    const callArgs = mockGenerateContent.mock.calls[0]![0] as { contents: string };
-    expect(callArgs.contents).toContain('IARC');
-    expect(callArgs.contents).toContain('dose-dependent');
+    const prompt = judgePrompt();
+    expect(prompt).toContain('IARC');
+    expect(prompt).toContain('dose-dependent');
   });
 
   it('CAL-3: prompt contains "when in doubt" tie-breaking rule favouring mixed', async () => {
-    mockGenerateContent.mockResolvedValue({
+    mockGenerateContent.mockImplementation(searchThenJudge({
       text: '{"status":"mixed","explanation":"Evidence is contested."}',
-      candidates: [],
-    });
+      candidates: ONE_SOURCE,
+    }));
 
     await verifyClaim(
       { id: 'c3', text: 'Red wine prevents cardiovascular disease.', type: 'fact', importance: 3 },
       'test-key'
     );
 
-    const callArgs = mockGenerateContent.mock.calls[0]![0] as { contents: string };
+    const prompt = judgePrompt();
     // The tie-breaking rule must be present — ensures "mixed" is preferred over "contradicted" when uncertain
-    expect(callArgs.contents).toContain('When in doubt');
-    expect(callArgs.contents).toContain('always choose "mixed"');
+    expect(prompt).toContain('When in doubt');
+    expect(prompt).toContain('always choose "mixed"');
   });
 
   it('CAL-4: mock returns "mixed" for conflicting evidence → status "mixed" preserved', async () => {
-    mockGenerateContent.mockResolvedValue({
+    mockGenerateContent.mockImplementation(searchThenJudge({
       text: '{"status":"mixed","explanation":"Some studies support, others refute — contested scientific consensus."}',
       // One web source: a sourceless mixed verdict is reported as unverified.
       candidates: [{ groundingMetadata: { groundingChunks: [{ web: { title: 'S', uri: 'https://s.example/a' } }] } }],
-    });
+    }));
 
     const result = await verifyClaim(
       { id: 'c4', text: 'Coffee causes cancer in humans.', type: 'fact', importance: 4 },
@@ -319,10 +328,10 @@ describe('verifyClaim — N-215 calibration prompt hardening (CAL-1–CAL-5)', (
   });
 
   it('CAL-5: mock returns "contradicted" for unambiguous denial → status "contradicted" preserved', async () => {
-    mockGenerateContent.mockResolvedValue({
+    mockGenerateContent.mockImplementation(searchThenJudge({
       text: '{"status":"contradicted","explanation":"Overwhelming, uncontested evidence shows the Earth is spherical."}',
       candidates: [{ groundingMetadata: { groundingChunks: [{ web: { title: 'Refuting source', uri: 'https://refute.example/a' } }] } }],
-    });
+    }));
 
     const result = await verifyClaim(
       { id: 'c5', text: 'The Earth is flat.', type: 'fact', importance: 5 },

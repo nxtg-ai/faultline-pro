@@ -10,6 +10,7 @@ vi.mock('@google/genai', () => ({
   GoogleGenAI: class { models = { generateContent: mockGenerateContent }; },
 }));
 
+import { ONE_SOURCE, requestKind, searchThenJudge, type GeminiRequest } from './gemini-search-judge.js';
 import { verifyClaim, GEMINI_MODEL } from '../services/geminiService.js';
 import { scan } from '../cli/scan.js';
 import { registerProvider } from '../providers/registry.js';
@@ -30,28 +31,33 @@ function registerFixture(name: string, verify: (c: Claim) => unknown): void {
 }
 
 describe('Gemini grounded verdict', () => {
-  beforeEach(() => mockGenerateContent.mockReset());
+  beforeEach(() => { mockGenerateContent.mockReset(); });
 
-  it('names the model Google served and one time for retrieval and verdict', async () => {
+  // The search and the judge are two requests, so each has its own time.
+  it('names the model Google served, when the search returned and when the judge did', async () => {
     const before = Date.now();
-    mockGenerateContent.mockResolvedValue({
-      text: '{"status":"supported","explanation":"ok"}',
-      modelVersion: 'gemini-2.5-flash-001',
-      candidates: [],
+    const answer = searchThenJudge({ text: '{"status":"supported","explanation":"ok"}', candidates: ONE_SOURCE });
+    mockGenerateContent.mockImplementation(async (req: GeminiRequest) => {
+      const judging = requestKind(req) === 'judge';
+      if (judging) await new Promise((resolve) => setTimeout(resolve, 20));
+      return { ...await answer(req), modelVersion: judging ? 'gemini-2.5-flash-001' : 'served-the-search' };
     });
     const v = await verifyClaim(CLAIM, 'k');
     expect(v.provenance).toBeDefined();
     expect(v.provenance!.provider).toBe('gemini');
     expect(v.provenance!.model).toBe('gemini-2.5-flash-001');
     expect(v.provenance!.verifiedAt).toMatch(ISO);
-    expect(v.provenance!.retrievedAt).toBe(v.provenance!.verifiedAt);
+    expect(v.status).toBe('supported');
+    expect(v.provenance!.retrievedAt).toMatch(ISO);
     expect(v.provenance!.retriever).toBe('gemini-grounding');
-    expect(Date.parse(v.provenance!.verifiedAt)).toBeGreaterThanOrEqual(before);
+    expect(Date.parse(v.provenance!.retrievedAt!)).toBeGreaterThanOrEqual(before);
+    expect(Date.parse(v.provenance!.verifiedAt)).toBeGreaterThan(Date.parse(v.provenance!.retrievedAt!));
   });
 
   it('falls back to the configured model when Google reports none', async () => {
-    mockGenerateContent.mockResolvedValue({ text: '{"status":"mixed","explanation":"ok"}', candidates: [] });
+    mockGenerateContent.mockImplementation(searchThenJudge({ text: '{"status":"mixed","explanation":"ok"}', candidates: ONE_SOURCE }));
     const v = await verifyClaim(CLAIM, 'k');
+    expect(v.status).toBe('mixed');
     expect(v.provenance!.model).toBe(GEMINI_MODEL);
   });
 });
@@ -101,11 +107,11 @@ describe('engine binding through scan()', () => {
 
   it('the real gemini provider id carries the gemini-grounding retriever, timed at the call site', async () => {
     mockGenerateContent.mockReset();
-    // The first call extracts the claim list; the next verifies it.
+    // The first call extracts the claim list; the next two search and judge it.
     mockGenerateContent.mockResolvedValueOnce({ text: JSON.stringify([{ id: 'c1', text: CLAIM.text, type: 'fact', importance: 5 }]), candidates: [] });
-    mockGenerateContent.mockResolvedValue({
-      text: '{"status":"supported","explanation":"ok"}', modelVersion: 'gemini-2.5-flash-001', candidates: [],
-    });
+    mockGenerateContent.mockImplementation(searchThenJudge({
+      text: '{"status":"supported","explanation":"ok"}', modelVersion: 'gemini-2.5-flash-001', candidates: ONE_SOURCE,
+    }));
     const before = Date.now();
     const r = await scan(CLAIM.text, 'gemini');
     const p = r.verifications.c1.provenance!;
@@ -166,10 +172,9 @@ describe('provenance edge cases, pinned', () => {
     // The real built-in gemini provider; Google's reply is mocked. Its own
     // provenance stamp is replaced by the engine's call-site time.
     mockGenerateContent.mockReset();
-    mockGenerateContent.mockImplementation(async (req: { config?: { tools?: unknown[] } }) => (
-      Array.isArray(req.config?.tools) && req.config!.tools!.length > 0
-        ? { text: '{"status":"supported","explanation":"ok"}', modelVersion: 'gemini-2.5-flash-001', candidates: [] }
-        : { text: JSON.stringify([CLAIM]), candidates: [] }
+    const verify = searchThenJudge({ text: '{"status":"supported","explanation":"ok"}', modelVersion: 'gemini-2.5-flash-001', candidates: ONE_SOURCE });
+    mockGenerateContent.mockImplementation(async (req: GeminiRequest) => (
+      requestKind(req) === 'extract' ? { text: JSON.stringify([CLAIM]), candidates: [] } : verify(req)
     ));
     const before = Date.now();
     const r = await scan(CLAIM.text, 'gemini');

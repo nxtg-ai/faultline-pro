@@ -13,6 +13,7 @@ vi.mock('@google/genai', () => {
   };
 });
 
+import { searchThenJudge } from './gemini-search-judge';
 import { createGeminiProvider } from '../providers/gemini_provider';
 import type { LLMProvider, ImageInput, CritiqueResult, ProviderFactory } from '../providers/base_provider';
 import type { Claim, VerificationResult } from '../types';
@@ -111,10 +112,11 @@ describe('Provider Abstraction Layer', () => {
 
   describe('GeminiProvider.verifyClaim', () => {
     it('should delegate to geminiService verifyClaim', async () => {
-      mockGenerateContent.mockResolvedValueOnce({
+      const answer = searchThenJudge({
         text: JSON.stringify({ status: 'supported', explanation: 'Confirmed.' }),
         candidates: [{ groundingMetadata: { groundingChunks: [{ web: { title: 'S', uri: 'https://s.example/a' } }] } }],
       });
+      mockGenerateContent.mockImplementationOnce(answer).mockImplementationOnce(answer);
 
       const provider = createGeminiProvider('test-key');
       const claim: Claim = { id: 'c1', text: 'Test', type: 'fact', importance: 5 };
