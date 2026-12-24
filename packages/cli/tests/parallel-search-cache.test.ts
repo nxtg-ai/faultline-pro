@@ -84,6 +84,7 @@ describe('CachedParallelSearchRetriever', () => {
   it('read mode: a miss fails the search and never calls Parallel', async () => {
     const reader = new CachedParallelSearchRetriever('k', { dir, mode: 'read' });
     await expect(reader.callAPI('Never searched.')).rejects.toBeInstanceOf(RetrievalCacheMiss);
+    await expect(reader.lookUp('A question?', ['a question'])).rejects.toBeInstanceOf(RetrievalCacheMiss);
     await expect(reader.retrieve('Never searched.')).rejects.toThrow();
     const outcome = await reader.retrieveWithStatus('Never searched.');
     expect(outcome.status).toBe('provider_error');

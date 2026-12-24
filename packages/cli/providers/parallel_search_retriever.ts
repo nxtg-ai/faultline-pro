@@ -164,9 +164,19 @@ export class ParallelSearchRetriever implements StatusRetriever {
    * Nothing here falls back to another search.
    */
   async retrieve(claimText: string, contextTerms?: string): Promise<Source[]> {
+    return this.search(claimText, () => this.callAPI(claimText, contextTerms));
+  }
+
+  /** The same search for a question and its own queries. The excerpts are picked for the question. */
+  async lookUp(question: string, queries: string[]): Promise<Source[]> {
+    const body = { ...this.requestBody(question), objective: `${question} Find the primary source that states it, for exactly this subject and time.`, search_queries: queries };
+    return this.search(question, () => this.post(body));
+  }
+
+  private async search(claimText: string, call: () => Promise<ParallelPayload>): Promise<Source[]> {
     if (!this.apiKey) throw new RetrievalError('provider_error', new Error('no Parallel API key for the source search'));
     try {
-      const payload = await this.callAPI(claimText, contextTerms);
+      const payload = await call();
       const sources = parseParallelResults(payload, PARALLEL_SEARCH_CEILING.maxResults, claimText);
       if (sources.length === 0) throw new RetrievalError('provider_error', new Error('Parallel search returned no usable result'));
       return sources;
@@ -229,13 +239,17 @@ export class ParallelSearchRetriever implements StatusRetriever {
 
   /** One POST, aborted at the deadline. A request that answered 200 is recorded as one billed search. */
   async callAPI(claimText: string, contextTerms?: string): Promise<ParallelPayload> {
+    return this.post(this.requestBody(claimText, contextTerms));
+  }
+
+  private async post(body: Record<string, unknown>): Promise<ParallelPayload> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new DOMException('Parallel search timed out', 'TimeoutError')), this.timeoutMs);
     try {
       const response = await fetch(PARALLEL_SEARCH_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-api-key': this.apiKey },
-        body: JSON.stringify(this.requestBody(claimText, contextTerms)),
+        body: JSON.stringify(body),
         signal: controller.signal,
       });
       if (!response.ok) {

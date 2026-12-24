@@ -14,7 +14,7 @@ import { GeminiGroundingRetriever } from '../providers/gemini_provider.js';
 import { OpenAIWebSearchRetriever } from '../providers/openai_web_search_retriever.js';
 import { ParallelSearchRetriever } from '../providers/parallel_search_retriever.js';
 import { RetrievalError } from '../providers/retrieval-error.js';
-import { contextEntries, contextSearchTerms } from '../lib/claim-context.js';
+import { contextEntries, contextSearchTerms, type SecondOpinion } from '../lib/claim-context.js';
 import { dispositionOf } from '../lib/disposition.js';
 import { COPY_NOTE, copiesExplanation, partitionCopies } from '../lib/self-copy.js';
 import { sanitizeVerifyError } from '../services/verify-error.js';
@@ -22,7 +22,7 @@ import type { GroundingMode } from './grounding.js';
 import { consensusVerify, type NamedProvider } from '../consensus/consensus_engine.js';
 import { classifyApiError } from '../providers/extraction-error.js';
 import { OUT_OF_CREDITS_VERIFY_MESSAGE } from '../services/verify-error.js';
-import { abstainWithoutSource, firstPersonVerdict, guardVerdict, isNotCheckable, otherSubjectVerdict, referenceNotFoundVerdict, unnamedReferenceVerdict, WITNESS_NOTE } from '../lib/verdict-guard.js';
+import { abstainWithoutSource, firstPersonVerdict, guardVerdict, isNotCheckable, otherSubjectVerdict, referenceNotFoundVerdict, unnamedReferenceVerdict, SECOND_OPINION_NOTE } from '../lib/verdict-guard.js';
 import { isCitationClaim, isUnnamedReference } from '../lib/citation.js';
 import { farOpenFigure, onlyRounded, OPEN_FIGURE_NOTE, ROUNDED_NOTE } from '../lib/open-figure.js';
 import { attachEvidence, type EvidenceOptions } from '../evidence/passage.js';
@@ -557,6 +557,23 @@ function notCheckedResult(claim: Claim, explanation: string, reason: Verificatio
 }
 
 /**
+ * The second opinion on a claim just called contradicted: a neutral question, a search of its
+ * own, and an answer from what that found and what the model knows. A copy of the text under
+ * check is no finding. Undefined when the provider or the search cannot give one, or when a
+ * step failed: the first evidence then decides alone.
+ */
+async function secondOpinionOn(claim: Claim, provider: LLMProvider, retriever: Retriever): Promise<SecondOpinion | undefined> {
+  if (!provider.askClaimQuestion || !provider.askSecondOpinion || !retriever.lookUp) return undefined;
+  try {
+    const { question, queries } = await provider.askClaimQuestion(claim);
+    const { kept } = partitionCopies(await retriever.lookUp(question, queries), claim.sourceSentences);
+    return kept.length > 0 ? await provider.askSecondOpinion(claim, kept) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Retrieve, then judge: the parallel grounding mode for one claim: one search
  * and one judge call (plus at most one rate-limit fallback call on the judge),
  * no other retry. The retriever finds the sources; the provider judges the
@@ -582,10 +599,11 @@ function notCheckedResult(claim: Claim, explanation: string, reason: Verificatio
  *
  * A claim that comes back contradicted gets one more question, when the provider
  * can answer it (askSameSubject): is that evidence about the same subject and time?
- * Unless the answer is yes, the claim reads unverified (otherSubjectVerdict). Beside it
- * the second witness says what the model knows itself (askWitness): a claim it knows to be
- * right reads mixed, never contradicted. A source that only rounds the text's figure
- * supports it (onlyRounded). A
+ * Beside it a second opinion runs its own search for the fact (secondOpinionOn). When the
+ * first evidence is about something else, a second opinion with a page to show decides, and
+ * without one the claim reads unverified (otherSubjectVerdict). When it is about the same
+ * thing and the second opinion holds the claim to be right, the claim reads mixed, never
+ * contradicted. A source that only rounds the text's figure supports it (onlyRounded). A
  * supported claim with an open figure far from one in the judge's explanation gets one
  * question too (askOpenFigure): is that figure a fair way to put it? If not, it is contradicted.
  */
@@ -642,17 +660,28 @@ export async function retrieveThenVerify(
   if (!judged || typeof judged !== 'object') return notCheckedResult(claim, 'Verify failed.', 'provider_error');
   // A judge that reported its own failure (a 429, an unreadable reply) is not checked; it keeps its reason.
   if (judged.apiError === true) return { ...judged, claimId: claim.id, provenance: undefined };
-  // "Contradicted" stands only on evidence about the same subject and time. Asked after
-  // the judge, whose request is unchanged, and only then. No answer: the claim is not checked.
+  // "Contradicted" stands only on evidence about the same subject and time, and not against
+  // a second search that found the claim right. Asked after the judge, whose request is
+  // unchanged, and only then. No answer to the first question: the claim is not checked.
   if (judged.status === 'contradicted' && !isCitationClaim(claim) && typeof provider.askSameSubject === 'function') {
     try {
-      const [answer, witness] = await Promise.all([
+      const [answer, second] = await Promise.all([
         provider.askSameSubject(claim, judged.explanation ?? '', sources),
-        provider.askWitness ? provider.askWitness(claim).catch(() => 'unknown' as const) : 'unknown' as const,
+        secondOpinionOn(claim, provider, retriever),
       ]);
-      if (answer !== 'yes') judged = otherSubjectVerdict(judged, answer);
-      else if (onlyRounded(claim.text, judged.explanation ?? '')) judged = { ...judged, status: 'supported', explanation: `${judged.explanation} ${ROUNDED_NOTE}` };
-      else if (witness === 'supported') judged = { ...judged, status: 'mixed', explanation: `${judged.explanation} ${WITNESS_NOTE}` };
+      const bySecond = second && second.verdict !== 'unknown' && second.sources.length > 0;
+      if (answer !== 'yes') {
+        if (bySecond) {
+          judged = { ...judged, status: second.verdict as 'supported' | 'contradicted', explanation: second.fact };
+          sources = second.sources;
+        } else judged = otherSubjectVerdict(judged, answer);
+      } else if (onlyRounded(claim.text, judged.explanation ?? '')) {
+        judged = { ...judged, status: 'supported', explanation: `${judged.explanation} ${ROUNDED_NOTE}` };
+      } else if (second?.verdict === 'supported') {
+        judged = { ...judged, status: 'mixed', explanation: `${judged.explanation} ${SECOND_OPINION_NOTE}${second.fact ? ` It says: ${second.fact}` : ''}` };
+        const seen = new Set(second.sources.map((s) => s.uri));
+        sources = [...second.sources, ...sources.filter((s) => !seen.has(s.uri))];
+      }
     } catch (err) {
       return notCheckedResult(claim, sanitizeVerifyError(err), classifyApiError(err));
     }

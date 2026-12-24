@@ -1,7 +1,7 @@
 import type { Claim, VerificationResult, Source } from '../types';
-import type { SameSubjectAnswer, WitnessAnswer } from '../lib/claim-context';
+import type { ClaimQuestion, SameSubjectAnswer, SecondOpinion } from '../lib/claim-context';
 import type { LLMProvider, ImageInput, CritiqueResult, ProviderFactory, GroundedVerifyOptions, RetrievalOutcome, StatusRetriever } from './base_provider';
-import { askOpenFigure, askSameSubject, askWitness, extractClaims, extractClaimContext, verifyClaim, verifyClaimGrounded, retrieveSources, retrieveSourcesWithStatus, generateCritiqueAndPrompt, GEMINI_MODEL } from '../services/geminiService';
+import { askOpenFigure, askClaimQuestion, askSameSubject, askSecondOpinion, extractClaims, extractClaimContext, verifyClaim, verifyClaimGrounded, retrieveSources, retrieveSourcesWithStatus, generateCritiqueAndPrompt, GEMINI_MODEL } from '../services/geminiService';
 
 /**
  * Gemini provider — wraps the existing geminiService.ts functions
@@ -40,8 +40,12 @@ class GeminiProvider implements LLMProvider {
     return askSameSubject(claim, explanation, sources, this.apiKey);
   }
 
-  async askWitness(claim: Claim): Promise<WitnessAnswer> {
-    return askWitness(claim, this.apiKey);
+  async askClaimQuestion(claim: Claim): Promise<ClaimQuestion> {
+    return askClaimQuestion(claim, this.apiKey);
+  }
+
+  async askSecondOpinion(claim: Claim, sources: Source[]): Promise<SecondOpinion> {
+    return askSecondOpinion(claim, sources, this.apiKey);
   }
 
   async askOpenFigure(claim: Claim, explanation: string): Promise<'yes' | 'no'> {

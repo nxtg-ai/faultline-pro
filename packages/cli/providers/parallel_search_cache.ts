@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { ParallelSearchRetriever, isWellFormedResult, parseParallelResults } from './parallel_search_retriever';
+import type { Source } from '../types';
 
 /**
  * A local, per-claim cache of Parallel search replies, for measurement runs only.
@@ -113,6 +114,12 @@ export class CachedParallelSearchRetriever extends ParallelSearchRetriever {
     } finally {
       inFlight.delete(file);
     }
+  }
+
+  /** The second opinion's search is not stored: a read-only run makes no live search, so it gives none. */
+  override async lookUp(question: string, queries: string[]): Promise<Source[]> {
+    if (this.cache.mode === 'read') throw new RetrievalCacheMiss();
+    return super.lookUp(question, queries);
   }
 
   private async searchAndStore(claimText: string, file: string, contextTerms?: string): Promise<ParallelReply> {

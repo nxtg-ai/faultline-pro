@@ -7,12 +7,12 @@ vi.mock('@google/genai', () => ({ GoogleGenAI: class { models = { generateConten
 import { retrieveThenVerify } from '../cli/verify-runner';
 import { isInventedLabel, scan } from '../cli/scan';
 import { registerProvider } from '../providers/registry';
-import { sameSubjectAnswerOf, sameSubjectPrompt, witnessAnswerOf, witnessPrompt } from '../lib/claim-context';
-import { isBillableVerdict, OTHER_SUBJECT_EXPLANATION, SUBJECT_UNKNOWN_EXPLANATION, WITNESS_NOTE } from '../lib/verdict-guard';
+import { sameSubjectAnswerOf, sameSubjectPrompt, claimQuestionOf, claimQuestionPrompt, secondOpinionOf, secondOpinionPrompt } from '../lib/claim-context';
+import { isBillableVerdict, OTHER_SUBJECT_EXPLANATION, SUBJECT_UNKNOWN_EXPLANATION, SECOND_OPINION_NOTE } from '../lib/verdict-guard';
 import { ROUNDED_NOTE, onlyRounded } from '../lib/open-figure';
-import { askSameSubject, askWitness } from '../services/geminiService';
+import { askClaimQuestion, askSameSubject, askSecondOpinion } from '../services/geminiService';
 import { captureUsage } from '../lib/usage-sink';
-import type { Claim, VerificationResult } from '../types';
+import type { Claim, Source, VerificationResult } from '../types';
 
 const claim: Claim = { id: 'c1', text: 'Output rose 12% that year.', type: 'fact', importance: 3, context: { subject: 'Northwind Mills', time: '2024' } };
 const SOURCE = { title: 'Southwind Mills annual report', uri: 'https://example.org/southwind', snippet: 'Output rose 3% in 2024.' };
@@ -86,54 +86,75 @@ describe('the same-subject question', () => {
   });
 });
 
-describe('the second witness: what the model knows itself', () => {
-  const judge = (witness: () => Promise<unknown>, same = 'yes', explanation = 'The report gives 3%.', status: VerificationResult['status'] = 'contradicted') => {
-    const seen: unknown[][] = [];
-    return { seen, provider: { name: 'judge', modelId: 'm', verifyClaimGrounded: async () => ({ claimId: 'c1', status, explanation, sources: [SOURCE] }), askSameSubject: async () => same, askWitness: async (...a: unknown[]) => { seen.push(a); return witness(); } } as never };
+describe('a second opinion with its own search', () => {
+  const FOUND: Source = { title: 'Mill register', uri: 'https://register.example/northwind', snippet: 'Northwind Mills: 12%.' };
+  const Q = { question: 'What was the output growth of Northwind Mills in 2024?', queries: ['Northwind Mills output 2024'] };
+  const setup = (over: { second?: unknown; same?: string; status?: VerificationResult['status']; found?: Source[]; failAt?: 'question' | 'search' | 'opinion' } = {}) => {
+    const { second = { verdict: 'supported', fact: 'Output grew 12%.', sources: [FOUND] }, same = 'yes', status = 'contradicted', found = [FOUND], failAt } = over;
+    const seen: Array<[string, unknown[]]> = [];
+    const step = (name: string, at: string, value: unknown) => async (...a: unknown[]) => { seen.push([name, a]); if (failAt === at) throw new Error('503'); return value; };
+    const provider = { name: 'judge', modelId: 'm', verifyClaimGrounded: async () => ({ claimId: 'c1', status, explanation: 'The report gives 3%.', sources: [SOURCE] }), askSameSubject: async () => same, askClaimQuestion: step('question', 'question', Q), askSecondOpinion: step('opinion', 'opinion', second) };
+    return { seen, run: (c = claim) => retrieveThenVerify(c, provider as never, 'gemini', { ...(retriever as object), lookUp: step('search', 'search', found) } as never) };
   };
-  const run = (p: ReturnType<typeof judge>) => retrieveThenVerify(claim, p.provider, 'gemini', retriever as never);
 
-  it('knows the claim to be right: mixed, never contradicted, with the sources and a note', async () => {
-    const r = await run(judge(async () => 'supported'));
-    expect(r).toMatchObject({ status: 'mixed', sources: [SOURCE], explanation: `The report gives 3%. ${WITNESS_NOTE}` });
+  it('holds the claim to be right against evidence about the same thing: mixed, never contradicted, its pages first', async () => {
+    const r = await setup().run();
+    expect(r).toMatchObject({ status: 'mixed', sources: [FOUND, SOURCE] });
+    expect(r.explanation).toBe(`The report gives 3%. ${SECOND_OPINION_NOTE} It says: Output grew 12%.`);
   });
 
-  it.each(['contradicted', 'unknown'])('%s: the evidence stands', async (answer) => {
-    expect((await run(judge(async () => answer))).status).toBe('contradicted');
+  it.each(['contradicted', 'unknown'])('%s: evidence about the same thing stands', async (verdict) => {
+    expect(await setup({ second: { verdict, fact: 'x', sources: [] } }).run()).toMatchObject({ status: 'contradicted', sources: [SOURCE], explanation: 'The report gives 3%.' });
   });
 
-  it('that fails leaves the verdict to the evidence', async () => {
-    const r = await run(judge(async () => { throw new Error('503'); }));
+  it.each(['supported', 'contradicted'])('%s with a page decides when the first evidence is about something else', async (verdict) => {
+    for (const same of ['no', 'cannot tell']) expect(await setup({ same, second: { verdict, fact: 'Output grew 12%.', sources: [FOUND] } }).run()).toMatchObject({ status: verdict, sources: [FOUND], explanation: 'Output grew 12%.' });
+  });
+
+  it.each([['supported', []], ['contradicted', []], ['unknown', [FOUND]]])('%s without a page of its own decides nothing: unverified', async (verdict, sources) => {
+    expect(await setup({ same: 'no', second: { verdict, fact: 'known', sources } }).run()).toMatchObject({ status: 'unverified', sources: [SOURCE] });
+  });
+
+  it.each(['question', 'search', 'opinion'] as const)('a failed %s leaves the verdict to the first evidence', async (failAt) => {
+    const r = await setup({ failAt }).run();
     expect(r.status).toBe('contradicted');
     expect(r.apiError).toBeUndefined();
   });
 
-  it('cannot save evidence about something else: that stays unverified', async () => {
-    expect((await run(judge(async () => 'supported', 'no'))).status).toBe('unverified');
+  it('a page that copies the text under check is no finding', async () => {
+    const c = { ...claim, sourceSentences: [{ sentence: 'Output at Northwind Mills grew by twelve percent in 2024.', neighbours: ['It was the best year since the mill was opened in 1974.'] }] };
+    const s = setup({ found: [{ title: 'Copy', uri: 'https://copy.example', snippet: 'Output at Northwind Mills grew by twelve percent in 2024. It was the best year since the mill was opened in 1974.' }] });
+    await s.run(c);
+    expect(s.seen.map(([n]) => n)).toEqual(['question', 'search']);
   });
 
-  it('is asked about contradicted claims only, and is shown neither the reason nor the sources', async () => {
-    for (const s of ['supported', 'mixed', 'unverified'] as const) { const j = judge(async () => 'supported', 'yes', 'x', s); expect((await run(j)).status).toBe(s); expect(j.seen).toEqual([]); }
-    const j = judge(async () => 'unknown'); await run(j);
-    expect(j.seen).toEqual([[claim]]);
-    const p = witnessPrompt(claim);
+  it('is asked about contradicted claims only, and sees neither the reason nor the first sources', async () => {
+    for (const status of ['supported', 'mixed', 'unverified'] as const) { const s = setup({ status }); expect((await s.run()).status).toBe(status); expect(s.seen).toEqual([]); }
+    const s = setup(); await s.run();
+    expect(s.seen).toEqual([['question', [claim]], ['search', [Q.question, Q.queries]], ['opinion', [claim, [FOUND]]]]);
+    const p = secondOpinionPrompt(claim, [FOUND]);
     expect(p).toContain('- Subject: Northwind Mills');
-    expect(p).not.toMatch(/Southwind|3%|contradicted by/);
-    expect(p).toContain('without searching');
+    expect(p).toContain('[1] Mill register\nhttps://register.example/northwind\nNorthwind Mills: 12%.');
+    expect(p).not.toMatch(/Southwind|3%/);
+    expect(claimQuestionPrompt(claim)).toContain('- Subject: Northwind Mills');
   });
 
-  it('only its three answers count', () => {
-    for (const a of ['supported', 'contradicted', 'unknown']) expect(witnessAnswerOf({ verdict: a })).toBe(a);
-    for (const r of [{ verdict: 'mixed' }, {}, null, 'supported', []]) expect(witnessAnswerOf(r)).toBeUndefined();
+  it('reads only its own answers, and only pages that were found', () => {
+    expect(secondOpinionOf({ verdict: 'supported', fact: ' f ', sources: [1, 2, 0, '1'] }, [FOUND])).toEqual({ verdict: 'supported', fact: 'f', sources: [FOUND] });
+    expect(secondOpinionOf({ verdict: 'unknown' }, [FOUND])).toEqual({ verdict: 'unknown', fact: '', sources: [] });
+    for (const r of [{ verdict: 'mixed' }, {}, null, 'supported', []]) expect(secondOpinionOf(r, [FOUND])).toBeUndefined();
+    expect(claimQuestionOf({ question: ' q? ', queries: ['a', ' ', 3, 'b', 'c', 'd'] })).toEqual({ question: 'q?', queries: ['a', 'b', 'c'] });
+    for (const r of [{ question: '', queries: ['a'] }, { question: 'q', queries: [] }, null]) expect(claimQuestionOf(r)).toBeUndefined();
   });
 
-  it('on Gemini: one call without a search tool, its cost recorded', async () => {
+  it('on Gemini: two calls without a search tool, both costs recorded', async () => {
     generateContent.mockReset();
-    generateContent.mockResolvedValue({ text: '{"known":"x","verdict":"supported"}', candidates: [{ finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 200, candidatesTokenCount: 20 } });
-    const { result, legs } = await captureUsage(() => askWitness(claim, 'k'));
-    expect(result).toBe('supported');
-    expect(generateContent.mock.calls[0]![0].config.tools).toBeUndefined();
-    expect(legs).toEqual([expect.objectContaining({ callType: 'witness:gemini', inputTokens: 200, outputTokens: 20, isGrounding: false })]);
+    const reply = (text: string) => ({ text, candidates: [{ finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 200, candidatesTokenCount: 20 } });
+    generateContent.mockResolvedValueOnce(reply(JSON.stringify(Q))).mockResolvedValueOnce(reply('{"fact":"x","verdict":"supported","sources":[1]}'));
+    const { result, legs } = await captureUsage(async () => [await askClaimQuestion(claim, 'k'), await askSecondOpinion(claim, [FOUND], 'k')]);
+    expect(result).toEqual([Q, { verdict: 'supported', fact: 'x', sources: [FOUND] }]);
+    for (const [call] of generateContent.mock.calls) expect(call.config.tools).toBeUndefined();
+    expect(legs.map((l) => [l.callType, l.isGrounding])).toEqual([['extraction', false], ['second-opinion:gemini', false]]);
   });
 });
 

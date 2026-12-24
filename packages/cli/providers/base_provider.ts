@@ -1,4 +1,4 @@
-import type { SameSubjectAnswer, WitnessAnswer } from '../lib/claim-context';
+import type { ClaimQuestion, SameSubjectAnswer, SecondOpinion } from '../lib/claim-context';
 import type { Claim, VerificationResult, Source, RetrievalStatus } from '../types';
 
 export interface ImageInput {
@@ -94,11 +94,13 @@ export interface LLMProvider {
    */
   askSameSubject?(claim: Claim, explanation: string, sources: Source[]): Promise<SameSubjectAnswer>;
   /**
-   * The second witness (optional), asked about the same claims as askSameSubject: what the
-   * model knows itself, shown neither the sources nor the reason. A claim it knows to be
-   * right is never called false. When it rejects, the evidence alone decides.
+   * A second opinion (optional) on the same claims as askSameSubject, in two steps: the
+   * question behind the claim with its searches (run by Retriever.lookUp), then an answer
+   * from those findings and what the model knows. It sees neither the first evidence nor
+   * the reason. When a step rejects, the first evidence alone decides.
    */
-  askWitness?(claim: Claim): Promise<WitnessAnswer>;
+  askClaimQuestion?(claim: Claim): Promise<ClaimQuestion>;
+  askSecondOpinion?(claim: Claim, sources: Source[]): Promise<SecondOpinion>;
   /**
    * Asked (optional) only about a supported claim whose open figure is far from one in the
    * judge's explanation (lib/open-figure.ts farOpenFigure): is it a fair way to state that
@@ -132,6 +134,11 @@ export interface Retriever {
    * to its search. A retriever that does not read it searches the text alone.
    */
   retrieve(claimText: string, contextTerms?: string): Promise<Source[]>;
+  /**
+   * A search for the answer to a question, with the queries given (the second opinion's
+   * own search). A retriever without it gives no second opinion.
+   */
+  lookUp?(question: string, queries: string[]): Promise<Source[]>;
   /**
    * The same search, with how it ended: a failed search is told apart from one
    * that found nothing. Never throws. Every built-in retriever has it; the

@@ -1,7 +1,7 @@
 
 import { GoogleGenAI } from "@google/genai";
 import { CITATION_EXTRACTION_RULE, GEMINI_CITATION_SCHEMA } from '../lib/citation';
-import type { Claim, VerificationResult } from '../types';
+import type { Claim, Source, VerificationResult } from '../types';
 import { sanitizeVerifyError } from './verify-error';
 import { recordUsage } from '../lib/usage-sink';
 import { ExtractionError, classifyApiError, isRateLimitError, parseExtractedClaims } from '../providers/extraction-error';
@@ -12,7 +12,7 @@ import type { RetrievalOutcome } from '../providers/base_provider';
 import { RetrievalError } from '../providers/retrieval-error';
 import { abstainWithoutSource, notCheckableVerdict } from '../lib/verdict-guard';
 import { GEMINI_OPEN_FIGURE_SCHEMA, openFigureAnswerOf, openFigurePrompt } from '../lib/open-figure';
-import { GEMINI_CONTEXT_CALL_SCHEMA, GEMINI_SAME_SUBJECT_SCHEMA, GEMINI_WITNESS_SCHEMA, contextCallPrompt, contextJudgeBlock, contextSearchTerms, ownLinkJudgeLine, sameSubjectAnswerOf, sameSubjectPrompt, witnessAnswerOf, witnessPrompt, type SameSubjectAnswer, type WitnessAnswer } from '../lib/claim-context';
+import { GEMINI_CONTEXT_CALL_SCHEMA, GEMINI_SAME_SUBJECT_SCHEMA, GEMINI_CLAIM_QUESTION_SCHEMA, GEMINI_SECOND_OPINION_SCHEMA, contextCallPrompt, contextJudgeBlock, contextSearchTerms, ownLinkJudgeLine, sameSubjectAnswerOf, sameSubjectPrompt, claimQuestionOf, claimQuestionPrompt, secondOpinionOf, secondOpinionPrompt, type ClaimQuestion, type SameSubjectAnswer, type SecondOpinion } from '../lib/claim-context';
 
 /**
  * The model used when FAULTLINE_GEMINI_MODEL is unset, and the one taken when
@@ -867,9 +867,24 @@ async function askJudge<A>(apiKey: string, prompt: string, schema: unknown, call
 export const askSameSubject = (claim: Claim, explanation: string, sources: Array<{ title: string; uri: string; snippet?: string }>, apiKey: string): Promise<SameSubjectAnswer> =>
   askJudge(apiKey, sameSubjectPrompt(claim, explanation, sources), GEMINI_SAME_SUBJECT_SCHEMA, 'same-subject:gemini', sameSubjectAnswerOf);
 
-/** The second witness about a claim the judge has just called contradicted: what the model knows itself (lib/claim-context.ts witnessPrompt). */
-export const askWitness = (claim: Claim, apiKey: string): Promise<WitnessAnswer> =>
-  askJudge(apiKey, witnessPrompt(claim), GEMINI_WITNESS_SCHEMA, 'witness:gemini', witnessAnswerOf);
+/** A second opinion on a claim the judge has just called contradicted, from the findings of its own search and what the model knows (lib/claim-context.ts secondOpinionPrompt). */
+export const askSecondOpinion = (claim: Claim, sources: Source[], apiKey: string): Promise<SecondOpinion> =>
+  askJudge(apiKey, secondOpinionPrompt(claim, sources), GEMINI_SECOND_OPINION_SCHEMA, 'second-opinion:gemini', (reply) => secondOpinionOf(reply, sources));
+
+/** The question behind a claim and the searches for it, from the extraction model (lib/claim-context.ts claimQuestionPrompt). */
+export const askClaimQuestion = async (claim: Claim, apiKey: string): Promise<ClaimQuestion> => {
+  if (!apiKey) throw new Error('API Key required');
+  const { response, model } = await callExtraction(getClient(apiKey), (m) => ({
+    model: m,
+    contents: claimQuestionPrompt(claim),
+    config: { ...geminiCeilingConfig('verifyGrounded'), responseMimeType: 'application/json', responseSchema: GEMINI_CLAIM_QUESTION_SCHEMA as any },
+  }));
+  recordGeminiUsage(response, false, 'extraction', model);
+  if (isGeminiTruncated(response)) throw new OutputTruncatedError('gemini', 'verifyGrounded');
+  const question = claimQuestionOf(JSON.parse(cleanJson(response.text || '')));
+  if (!question) throw new Error('No question came back for the second search');
+  return question;
+};
 
 /** Asked about a supported claim with a far-off open figure: is it a fair way to put it (lib/open-figure.ts openFigurePrompt)? */
 export const askOpenFigure = (claim: Claim, explanation: string, apiKey: string): Promise<'yes' | 'no'> =>
