@@ -457,14 +457,18 @@ function isBareLink(claimText: string): boolean {
   return addressesOnly(claimText) || (isSourceLabel(claimText) && !linksOf(claimText).labels.some((label) => HEADLINE_VERB.test(label)));
 }
 
-/** A label for a source ("Harbour Office reference 1", "Fleet Register link"): names or numbers, then a word for a source and perhaps its number. */
-const SOURCE_LABEL = /^((?:\S+\s+){0,6})(?:references?|sources?|links?|citations?|footnotes?|urls?|websites?|web\s?pages?)(?:\s+(?:no\.?\s*)?\d{1,3})?[.:]?$/iu;
+/** A label for a source ("Harbour Office reference 1", "Fleet Register link"): up to seven words, then a word for a source and perhaps its number. */
+const SOURCE_LABEL = /^((?:\S+\s+){0,7})(?:references?|sources?|links?|citations?|footnotes?|urls?|websites?|web\s?pages?)(\s+(?:no\.?\s*)?\d{1,3})?[.:]?$/iu;
+/** Verbs that make a short text a statement about sources ("The report cites source 3"). */
+const SOURCE_VERB = /(?<![\p{L}])(?:cites?|uses?|gives?|lists?|names?|needs?|links?|relies|shows?|says?|comes?|holds?|contains?|includes?|adds?)(?![\p{L}])/iu;
 
 /** True when a claim is a label a model made for a bare address: it only names a source, and the text does not hold it. */
 export function isInventedLabel(text: string, claimText: string): boolean {
   const claim = claimText.trim();
   const label = SOURCE_LABEL.exec(claim);
   if (label === null || normaliseForMatch(text).toLowerCase().includes(normaliseForMatch(claim).toLowerCase())) return false;
+  // A numbered one may hold plain words ("Harbour industry report source 1"); one without a number only names.
+  if (label[2] !== undefined) return !HEADLINE_VERB.test(label[1]!) && !SOURCE_VERB.test(label[1]!);
   return label[1]!.split(/\s+/).every((w) => !/^\p{Ll}/u.test(w) || TITLE_SMALL_WORDS.has(w.toLowerCase()));
 }
 

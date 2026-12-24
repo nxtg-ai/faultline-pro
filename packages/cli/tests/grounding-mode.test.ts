@@ -23,6 +23,7 @@ vi.mock('@google/genai', () => ({
             candidates: [{ finishReason: 'STOP', groundingMetadata: { groundingChunks: [{ web: { title: 'G', uri: 'https://g.example/x' } }] } }],
           };
         }
+        if (prompt.includes('A fact checker called a claim contradicted')) return { text: '{"claimIsAbout":"x","evidenceIsAbout":"x","same":"yes"}', candidates: [{ finishReason: 'STOP' }] };
         if (prompt.includes('Retrieved sources')) return { text: '{"status":"contradicted","explanation":"j"}', candidates: [{ finishReason: 'STOP' }] };
         return { text: JSON.stringify([{ id: 'c1', text: 'The Eiffel Tower was completed in 1889.', type: 'fact', importance: 4 }]), candidates: [{ finishReason: 'STOP' }] };
       },
