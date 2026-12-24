@@ -332,6 +332,11 @@ const SEARCH_REQUESTS: ReadonlyArray<(claim: string) => string> = [
   (claim) => `Use Google Search now. Search query: ${claim}\n\nReturn what the results say: one line for each source, with its site and the exact figures, dates and names it gives.`,
 ];
 
+/** The model Google says answered, or the one that was asked when the reply does not say. */
+function servedModelOf(response: any, asked: string): string {
+  return typeof response?.modelVersion === 'string' && response.modelVersion.length > 0 ? response.modelVersion : asked;
+}
+
 /** The pages a grounded reply lists, each once. A chunk without a web uri is not a source the reader can open. */
 function groundedSourcesOf(response: any): Array<{ title: string; uri: string }> {
   const chunks = response?.candidates?.[0]?.groundingMetadata?.groundingChunks;
@@ -349,21 +354,22 @@ function groundedSourcesOf(response: any): Array<{ title: string; uri: string }>
  * from memory, which gives no source and so no verdict (GoPMO 1.18.11.36).
  * `reply` is the last one; `sources` is empty when neither request searched.
  */
-async function searchForClaim(claimText: string, ai: ReturnType<typeof getClient>): Promise<{ reply: any; sources: Array<{ title: string; uri: string }>; truncated: boolean }> {
-  let reply: any;
+async function searchForClaim(claimText: string, ai: ReturnType<typeof getClient>): Promise<{ reply: any; model: string; fallback: boolean; sources: Array<{ title: string; uri: string }>; truncated: boolean }> {
+  let last: { reply: any; model: string; fallback: boolean } = { reply: undefined, model: GEMINI_MODEL, fallback: false };
   for (const ask of SEARCH_REQUESTS) {
     const answered = await callJudge(ai, (model) => ({
       model,
       contents: ask(claimText),
       config: { ...geminiCeilingConfig('verify'), tools: [{ googleSearch: {} }] },
     }), true);
-    reply = answered.response;
+    const reply = answered.response;
+    last = { reply, model: servedModelOf(reply, answered.model), fallback: answered.fallback };
     recordGeminiUsage(reply, true, 'grounded-retrieve:gemini', answered.model);
-    if (isGeminiTruncated(reply)) return { reply, sources: [], truncated: true };
+    if (isGeminiTruncated(reply)) return { ...last, sources: [], truncated: true };
     const sources = groundedSourcesOf(reply);
-    if (sources.length > 0) return { reply, sources, truncated: false };
+    if (sources.length > 0) return { ...last, sources, truncated: false };
   }
-  return { reply, sources: [], truncated: false };
+  return { ...last, sources: [], truncated: false };
 }
 
 /**
@@ -385,7 +391,7 @@ export const verifyClaim = async (claim: Claim, apiKey: string): Promise<Verific
       return abstainWithoutSource({
         claimId: claim.id, status: 'supported', explanation: '', sources: [],
         ...searchSuggestionsOf(search.reply?.candidates?.[0]?.groundingMetadata),
-        provenance: { provider: 'gemini', model: GEMINI_MODEL, verifiedAt: retrievedAt, retriever: 'gemini-grounding', retrievedAt },
+        provenance: { provider: 'gemini', model: search.model, verifiedAt: retrievedAt, retriever: 'gemini-grounding', retrievedAt, ...(search.fallback ? { judgeFallback: true } : {}) },
       });
     }
 
@@ -429,10 +435,7 @@ export const verifyClaim = async (claim: Claim, apiKey: string): Promise<Verific
     // A reply cut at its ceiling is not a verdict, even if the part that arrived parses.
     if (isGeminiTruncated(response)) return truncatedVerdict(claim.id);
     const returnedAt = new Date().toISOString();
-    const servedModel = typeof (response as { modelVersion?: unknown }).modelVersion === 'string'
-      && (response as { modelVersion: string }).modelVersion.length > 0
-      ? (response as { modelVersion: string }).modelVersion
-      : model;
+    const servedModel = servedModelOf(response, model);
     const verdict = readVerdictReply(cleanJson(response.text || ''));
     if (!verdict) {
       // Length only: the reply can quote the submitted claim, and stdout is kept
