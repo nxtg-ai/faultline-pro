@@ -180,11 +180,26 @@ export function inventedTokens(claim: string, input: string, held: InputForms = 
 const COMMON: ReadonlySet<string> = new Set(['the', 'and', 'was', 'were', 'are', 'has', 'have', 'had', 'its', 'for', 'from', 'with', 'that', 'this', 'than', 'their', 'they', 'which', 'also', 'been', 'who', 'not', 'but']);
 
 const WORDS = new Intl.Segmenter(undefined, { granularity: 'word' });
+/** How much of a long text is cut into words at once. */
+const WORDS_CHARS = 1_000;
+/** The words of a lowercased text. A long one is read in pieces, each cut after a space with a plain letter or digit behind it, where a word always ends. */
+function* wordsIn(text: string): Generator<Intl.SegmentData> {
+  const cut = / (?=[a-z0-9])/g;
+  let start = 0;
+  while (start < text.length) {
+    cut.lastIndex = start + WORDS_CHARS;
+    const m = text.length - start > WORDS_CHARS ? cut.exec(text) : null;
+    const end = m === null ? text.length : m.index + 1;
+    yield* WORDS.segment(text.slice(start, end));
+    start = end;
+  }
+}
+
 /** The telling words of `text` in any script (a script without spaces is split by the platform's word rules). */
 function tellingWords(text: string): Set<string> {
   const flat = asciiDigits(withoutAddresses(text, true)).normalize('NFKD').replace(/\p{M}/gu, '').replace(/(\d),(?=\d{3}(?!\d))/g, '$1').toLowerCase();
   const out = new Set<string>();
-  for (const { segment, isWordLike } of WORDS.segment(flat)) {
+  for (const { segment, isWordLike } of wordsIn(flat)) {
     if (!isWordLike || COMMON.has(segment)) continue;
     if (/^\d/.test(segment)) out.add(trimZeros(segment));
     else if (segment.length >= 3 || NOT_LATIN.test(segment)) out.add(segment.length > 3 ? segment.replace(/s$/, '') : segment);
@@ -226,9 +241,14 @@ function sentenceOf(sentences: ReadonlyArray<ReadonlySet<string>>): (claim: Read
 
 /** The sentences of `text` by the platform's own rules, for scripts the scan's splitter does not read. */
 function segmentsOf(text: string): string[] {
-  return text.split(/\n+/).flatMap((line) => [...new Intl.Segmenter(undefined, { granularity: 'sentence' }).segment(line)].map((s) => s.segment.trim()))
-    .filter((s) => /\p{L}/u.test(s));
+  const out: string[] = [];
+  for (const line of text.split(/\n+/)) {
+    // Only the sentence itself is kept: each entry also carries the whole line.
+    for (const { segment } of SENTENCES.segment(line)) if (/\p{L}/u.test(segment)) out.push(segment.trim());
+  }
+  return out;
 }
+const SENTENCES = new Intl.Segmenter(undefined, { granularity: 'sentence' });
 
 /**
  * `claims` with nothing in them the input does not give:

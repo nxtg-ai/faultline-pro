@@ -104,11 +104,8 @@ export function distinct(list: readonly string[]): { values: string[]; numberOf:
   return { values, numberOf, places };
 }
 
-/** Which of many word sets share the most words with a claim, without comparing it with each. */
-export function wordIndex(sets: ReadonlyArray<ReadonlySet<string>>): {
-  /** How many of `words` each set holds; the array is used again by the next call. */
-  shared: (words: Iterable<string>) => { counts: Int32Array; touched: number[] };
-} {
+/** How many of a claim's words each of many word sets holds, without comparing it with each. The list is used again by the next call. */
+export function sharedWords(sets: ReadonlyArray<ReadonlySet<string>>): (words: Iterable<string>) => Int32Array {
   const holders = new Map<string, number[]>();
   sets.forEach((set, i) => {
     for (const word of set) {
@@ -117,13 +114,22 @@ export function wordIndex(sets: ReadonlyArray<ReadonlySet<string>>): {
     }
   });
   const counts = new Int32Array(sets.length);
-  let touched: number[] = [];
-  return {
-    shared: (words) => {
-      for (const i of touched) counts[i] = 0;
-      touched = [];
-      for (const word of words) for (const i of holders.get(word) ?? []) if (counts[i]!++ === 0) touched.push(i);
-      return { counts, touched };
-    },
+  return (words) => {
+    counts.fill(0);
+    for (const word of words) for (const i of holders.get(word) ?? []) counts[i]!++;
+    return counts;
   };
+}
+
+/** The highest of `counts`, where it stands first, and whether it stands there only. `open` leaves places out. */
+export function highest(counts: Int32Array, open?: (i: number) => boolean): { count: number; at: number; alone: boolean } {
+  let count = 0;
+  let at = -1;
+  let alone = false;
+  for (let i = 0; i < counts.length; i++) {
+    if (counts[i]! < count || counts[i] === 0 || (open !== undefined && !open(i))) continue;
+    alone = counts[i]! > count;
+    if (alone) { count = counts[i]!; at = i; }
+  }
+  return { count, at, alone };
 }

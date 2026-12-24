@@ -3,7 +3,7 @@
 import { describe, it, expect } from 'vitest';
 import * as fc from 'fast-check';
 import type { Claim } from '../types';
-import { distinct, occurrencesOf, wordIndex } from '../lib/occurrences';
+import { distinct, highest, occurrencesOf, sharedWords } from '../lib/occurrences';
 import { guaranteeClaimPerSentence, markSourceSentences, sentenceIndexesOfClaim, sentenceIndexesOfClaimWithFallback, splitSentences } from '../cli/scan';
 
 const short = fc.string({ unit: fc.constantFrom('a', 'b', ' ', 'é', '\u{1F600}'), maxLength: 8 });
@@ -25,15 +25,21 @@ describe('occurrencesOf', () => {
   });
 });
 
-describe('distinct and wordIndex', () => {
+describe('distinct, sharedWords and highest', () => {
   it('numbers values by first appearance and knows every place', () => {
     expect(distinct(['b', 'a', 'b'])).toEqual({ values: ['b', 'a'], numberOf: [0, 1, 0], places: [[0, 2], [1]] });
   });
 
   it('counts the words each set shares, and starts again for the next claim', () => {
-    const { shared } = wordIndex([new Set(['port', 'crane']), new Set(['crane']), new Set(['ship'])]);
-    expect([...shared(['port', 'crane']).counts]).toEqual([2, 1, 0]);
-    expect([...shared(['ship']).counts]).toEqual([0, 0, 1]);
+    const shared = sharedWords([new Set(['port', 'crane']), new Set(['crane']), new Set(['ship'])]);
+    expect([...shared(['port', 'crane'])]).toEqual([2, 1, 0]);
+    expect([...shared(['ship'])]).toEqual([0, 0, 1]);
+  });
+
+  it('knows the highest count and whether it stands alone', () => {
+    expect(highest(Int32Array.from([1, 3, 2, 3]))).toEqual({ count: 3, at: 1, alone: false });
+    expect(highest(Int32Array.from([1, 3, 2, 3]), (i) => i !== 1)).toEqual({ count: 3, at: 3, alone: true });
+    expect(highest(Int32Array.from([0, 0]))).toEqual({ count: 0, at: -1, alone: false });
   });
 });
 

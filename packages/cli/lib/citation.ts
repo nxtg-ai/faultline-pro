@@ -9,6 +9,7 @@
  * exists as cited. This module holds the shared extraction rule, the parse-time
  * sanitizer and the deterministic claim text.
  */
+import { distinct, occurrencesOf } from './occurrences.js';
 import type { CitationRef, Claim } from '../types.js';
 import { withoutAddresses } from './claim-context.js';
 
@@ -237,6 +238,10 @@ const ET_AL = /,? ?\bet ?al\b\.?/i;
 /** Words that stand with a capital letter before a name and are not part of it. */
 const OPENERS = 'As|In|On|At|By|For|From|To|With|When|While|Where|Since|After|Before|Because|Although|Though|If|But|And|Or|So|See|Like|Unlike|Both|Here|Later|Recently|Then|Also|Cf|Per|Following|Yet|Professor|Prof|Dr';
 
+/** What stands before and after a last name that is given alone: no longer word, and no capitalised word but an opener before it. */
+const STANDS_ALONE_BEFORE = new RegExp(`(?<!(?!(?:${OPENERS}) )\\b\\p{Lu}[\\p{L}-]{0,40} )(?<![\\p{L}\\p{N}])`, 'uy');
+const STANDS_ALONE_AFTER = /(?![\p{L}\p{N}])(?! \p{Lu}[\p{L}-]{0,40}\p{Ll})/uy;
+
 /** A word that makes a name an organisation's, not a person's. */
 const ORGANISATION = /\b(?:organi[sz]ation|institute?|university|college|school|agency|association|foundation|group|society|council|commission|committee|department|ministry|office|bureau|cent(?:er|re)|company|corporation|inc|ltd|bank|fund|press|times|post|journal|news|review|union|board|trust|authority|service|network|project|team)\b/i;
 
@@ -249,16 +254,46 @@ interface InputText {
   places: (needle: string) => Places;
   /** nameWords of `text`, a space each side. */
   names: string;
+  /** The words of `names`. */
+  nameParts: ReadonlySet<string>;
+  /** Every run of letters and digits in `text`. */
+  runs: ReadonlySet<string>;
+  /** Where a piece of `text` starts, each looked up once. */
+  startsOf: (piece: string) => readonly number[];
   /** The letters that stand alone in `text`. */
   initials: ReadonlySet<string>;
   etAl: boolean;
   /** Where a year stands in plainWords of `text` with only the years written as a reference's (withReferenceYears). */
   yearPlaces: (year: string) => Places;
   near: (a: Places, b: Places) => boolean;
+  /** What groundedAuthors found for a name, each looked up once. */
+  nameForms: { whole: NameLookup; last: NameLookup };
   /** The input in lower case, as written and with its % codes read. */
   lower: string;
   decoded: string;
   undated: boolean;
+}
+
+type NameLookup = (name: string, look: () => string | undefined) => string | undefined;
+function lookedUpOnce(): NameLookup {
+  const seen = new Map<string, string | undefined>();
+  return (name, look) => {
+    if (!seen.has(name)) seen.set(name, look());
+    return seen.get(name);
+  };
+}
+
+/** The matches in `text` of a sticky `pattern` that can only start at one of `starts`, as matchAll finds them, without trying it at every character. */
+function* matchesAt(text: string, starts: readonly number[], pattern: RegExp): Generator<RegExpExecArray> {
+  let from = 0;
+  for (const at of starts) {
+    if (at < from) continue;
+    pattern.lastIndex = at;
+    const m = pattern.exec(text);
+    if (m === null) continue;
+    yield m;
+    from = at + m[0].length;
+  }
 }
 
 /** One reading of `make`, when it is first asked for. */
@@ -271,6 +306,18 @@ function readInput(input: string): InputText {
   const text = once(() => forLookup(withoutAddresses(input)));
   const inWords = once(() => placesIn(plainWords(text())));
   const names = once(() => ` ${nameWords(text())} `);
+  const nameParts = once(() => new Set(names().split(' ')));
+  const runs = once(() => new Set(text().match(/[\p{L}\p{N}]+/gu) ?? []));
+  const pieces = new Map<string, number[]>();
+  const startsOf = (piece: string): readonly number[] => {
+    let starts = pieces.get(piece);
+    if (starts === undefined) {
+      starts = [];
+      for (let at = text().indexOf(piece); at >= 0; at = text().indexOf(piece, at + 1)) starts.push(at);
+      pieces.set(piece, starts);
+    }
+    return starts;
+  };
   const initials = once(() => new Set(text().match(INITIAL) ?? []));
   const etAl = once(() => ET_AL.test(text()));
   const inYears = once(() => placesIn(plainWords(withReferenceYears(text()))));
@@ -282,10 +329,14 @@ function readInput(input: string): InputText {
     get text() { return text(); },
     places: (needle) => inWords()(needle),
     get names() { return names(); },
+    get nameParts() { return nameParts(); },
+    get runs() { return runs(); },
+    startsOf,
     get initials() { return initials(); },
     get etAl() { return etAl(); },
     yearPlaces: (year) => inYears()(year),
     near: nearby(),
+    nameForms: { whole: lookedUpOnce(), last: lookedUpOnce() },
     get lower() { return lower(); },
     get decoded() { return decoded(); },
     get undated() { return undated(); },
@@ -302,21 +353,25 @@ function readInput(input: string): InputText {
  * "et al." stays only when the text says it. When every part is in the text the
  * string is returned as it is. `forms` are the names as the text writes them.
  */
-function groundedAuthors(authors: string, { text, names: held, initials, etAl: givesEtAl }: InputText): { authors: string; forms: string[] } | undefined {
+function groundedAuthors(authors: string, { text, names: held, nameParts, runs, startsOf, initials, etAl: givesEtAl, nameForms }: InputText): { authors: string; forms: string[] } | undefined {
   /** `name` as the text writes it (first or last name first, any of it in capitals), or undefined. */
-  const formOf = (name: string): string | undefined => {
+  const formOf = (name: string): string | undefined => nameForms.whole(name, () => {
     const parts = name.split(' ');
     const lastFirst = [parts.at(-1), ...parts.slice(0, -1)].join(' ');
-    return [name, lastFirst].flatMap((form) => [form, form.toUpperCase()]).find((form) => held.includes(` ${form} `));
-  };
+    return [name, lastFirst].flatMap((form) => [form, form.toUpperCase()]).find((form) => form.split(' ').every((word) => nameParts.has(word)) && held.includes(` ${form} `));
+  });
   /** The last name of a person's name, when the text gives it with no capitalised word before or after it. */
-  const lastNameOf = (name: string): string | undefined => {
+  const lastNameOf = (name: string): string | undefined => nameForms.last(name, () => {
     if (ORGANISATION.test(name) || !/^(?!The )\p{Lu}[\p{L}-]*(?: \p{Lu}[\p{L}-]*){1,2}$/u.test(name)) return undefined;
     const last = name.split(' ').at(-1)!;
+    if (!runs.has(last.split('-')[0]!)) return undefined;
     // "Jones Smith" and "Smith Barney" are someone else; "As Smith (2016) argues" is not a longer name.
-    const alone = new RegExp(`(?<!(?!(?:${OPENERS}) )\\b\\p{Lu}[\\p{L}-]{0,40} )(?<![\\p{L}\\p{N}])${escapeRegExp(last)}(?![\\p{L}\\p{N}])(?! \\p{Lu}[\\p{L}-]{0,40}\\p{Ll})`, 'u');
-    return alone.test(text) ? last : undefined;
-  };
+    return startsOf(last).some((at) => {
+      STANDS_ALONE_BEFORE.lastIndex = at;
+      STANDS_ALONE_AFTER.lastIndex = at + last.length;
+      return STANDS_ALONE_BEFORE.test(text) && STANDS_ALONE_AFTER.test(text);
+    }) ? last : undefined;
+  });
   const line = authors.replace(/\s+/g, ' ').trim();
   const saysEtAl = ET_AL.test(line);
   let whole = !saysEtAl || givesEtAl;
@@ -374,11 +429,18 @@ function withReferenceYears(text: string): string {
  * or, inside brackets, "(Smith 2020, p. 4)". "Toyota 2024 sales rose" and "In Paris
  * 2024, athletes won" do not: one name, no bracket and no "et al.".
  */
-function yearFollowsName(text: string, names: readonly string[], year: string): boolean {
+function yearFollowsName({ text, startsOf }: InputText, names: readonly string[], year: string): boolean {
   return names.some((name) => {
+    const words = name.split(' ');
+    // The year stands within this many characters, whatever the pattern below lets between them.
+    const reach = name.length + words.length * 30 + 60 + year.length;
+    const starts = startsOf(words[0]!).filter((at) => text.slice(at, at + reach).includes(year));
+    if (starts.length === 0) return false;
     const body = name.split(' ').map(escapeRegExp).join('[^\\p{L}\\p{N}]{1,3}(?:\\p{Lu}[^\\p{L}\\p{N}]{1,3}){0,3}');
-    const pattern = new RegExp(`(?<![\\p{L}\\p{N}])${body}((?:,? ?\\p{Lu}\\.?){0,3}(?!\\p{L}))(,? ?et ?al\\b\\.?)?,? ?(?:([(\\[]) ?|\\[\\d{4}\\] ?)?${escapeRegExp(year)}(?![\\p{L}\\p{N}])`, 'gu');
-    return [...text.matchAll(pattern)].some((m) => {
+    const pattern = new RegExp(`(?<![\\p{L}\\p{N}])${body}((?:,? ?\\p{Lu}\\.?){0,3}(?!\\p{L}))(,? ?et ?al\\b\\.?)?,? ?(?:([(\\[]) ?|\\[\\d{4}\\] ?)?${escapeRegExp(year)}(?![\\p{L}\\p{N}])`, 'uy');
+    for (const m of matchesAt(text, starts, pattern)) if (isReferenceYear(m)) return true;
+    return false;
+    function isReferenceYear(m: RegExpExecArray): boolean {
       const [whole, initialsBefore, etAl, bracket] = m;
       if (etAl !== undefined || bracket !== undefined) return true;
       // "Pollan, M 2006, The dilemma": a comma and initials before the year, punctuation or a
@@ -387,7 +449,7 @@ function yearFollowsName(text: string, names: readonly string[], year: string): 
       const before = text.slice(Math.max(0, m.index - 200), m.index);
       const inBrackets = Math.max(before.lastIndexOf('('), before.lastIndexOf('[')) > Math.max(before.lastIndexOf(')'), before.lastIndexOf(']'));
       return inBrackets || (names.length > 1 && /(?:\band|&) $/.test(before));
-    });
+    }
   });
 }
 
@@ -492,7 +554,7 @@ function groundedIn(citation: CitationRef, read: InputText): CitationRef | undef
   if (out.year !== undefined) {
     const year = out.year.trim();
     const anchors = [...titleAt, ...(out.authors ? authorsAt : [])];
-    const nearName = (): boolean => out.authors !== undefined && yearFollowsName(read.text, authors!.forms, year);
+    const nearName = (): boolean => out.authors !== undefined && yearFollowsName(read, authors!.forms, year);
     if (!/^\d{4}[a-z]?$/i.test(year) || !(together([read.yearPlaces(plainWords(year))], anchors) || nearName())) delete out.year;
   }
   if (out.venue !== undefined && !stands(at(out.venue))) delete out.venue;
@@ -719,7 +781,13 @@ export function mergeRepeatedCitations(claims: Claim[]): Claim[] {
  * title is never suppressed (N-237).
  */
 export function citationSpans(text: string, claims: Claim[]): string[] {
-  const lines = once(() => text.split(/\r?\n/).map(readLine));
+  const lines = text.split(/\r?\n/).map(readLine);
+  /** What names a work in its entry (isReferenceLine): its DOI, or its title. */
+  const namesOf = (c: CitationRef): string[] => [...(c.doi === undefined ? [] : [c.doi]), ...(c.title && c.title.split(/\s+/).length >= 3 ? [c.title.toLowerCase()] : [])];
+  const names = distinct(claims.flatMap(({ citation: c }) => (!c || typeof c !== 'object' || c.raw ? [] : namesOf(c))));
+  const namesIn = occurrencesOf(names.values);
+  const linesWith = new Map<string, number[]>(names.values.map((name) => [name, []]));
+  if (names.values.length > 0) lines.forEach(({ lower }, i) => { for (const n of namesIn(lower)) linesWith.get(names.values[n]!)!.push(i); });
   const spans: string[] = [];
   for (const claim of claims) {
     const c = claim.citation;
@@ -728,9 +796,8 @@ export function citationSpans(text: string, claims: Claim[]): string[] {
       spans.push(normalizeForCoverage(c.raw));
       continue;
     }
-    // Neither a DOI nor a title of three words: no line is its entry (isReferenceLine).
-    if (c.doi === undefined && !(c.title && c.title.split(/\s+/).length >= 3)) continue;
-    for (const line of lines()) {
+    for (const i of [...new Set(namesOf(c).flatMap((name) => linesWith.get(name)!))].sort((a, b) => a - b)) {
+      const line = lines[i]!;
       if (isReferenceLine(line, c)) spans.push(normalizeForCoverage(line.line));
     }
   }
