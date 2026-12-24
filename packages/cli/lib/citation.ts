@@ -499,50 +499,74 @@ function isReferenceLine(line: string, c: CitationRef): boolean {
 }
 
 /** The authors field cut into its first author and the capitalised words of the others: "Smith, A., & Lee, B." is "smith", "a" and ["lee"]. */
-function authorParts(authors: string): { first: string; initial?: string; others: string[] } {
-  const flat = forLookup(authors).replace(ET_AL, '').trim();
-  // One person, last name first with the first name written out: "Kuhn, Thomas S."
-  const alone = /^(\p{Lu}[\p{L}-]*(?: \p{Lu}[\p{L}-]*)?), (\p{Lu})\p{Ll}[\p{L}-]*(?: \p{Lu}\.?)*[.,]?$/u.exec(flat);
-  if (alone) return { first: plainWords(alone[1]!), initial: alone[2]!.toLowerCase(), others: [] };
+function authorParts(authors: string): { first: string; given?: string; others: string[] } {
+  const flat = forLookup(authors).replace(ET_AL, '');
   const m = /^([^,&]+?)(?:, ((?:\p{Lu}\.?[ -]?)+))?(?=$|[,&]|\s+and\s)/u.exec(flat);
   const first = m?.[1] ?? flat;
   const rest = flat.slice(m?.[0].length ?? flat.length);
-  return { first: plainWords(first), ...(m?.[2] ? { initial: m[2][0]!.toLowerCase() } : {}), others: (rest.match(/\p{Lu}[\p{L}-]+/gu) ?? []).map((w) => w.toLowerCase()) };
+  return { first: plainWords(first), ...(m?.[2] ? { given: m[2][0]!.toLowerCase() } : {}), others: (rest.match(/\p{Lu}[\p{L}-]+/gu) ?? []).map((w) => w.toLowerCase()) };
 }
+
+/** One person written last name first with the first name in full: "Kuhn, Thomas S.". Read so for a listed work only: a cited "Smith, Jones" may be two people. */
+function listedPerson(listed: string): ReturnType<typeof authorParts> | undefined {
+  const m = /^(\p{Lu}[\p{L}-]*(?: \p{Lu}[\p{L}-]*)?), (\p{Lu}\p{Ll}[\p{L}-]*)(?: \p{Lu}\.?)*[.,]?$/u.exec(forLookup(listed));
+  return m ? { first: plainWords(m[1]!), given: m[2]!.toLowerCase(), others: [] } : undefined;
+}
+
+/** True when two first names, each in full or an initial, can be one person's. */
+const sameGiven = (a: string | undefined, b: string | undefined): boolean =>
+  a === undefined || b === undefined || (a.length > 1 && b.length > 1 ? a === b : a[0] === b[0]);
 
 /**
  * True when `cited` can be the authors of a work by `listed`: the same first
- * author (a person's whole surname, with the same initial when one is given; an
- * organisation's whole name) and no author that work does not list. "World Bank" is
- * not "World Health Organization", "Smith & Lee" is not "Smith, A.".
+ * author (a person's whole surname, with the same first name or initial when both
+ * give one; an organisation's whole name) and the others all listed, with some on
+ * both sides or on neither. "World Bank" is not "World Health Organization", "Smith &
+ * Lee" is not "Smith, A.", "Reyes et al." is not "Reyes, M.", "Jane Kim" is not "Kim, John".
  */
 function sameAuthors(cited: string, listed: string): boolean {
+  if (plainWords(forLookup(cited)) === plainWords(forLookup(listed))) return true;
   const c = authorParts(cited);
-  const l = authorParts(listed);
+  const l = listedPerson(listed) ?? authorParts(listed);
   if (c.first === '') return false;
+  const more = (authors: string, others: string[]): boolean => others.length > 0 || ET_AL.test(authors);
+  if (more(cited, c.others) !== more(listed, l.others) || !c.others.every((o) => l.others.includes(o))) return false;
+  if (c.first === l.first) return sameGiven(c.given, l.given);
   // "Alan Smith" cites "Smith, A.": first name first.
   const [given, ...surname] = c.first.split(' ');
-  const same = c.first === l.first || (l.initial !== undefined && surname.join(' ') === l.first && given![0] === l.initial);
-  // "Reyes et al." is not a work by Reyes alone, nor "Smith" one by Smith and Lee.
-  const more = (authors: string, others: string[]): boolean => others.length > 0 || ET_AL.test(authors);
-  if (more(cited, c.others) !== more(listed, l.others)) return false;
-  return same && (c.initial === undefined || l.initial === undefined || c.initial === l.initial) && c.others.every((o) => l.others.includes(o));
+  return l.given !== undefined && surname.join(' ') === l.first && sameGiven(given, l.given);
 }
 
 /**
- * `claims` without the in-text citations that add nothing: "(Okafor et al., 2019)"
- * comes back as a claim with no title, and when exactly one other claim is a titled
- * work by the same authors in the same year (or both undated), that claim is the check. One with a DOI of
- * its own is kept, and so is one that fits two works ("Kim (2020)"). Only the model's own
- * claims are compared: code that read the reference list itself took a journal for a
- * title and a writer's sentence for an entry (2026-12-24).
+ * `claims` with each cited work once. Two things are left out, only when it is certain
+ * that nothing goes unchecked:
+ * - a work with the same title, authors, year and DOI as another, as when the model
+ *   returns it for the sentence and again for the reference list; the fuller one stays;
+ * - an in-text citation, "(Okafor et al., 2019)", with no title and no DOI, when exactly
+ *   one work here is by the same authors in the same year. One that fits two works
+ *   ("Kim (2020)") or gives no year is kept.
+ * Only the model's own claims are compared: code that read the reference list itself
+ * took a journal for a title and a writer's sentence for an entry (2026-12-24).
  */
-export function mergeInTextCitations(claims: Claim[]): Claim[] {
-  const titled = claims.filter((c) => isCitationClaim(c) && c.citation!.title !== undefined);
+export function mergeRepeatedCitations(claims: Claim[]): Claim[] {
+  const works = claims.filter((c) => isCitationClaim(c) && c.citation!.title !== undefined);
+  const size = (c: CitationRef): number => (c.doi === undefined ? 0 : 1e6) + (c.raw?.length ?? 0) + (c.authors?.length ?? 0);
+  const kept: Claim[] = [];
+  for (const work of works) {
+    const c = work.citation!;
+    const at = kept.findIndex(({ citation: k }) => plainWords(k!.title!) === plainWords(c.title!) && k!.year === c.year
+      && (k!.doi === undefined || c.doi === undefined || k!.doi === c.doi)
+      && k!.authors !== undefined && c.authors !== undefined && (sameAuthors(c.authors, k!.authors) || sameAuthors(k!.authors, c.authors)));
+    if (at < 0) kept.push(work);
+    else if (size(c) > size(kept[at]!.citation!)) kept[at] = work;
+  }
+  const stays = new Set(kept);
   return claims.filter((claim) => {
-    const c = isCitationClaim(claim) ? claim.citation! : undefined;
-    if (c === undefined || c.title !== undefined || c.doi !== undefined || c.authors === undefined) return true;
-    return titled.filter(({ citation: t }) => t!.year === c.year && t!.authors !== undefined && sameAuthors(c.authors!, t!.authors)).length !== 1;
+    if (!isCitationClaim(claim)) return true;
+    const c = claim.citation!;
+    if (c.title !== undefined) return stays.has(claim);
+    if (c.doi !== undefined || c.authors === undefined || c.year === undefined) return true;
+    return kept.filter(({ citation: k }) => k!.year === c.year && k!.authors !== undefined && sameAuthors(c.authors!, k!.authors)).length !== 1;
   });
 }
 

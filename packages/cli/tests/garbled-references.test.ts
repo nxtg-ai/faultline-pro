@@ -30,7 +30,7 @@ vi.mock('@google/genai', () => ({
 import { guaranteeClaimPerSentence, scan } from '../cli/scan';
 import { toClaimVerdict } from '../cli/verdict';
 import { parseExtractedClaims } from '../providers/extraction-error';
-import { mergeInTextCitations, sanitizeCitation } from '../lib/citation';
+import { mergeRepeatedCitations, sanitizeCitation } from '../lib/citation';
 import { abstainScanWithoutSource, billableVerdictCount } from '../lib/verdict-guard';
 
 const RAW = 'Hartwell, J. and Osei, P. (2021). Sleep debt and quarterly sales performance. Journal of Applied Focus, 12(3), 44-59. https://doi.org/10.5555/fl.2021.99887766';
@@ -129,22 +129,32 @@ describe('a reference whose date is no year stays a reference', () => {
 
 describe('an in-text citation of a work that has its own claim', () => {
   const work = (title: string, authors: string, year = '2020') => claimOf({ title, authors, year });
-  const merged = (cited: object, ...works: Array<ReturnType<typeof claimOf>>) => mergeInTextCitations([claimOf(cited), ...works]).length === works.length;
+  const merged = (cited: object, ...works: Array<ReturnType<typeof claimOf>>) => mergeRepeatedCitations([claimOf(cited), ...works]).length === works.length;
 
-  it.each([['Reyes et al.', 'Reyes, M., Lind, T., & Roe, J.'], ['Smith & Lee', 'Smith, A., & Lee, B.'], ['World Bank', 'World Bank.'], ['Alan Smith', 'Smith, A.'], ['Kim', 'Kim, J.'], ['Kuhn', 'Kuhn, Thomas S.'], ['LeCun et al.', 'LeCun, Yann, et al.']])(
+  it.each([['Reyes et al.', 'Reyes, M., Lind, T., & Roe, J.'], ['Smith & Lee', 'Smith, A., & Lee, B.'], ['World Bank', 'World Bank.'], ['Alan Smith', 'Smith, A.'], ['Kim', 'Kim, J.'], ['Kuhn', 'Kuhn, Thomas S.'], ['Thomas Kuhn', 'Kuhn, Thomas S.'], ['LeCun et al.', 'LeCun, Yann, et al.']])(
     '%s adds nothing to a work by %s', (cited, authors) => {
       expect(merged({ authors: cited, year: '2020' }, work('Slow harbours', authors))).toBe(true);
     });
 
-  it.each([['World Bank', 'World Health Organization'], ['Smith & Lee', 'Smith, A.'], ['Smith', 'Smith, A., & Lee, B.'], ['Reyes et al.', 'Reyes, M.'], ['Kim, S.', 'Kim, J.'], ['Kuhn, R.', 'Kuhn, Thomas S.'], ['Smith', 'Smith, Jones, and Lee'], ['Li', 'Lindqvist, P.']])(
+  it.each([['World Bank', 'World Health Organization'], ['Smith & Lee', 'Smith, A.'], ['Smith', 'Smith, A., & Lee, B.'], ['Reyes et al.', 'Reyes, M.'], ['Kim, S.', 'Kim, J.'], ['Kuhn, R.', 'Kuhn, Thomas S.'], ['Jane Kim', 'Kim, John.'], ['Smith', 'Smith, Jones, and Lee'], ['Li', 'Lindqvist, P.']])(
     '%s is kept beside a work by %s', (cited, authors) => {
       expect(merged({ authors: cited, year: '2020' }, work('Slow harbours', authors))).toBe(false);
     });
 
-  it('undated: merged with the undated work, not with a dated one', () => {
-    const cited = { authors: 'World Health Organization', year: 'n.d.' };
-    expect(merged(cited, work('AI triage in clinics', 'World Health Organization', 'n.d.'))).toBe(true);
-    expect(merged(cited, work('AI triage in clinics', 'World Health Organization'))).toBe(false);
+  it('undated, it is kept: "in press" and "n.d." are not one date', () => {
+    expect(merged({ authors: 'Reyes', year: 'in press' }, work('Slow harbours', 'Reyes, M.', 'n.d.'))).toBe(false);
+  });
+
+  it('a list of two names is not one person', () => {
+    expect(merged({ authors: ['Smith', 'Jones'], year: '2020' }, work('Slow harbours', 'Smith, J.'))).toBe(false);
+  });
+
+  it('a work returned twice is checked once, with its DOI', () => {
+    const twice = [work('Thinking, Fast and Slow', 'Kahneman', '2011'), claimOf({ title: 'Thinking, fast and slow.', authors: 'Kahneman, D.', year: '2011', doi: '10.5555/tfs.1' })];
+    for (const claims of [twice, [...twice].reverse()]) expect(mergeRepeatedCitations(claims).map((c) => c.citation!.doi)).toEqual(['10.5555/tfs.1']);
+    for (const other of [work('Thinking, Fast and Slow', 'Kahneman, D.', '2012'), work('Noise', 'Kahneman, D.', '2011'), work('Thinking, Fast and Slow', 'Kahn, D.', '2011'), claimOf({ title: 'Thinking, Fast and Slow', authors: 'Kahneman', year: '2011', doi: '10.5555/other' })]) {
+      expect(mergeRepeatedCitations([twice[1]!, other])).toHaveLength(2);
+    }
   });
 
   it('is kept when it fits two works, gives another year, or has a DOI of its own', () => {
