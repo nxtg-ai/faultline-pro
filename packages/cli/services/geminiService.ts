@@ -68,7 +68,8 @@ export function rateLimitQuotaOf(error: unknown): string {
 const envSet = (name: string): boolean => typeof process !== 'undefined' && !!process.env?.[name]?.trim();
 /** True when `model` is the built-in default and nobody named it, for a judge call or an extraction call. */
 const isBuiltIn = (model: string, extraction: boolean): boolean => model === DEFAULT_GEMINI_MODEL
-  && !envSet('FAULTLINE_GEMINI_MODEL') && !(extraction && envSet('FAULTLINE_GEMINI_EXTRACTION_MODEL'));
+  && !envSet('FAULTLINE_GEMINI_MODEL')
+  && !(extraction && envSet(GEMINI_EXTRACTION_MODEL === model ? 'FAULTLINE_GEMINI_EXTRACTION_MODEL' : 'FAULTLINE_GEMINI_EXTRACTION_FALLBACK_MODEL'));
 /** Set once Google has refused the built-in default as gone; later calls go straight to NEXT_GEMINI_MODEL. */
 let builtInModelGone = false;
 const warnedGone = new Set<string>();
@@ -82,9 +83,11 @@ export function isModelGoneError(error: unknown): boolean {
 function warnGone(model: string, next: string | null): void {
   if (warnedGone.has(model)) return;
   warnedGone.add(model);
-  console.warn(next !== null
-    ? `faultline: Google no longer offers ${model} to this key. Using ${next} instead. Set FAULTLINE_GEMINI_MODEL to choose a model.`
-    : `faultline: Google does not offer the model ${model} to this key. Set FAULTLINE_GEMINI_MODEL (and FAULTLINE_GEMINI_EXTRACTION_MODEL, if you set it) to another model.`);
+  // Straight to stderr: a line for the person at the terminal, with model names only.
+  if (typeof process === 'undefined' || !process.stderr) return;
+  process.stderr.write(next !== null
+    ? `faultline: Google no longer offers ${model} to this key. Using ${next} instead. Set FAULTLINE_GEMINI_MODEL to choose a model.\n`
+    : `faultline: Google does not offer the model ${model} to this key. Set FAULTLINE_GEMINI_MODEL (and FAULTLINE_GEMINI_EXTRACTION_MODEL, if you set it) to another model.\n`);
 }
 
 /**

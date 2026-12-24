@@ -24,14 +24,14 @@ vi.mock('@google/genai', () => ({
 const gone = () => Object.assign(new Error('{"error":{"code":404,"message":"This model is no longer available to new users.","status":"NOT_FOUND"}}'), { status: 404 });
 const ENV = ['FAULTLINE_GEMINI_MODEL', 'FAULTLINE_GEMINI_EXTRACTION_MODEL', 'FAULTLINE_GEMINI_FALLBACK_MODEL', 'FAULTLINE_GEMINI_EXTRACTION_FALLBACK_MODEL'];
 let saved: Record<string, string | undefined>;
-let warn: ReturnType<typeof vi.spyOn>;
+let warn: { mock: { calls: unknown[][] } };
 beforeEach(() => {
   vi.resetModules();
   sdk.calls = [];
   sdk.refuse.clear();
   saved = Object.fromEntries(ENV.map((k) => [k, process.env[k]]));
   for (const k of ENV) delete process.env[k];
-  warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  warn = vi.spyOn(process.stderr, 'write').mockImplementation(() => true) as never;
   vi.spyOn(console, 'error').mockImplementation(() => {});
 });
 afterEach(() => {
@@ -77,6 +77,17 @@ describe('the built-in Gemini model', () => {
     await expect(service.extractClaims('The Eiffel Tower is in Paris.', 'key')).rejects.toThrow(/extraction/i);
     expect(sdk.calls).toEqual(['gemini-3.5-flash-lite']);
     expect((await service.verifyClaim(CLAIM, 'key')).provenance?.model).toBe('gemini-flash-lite-latest');
+  });
+
+  it('extraction rate-limited on a named model: the unnamed judge model it falls back to is replaced when gone', async () => {
+    process.env.FAULTLINE_GEMINI_EXTRACTION_MODEL = 'gemini-3.8-flash';
+    process.env.FAULTLINE_EXTRACTION_RETRY_MS = '0';
+    sdk.refuse.set('gemini-3.8-flash', Object.assign(new Error('{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}'), { status: 429 }));
+    sdk.refuse.set('gemini-3.5-flash-lite', gone());
+    const { service } = await load();
+    expect(await service.extractClaims('The Eiffel Tower is in Paris.', 'key')).toHaveLength(1);
+    expect(sdk.calls).toEqual(['gemini-3.8-flash', 'gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-flash-lite-latest']);
+    delete process.env.FAULTLINE_EXTRACTION_RETRY_MS;
   });
 
   it('a consensus verdict names the model that voted', async () => {
