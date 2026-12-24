@@ -40,12 +40,12 @@ function names(source: { title?: unknown; snippet?: unknown; excerpts?: unknown 
   const words = [...contentWords(subject)];
   if (words.length < 3) return false;
   // A whole sentence given as the subject is not a name a source could hold.
-  if (words.length > MAX_NAME_WORDS) return true;
+  if (subject.split(/\s+/).length > MAX_NAME_WORDS) return true;
   const held = contentWords([source.title, source.snippet, ...(Array.isArray(source.excerpts) ? source.excerpts : [])].filter((t) => typeof t === 'string').join(' '));
   return words.every((w) => held.has(w));
 }
 
-const MAX_NAME_WORDS = 6;
+const MAX_NAME_WORDS = 8;
 
 const DEFINITE: ReadonlySet<string> = new Set(['supported', 'contradicted', 'mixed']);
 
