@@ -51,8 +51,8 @@ const control = {
   gate: null as Promise<void> | null,
   /** Per claim id: that claim's verify waits on its gate. */
   claimGates: {} as Record<string, Promise<void>>,
-  /** While set, extraction rewrites "hours" as "days", so each sentence gets a coverage re-check. */
-  rewriteHours: false,
+  /** While set, extraction leaves out "within 10 hours", so each sentence gets a coverage re-check. */
+  dropDeadline: false,
 };
 
 vi.mock('@nxtg/faultline/providers/registry.js', async (importOriginal) => {
@@ -64,7 +64,7 @@ vi.mock('@nxtg/faultline/providers/registry.js', async (importOriginal) => {
       control.extractCalls += 1;
       if (control.extractFails) throw new Error('extraction exploded');
       return text.split(/[.!?]+/).map((s) => s.trim()).filter(Boolean)
-        .map((s, i) => ({ id: `c${i + 1}`, text: control.rewriteHours ? s.replace(/hours/g, 'days') : s, type: 'fact' as const, importance: 5 }));
+        .map((s, i) => ({ id: `c${i + 1}`, text: control.dropDeadline ? s.replace(/ within .*/, '') : s, type: 'fact' as const, importance: 5 }));
     },
     verifyClaim: async (claim: Claim): Promise<VerificationResult> => {
       control.verifyCalls += 1;
@@ -115,7 +115,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   control.gate = null;
-  control.rewriteHours = false;
+  control.dropDeadline = false;
   setFullScanLedgerAppendForTests(null);
   setFullScanLedgerTruncateForTests(null);
   await app.close();
@@ -522,7 +522,7 @@ describe('full scan: the estimate reserves nothing, the job reserves its fact cl
   // Ruling Dx3 979a827f (1a) reverses what this test pinned (codex P1 on df6c239): a coverage
   // re-check is never billed, but it is held at admission as if billable and released unbilled.
   it('coverage re-checks are held as if billable: 8 billable claims and 8 re-checks need 16 claims of room, and bill 8', async () => {
-    control.rewriteHours = true;
+    control.dropDeadline = true;
     const text = Array.from({ length: 8 }, (_, i) => `Sentence ${i + 1} allows refunds for all customers within ${i + 1}0 hours.`).join(' ');
     const tight = customer(8);
     const tightEst = (await post('/scan/full/estimate', tight.key, { text, provider: ENGINE_PROVIDER })).json() as { estimateId: string; factClaims: number; units: number };

@@ -677,10 +677,7 @@ async function verifyOneClaim(
   // A citation claim whose sources do not address the work: the search found no
   // record of it. That is the finding for an existence claim, so it carries risk
   // (referenceNotFoundVerdict) instead of reading not checkable.
-  if (claim.citation && isNotCheckable(result)) return referenceNotFoundVerdict(result);
-  // A reference with no title and no DOI: support for "a work by these authors
-  // exists" says nothing about the cited one.
-  return result.status === 'supported' && isUnnamedReference(claim.citation) ? unnamedReferenceVerdict(result) : result;
+  return claim.citation && isNotCheckable(result) ? referenceNotFoundVerdict(result) : result;
 }
 
 async function verifyOneClaimByMode(
@@ -757,7 +754,10 @@ export async function runVerification(
           continue;
         }
       }
-      const checked = firstPersonVerdict(claims[i], abstainWithoutSource(guardVerdict(await verifyOneClaim(claims[i], verifier, flagExhaustedRetries, doi), claims[i].id)));
+      const guarded = firstPersonVerdict(claims[i], abstainWithoutSource(guardVerdict(await verifyOneClaim(claims[i], verifier, flagExhaustedRetries, doi), claims[i].id)));
+      // A reference with no title and no DOI: support for "a work by these authors
+      // exists" says nothing about the cited one.
+      const checked = guarded.status === 'supported' && isUnnamedReference(claims[i].citation) ? unnamedReferenceVerdict(guarded) : guarded;
       // A DOI verdict's sources are registry records, not pages: no passage fetch and no second search runs on it.
       const fromDoi = checked.provenance?.retriever === DOI_RETRIEVER;
       const withSources = options.evidence && !fromDoi ? await attachEvidence(checked, claims[i].text, options.evidence) : checked;

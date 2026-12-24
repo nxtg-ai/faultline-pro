@@ -56,42 +56,55 @@ describe('the year of a citation is a year', () => {
   });
 });
 
-describe('what the model left out is read from the reference as written', () => {
-  const WHOLE = 'The work "Sleep debt and quarterly sales performance" by Hartwell, J. and Osei, P. (2021), DOI 10.5555/fl.2021.99887766 exists as cited.';
-
-  it('the title and the DOI', () => {
-    expect(claimOf({ raw: RAW, authors: AUTHORS, year: '2021IndexError: ' }).text).toBe(WHOLE);
-  });
-
-  it('the authors and the year', () => {
-    expect(claimOf({ raw: RAW, title: 'Sleep debt and quarterly sales performance' }).text).toBe(WHOLE);
-    expect(claimOf({ raw: RAW }).text).toBe(WHOLE);
+describe('what the model leaves out is never guessed from the reference', () => {
+  it('a reference that prints no title gets none: its journal is not its title', () => {
+    for (const raw of [
+      'Abbott, B. P., et al. (2016). Physical Review Letters, 116(6), 061102. https://doi.org/10.1103/PhysRevLett.116.061102',
+      'Abbott, B. P. Phys. Rev. Lett. 2016, 116, 061102. doi:10.1103/PhysRevLett.116.061102',
+    ]) {
+      const claim = claimOf({ raw, title: null, authors: 'Abbott, B. P.', year: '2016' });
+      expect(claim.citation!.title).toBeUndefined();
+      expect(claim.text).toBe('A work by Abbott, B. P. (2016), DOI 10.1103/physrevlett.116.061102 exists as cited.');
+    }
   });
 
   it.each([
-    ['1. Hartwell J, Osei P. Sleep debt and quarterly sales performance. J Appl Focus. 2021;12(3):44-59.', 'Hartwell J, Osei P.', 'Sleep debt and quarterly sales performance'],
-    ['LeCun, Yann, et al. "Deep Learning." Nature, vol. 521, no. 7553, 2015, pp. 436-444.', 'LeCun, Yann, et al.', 'Deep Learning'],
-    ['Hartwell, Jane, and Peter Osei. \u201cSleep Debt and Sales.\u201d Journal of Applied Focus, 2021, pp. 44-59.', 'Hartwell, Jane, and Peter Osei', 'Sleep Debt and Sales'],
-  ])('the title in a style that puts the year last: %s', (raw, authors, title) => {
-    expect(claimOf({ raw, authors, year: '2021' }).citation!.title).toBe(title);
+    ['Vaswani et al., 2017', 'Vaswani et al.', 'A work by Vaswani et al. (2017) exists as cited.'],
+    ['LeCun, Bengio and Hinton (2017)', 'LeCun, Bengio and Hinton', 'A work by LeCun, Bengio and Hinton (2017) exists as cited.'],
+    ['Marlowe v. Trident Coastal Airways', 'Marlowe v. Trident Coastal Airways', 'The work "Marlowe v. Trident Coastal Airways" (2017) exists as cited.'],
+    ['Obama', 'Barack Obama', 'The work "Obama" by Barack Obama (2017) exists as cited.'],
+    ['1984', 'Orwell, G.', 'The work "1984" by Orwell, G. (2017) exists as cited.'],
+  ])('a title that only repeats the authors is no title: %s by %s', (title, authors, text) => {
+    expect(claimOf({ title, authors, year: '2017' }).text).toBe(text);
   });
 
-  it('a field the model gave is kept', () => {
-    expect(claimOf({ raw: RAW, title: 'Sleep debt', authors: 'Hartwell, J.', year: '2020' }).citation)
-      .toMatchObject({ title: 'Sleep debt', authors: 'Hartwell, J.', year: '2020' });
+  it('authors are not made from a title', () => {
+    expect(claimOf({ raw: 'Interpersonal skills. (2019). Harbour Press.', title: 'Interpersonal skills', year: '2019' }).citation!.authors).toBeUndefined();
   });
 
-  it('a sentence that names a study is not read as its title', () => {
-    for (const raw of ['Okafor et al. found in 2019 that sales rose. Prices fell.', 'Okafor, who wrote in 2019 on sales. Prices fell.', 'Okafor. Sales rose. Prices fell.', 'Okafor (2019) found that sales rose by four percent. Prices fell.', 'Okafor (2019), sales rose by four percent.', '(Okafor, 2019)']) {
-      expect(claimOf({ raw, authors: raw.includes('et al.') ? 'Okafor et al.' : 'Okafor', year: '2019' }).citation!.title, raw).toBeUndefined();
-    }
+  it('a DOI written in the reference is used, as before', () => {
+    expect(claimOf({ raw: RAW, title: 'Sleep debt and quarterly sales performance', authors: AUTHORS, year: '2021IndexError: ' }).text)
+      .toBe('The work "Sleep debt and quarterly sales performance" by Hartwell, J. and Osei, P. (2021), DOI 10.5555/fl.2021.99887766 exists as cited.');
+  });
+});
+
+describe('a reference whose date is no year stays a reference', () => {
+  it.each(['n.d.', 'in press', 'forthcoming'])('%j', (year) => {
+    expect(claimOf({ authors: 'World Health Organization', year }).text).toBe('A work by World Health Organization exists as cited.');
+    expect(claimOf({ authors: 'Roe, J.', year, doi: '10.1038/nature14539' }).citation).toEqual({ authors: 'Roe, J.', doi: '10.1038/nature14539' });
+  });
+
+  it('a name with no date, title or DOI is still no reference', () => {
+    expect(claimOf({ authors: 'Roe, J.' }).citation).toBeUndefined();
   });
 });
 
 describe('a reference entry read by code', () => {
+  const WHOLE = 'The work "Sleep debt and quarterly sales performance" by Hartwell, J. and Osei, P. (2021), DOI 10.5555/fl.2021.99887766 exists as cited.';
+
   it('a sentence before a reference is never read as its author (own trial, 2026-12-24)', () => {
-    const claims = completeReferences(`Poor sleep cuts sales. ${RAW}`, [claimOf({ raw: RAW, authors: AUTHORS, year: '2021String' })]);
-    expect(claims.map((c) => c.text)).toEqual([claimOf({ raw: RAW }).text]);
+    const claims = completeReferences(`Poor sleep cuts sales. ${RAW}`, [claimOf({ raw: RAW, title: 'Sleep debt and quarterly sales performance', authors: AUTHORS, year: '2021String' })]);
+    expect(claims.map((c) => c.text)).toEqual([WHOLE]);
     expect(completeReferences(`Poor sleep cuts sales. ${RAW}`, [])).toEqual([]);
   });
 
@@ -101,7 +114,20 @@ describe('a reference entry read by code', () => {
     expect(added).toMatchObject({ coverageRecheck: true, citation: { doi: '10.5555/fl.2021.99887766' } });
     const [given] = completeReferences(text, [claimOf({ authors: AUTHORS, year: '2021' })]);
     expect(given!.citation!.doi).toBe('10.5555/fl.2021.99887766');
-    expect(given!.text).toBe(claimOf({ raw: RAW }).text);
+    expect(given!.text).toBe(WHOLE);
+  });
+
+  it.each([
+    'Abbott, B. P., et al. (2016). Physical Review Letters, 116(6), 061102. https://doi.org/10.1103/PhysRevLett.116.061102',
+    'Abbott, B. P., et al. (2016). Phys. Rev. Lett. 116, 061102.',
+    'Abbott, B. P., et al. (2016). Rev. Mod. Phys. 88, 1.',
+    'Abbott, B. P., et al. (2016). Nature. 521, 436.',
+    'Abbott, B. P., et al. (2016). New England Journal of Medicine 380:12. Boston.',
+    'Abbott, B. P., et al. (2016). Physical Review Letters. https://doi.org/10.1103/PhysRevLett.116.061102',
+  ])('an entry that prints no title is given none: %s', (entry) => {
+    const [claim] = completeReferences(`References\n\n${entry}`, []);
+    expect(claim!.citation!.title).toBeUndefined();
+    expect(claim!.text).toMatch(/^A work by Abbott, B\. P\., et al\. \(2016\)/);
   });
 
   it('a line that holds two references gives neither the DOI of the other', () => {
@@ -159,6 +185,18 @@ describe('a reference with no title and no DOI', () => {
     expect((abstainScanWithoutSource(result) as typeof result).verifications.c2).toEqual(v);
   });
 
+  it('undated, it is not supported either', async () => {
+    sdk.extraction = extracted({ ...UNNAMED, year: 'n.d.' });
+    // The input gives no title, year or DOI for it, so it is no citation here; its sentence is checked as written.
+    expect((await run()).verifications.c2).toBeUndefined();
+  });
+
+  it('a supported reply with no usable source keeps its own reason', async () => {
+    sdk.extraction = extracted(UNNAMED);
+    mockFetch.mockImplementation(async () => new Response(JSON.stringify({ search_id: 's', results: [{ url: 'javascript:x', title: 't', excerpts: ['e'] }] }), { status: 200 }));
+    expect((await run()).verifications.c2!.notCheckable).toBeUndefined();
+  });
+
   it('still reads reference not found when the search finds nothing by those authors', async () => {
     sdk.extraction = extracted(UNNAMED);
     sdk.addressed = false;
@@ -172,11 +210,13 @@ describe('a reference with no title and no DOI', () => {
     }
   });
 
-  it('the model is asked for the reference as written before any of its fields', async () => {
+  it('the model is asked for the reference as written first, and must give its title or null', async () => {
     sdk.extraction = extracted(UNNAMED);
     await run();
     const citation = sdk.configs.map((c) => c?.responseSchema?.items?.properties?.citation).find(Boolean);
     expect(citation.propertyOrdering[0]).toBe('raw');
+    expect(citation.required).toEqual(['raw', 'title']);
+    expect(citation.properties.title.nullable).toBe(true);
     expect([...citation.propertyOrdering].sort()).toEqual(Object.keys(citation.properties).sort());
   });
 });
