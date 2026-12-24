@@ -29,25 +29,23 @@ vi.mock('@google/genai', () => ({
         const claim = sdk.claims.find((c) => prompt.includes(`Claim: "${c.text}"`));
         if (!claim) return { text: JSON.stringify(sdk.claims), candidates: [{ finishReason: 'STOP' }] };
         const text = sdk.replies[claim.text];
-        if ((params.config?.tools ?? []).some((t: Record<string, unknown>) => 'googleSearch' in t)) {
-          return {
-            text, modelVersion: 'gemini-2.5-flash',
-            candidates: [{
-              finishReason: 'STOP',
-              groundingMetadata: {
-                groundingChunks: [{ web: { title: 'Unrelated', uri: 'https://g.example/other' } }],
-                searchEntryPoint: { renderedContent: '<div>chip</div>' },
-                webSearchQueries: ['q'],
-              },
-            }],
-          };
-        }
-        return { text, candidates: [{ finishReason: 'STOP' }] };
+        return searchThenJudge({
+          text, modelVersion: 'gemini-2.5-flash',
+          candidates: [{
+            finishReason: 'STOP',
+            groundingMetadata: {
+              groundingChunks: [{ web: { title: 'Unrelated', uri: 'https://g.example/other' } }],
+              searchEntryPoint: { renderedContent: '<div>chip</div>' },
+              webSearchQueries: ['q'],
+            },
+          }],
+        })(params);
       },
     };
   },
 }));
 
+import { searchThenJudge } from './gemini-search-judge';
 import { scan } from '../cli/scan';
 import { toClaimVerdict } from '../cli/verdict';
 import {

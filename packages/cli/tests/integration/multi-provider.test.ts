@@ -18,6 +18,7 @@ vi.mock('@google/genai', () => ({
 const mockFetch = vi.fn();
 vi.stubGlobal('fetch', mockFetch);
 
+import { ONE_SOURCE, queueVerify } from '../gemini-search-judge';
 import { createGeminiProvider } from '../../providers/gemini_provider';
 import { createClaudeProvider } from '../../providers/claude_provider';
 import { createOpenAIProvider } from '../../providers/openai_provider';
@@ -51,6 +52,9 @@ const SAMPLE_CLAIMS: Claim[] = [
 describe('Integration: Multi-Provider', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    // Clearing keeps queued replies: one a test never used would answer the next test.
+    mockGenerateContent.mockReset();
+    mockFetch.mockReset();
   });
 
   it('Gemini, Claude, and OpenAI should all extract claims with valid shapes', async () => {
@@ -89,12 +93,14 @@ describe('Integration: Multi-Provider', () => {
     const claim: Claim = { id: 'c1', text: 'Earth is round.', type: 'fact', importance: 5 };
 
     // Gemini verification
-    mockGenerateContent.mockResolvedValueOnce({
+    queueVerify(mockGenerateContent, {
       text: JSON.stringify({ status: 'supported', explanation: 'Confirmed.' }),
-      candidates: [{ groundingMetadata: { groundingChunks: [] } }],
+      candidates: ONE_SOURCE,
     });
     const gemini = createGeminiProvider('gemini-key');
     const geminiResult = await gemini.verifyClaim(claim);
+    expect(geminiResult).toMatchObject({ status: 'supported', explanation: 'Confirmed.' });
+    expect(geminiResult.sources).toHaveLength(1);
 
     // Claude verification
     mockFetch.mockResolvedValueOnce(

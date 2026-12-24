@@ -25,16 +25,17 @@ vi.mock('@google/genai', () => ({
         sdk.requests.push(req);
         const err = sdk.throwOn[req.model];
         if (err) throw err;
-        return {
+        return searchThenJudge({
           text: sdk.text,
           usageMetadata: {},
           candidates: [{ finishReason: 'STOP', groundingMetadata: { groundingChunks: [{ web: { title: 'Source', uri: 'https://example.org/a' } }] } }],
-        };
+        })(req);
       },
     };
   },
 }));
 
+import { requestKind, searchThenJudge } from './gemini-search-judge';
 import { readVerdictReply, SOURCES_ADDRESS_KEY } from '../providers/verdict-reply';
 import { verifyClaimGrounded, verifyClaim } from '../services/geminiService';
 import { createOpenAIProvider } from '../providers/openai_provider';
@@ -134,13 +135,17 @@ describe('Gemini google-grounded judge (verifyClaim): the array reply is a verdi
     expect(r.sources).toHaveLength(1);
   });
 
-  it('sends no response schema or JSON mode: the call carries the googleSearch tool', async () => {
+  it('the search carries the googleSearch tool and no response schema or JSON mode; the judge carries both and no tool', async () => {
     sdk.text = ARRAY_REPLY_WITH_KEY;
     await verifyClaim(CLAIM, 'k');
-    const config = sdk.requests[0].config ?? {};
-    expect(config.tools).toEqual([{ googleSearch: {} }]);
-    expect(config.responseSchema).toBeUndefined();
-    expect(config.responseMimeType).toBeUndefined();
+    expect(sdk.requests.map((r) => requestKind(r))).toEqual(['search', 'judge']);
+    const [search, judge] = sdk.requests.map((r) => r.config ?? {});
+    expect(search.tools).toEqual([{ googleSearch: {} }]);
+    expect(search.responseSchema).toBeUndefined();
+    expect(search.responseMimeType).toBeUndefined();
+    expect(judge.tools).toBeUndefined();
+    expect(judge.responseMimeType).toBe('application/json');
+    expect(judge.responseSchema.type).toBe('OBJECT');
   });
 });
 
