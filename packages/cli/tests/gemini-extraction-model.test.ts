@@ -1,6 +1,7 @@
 // Validates: GoPMO 1.18.11.7.127 (ruling on the judge model A/B: extraction can run on a
 // different Gemini model from the judge). The SDK is mocked at the module boundary.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { requestKind, searchThenJudge } from './gemini-search-judge.js';
 
 const sdk = vi.hoisted(() => ({ calls: [] as Array<{ model: string }>, queries: undefined as string[] | undefined }));
 
@@ -9,14 +10,15 @@ vi.mock('@google/genai', () => ({
     models = {
       generateContent: async (req: { model: string }) => {
         sdk.calls.push({ model: req.model });
-        const isExtraction = sdk.calls.length === 1;
-        return {
-          text: isExtraction
-            ? JSON.stringify([{ id: 'c1', text: 'The Eiffel Tower is in Paris.', type: 'fact', importance: 3 }])
-            : JSON.stringify({ status: 'supported', explanation: 'e' }),
-          usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 },
+        const usageMetadata = { promptTokenCount: 10, candidatesTokenCount: 5 };
+        if (requestKind(req) === 'extract') {
+          return { text: JSON.stringify([{ id: 'c1', text: 'The Eiffel Tower is in Paris.', type: 'fact', importance: 3 }]), usageMetadata };
+        }
+        return searchThenJudge({
+          text: JSON.stringify({ status: 'supported', explanation: 'e' }),
+          usageMetadata,
           candidates: [{ groundingMetadata: { groundingChunks: [{ web: { title: 't', uri: 'https://example.org/a' } }], ...(sdk.queries ? { webSearchQueries: sdk.queries } : {}) } }],
-        };
+        })(req);
       },
     };
   },
@@ -62,7 +64,7 @@ describe('the Gemini extraction model setting', () => {
     expect(service.GEMINI_EXTRACTION_MODEL).toBe('gemini-3.5-flash-lite');
   });
 
-  it('set: extraction calls and records the extraction model; the judge keeps FAULTLINE_GEMINI_MODEL', async () => {
+  it('set: extraction calls and records the extraction model; the search and the judge keep FAULTLINE_GEMINI_MODEL', async () => {
     process.env.FAULTLINE_GEMINI_MODEL = 'gemini-3.1-pro-preview';
     process.env.FAULTLINE_GEMINI_EXTRACTION_MODEL = ' gemini-3.5-flash-lite ';
     const { service, sink } = await load();
@@ -72,22 +74,24 @@ describe('the Gemini extraction model setting', () => {
       return { claims, verdict };
     });
     expect(result.claims.length).toBeGreaterThan(0);
-    expect(sdk.calls.map((c) => c.model)).toEqual(['gemini-3.5-flash-lite', 'gemini-3.1-pro-preview']);
+    expect(result.verdict.status).toBe('supported');
+    expect(sdk.calls.map((c) => c.model)).toEqual(['gemini-3.5-flash-lite', 'gemini-3.1-pro-preview', 'gemini-3.1-pro-preview']);
     expect(legs.map((l) => [l.callType, l.model])).toEqual([
       ['extraction', 'gemini-3.5-flash-lite'],
+      ['grounded-retrieve:gemini', 'gemini-3.1-pro-preview'],
       ['grounded-verify:gemini', 'gemini-3.1-pro-preview'],
     ]);
   });
 
-  it('a grounded Gemini leg records how many search queries it ran', async () => {
+  it('the search leg records how many search queries it ran; the judge leg ran none', async () => {
     process.env.FAULTLINE_GEMINI_MODEL = 'gemini-3.1-pro-preview';
     const { service, sink } = await load();
-    sdk.calls.push({ model: 'skip-extraction-branch' });
     sdk.queries = ['eiffel tower location', 'eiffel tower paris'];
     const { legs } = await sink.captureUsage(() => service.verifyClaim({ id: 'c1', text: 'The Eiffel Tower is in Paris.', type: 'fact', importance: 3 }, 'key'));
-    expect(legs).toHaveLength(1);
-    expect(legs[0].isGrounding).toBe(true);
-    expect(legs[0].searchQueries).toBe(2);
+    expect(legs.map((l) => [l.callType, l.isGrounding, l.searchQueries])).toEqual([
+      ['grounded-retrieve:gemini', true, 2],
+      ['grounded-verify:gemini', false, undefined],
+    ]);
   });
 
   it('a blank extraction setting falls back to FAULTLINE_GEMINI_MODEL', async () => {

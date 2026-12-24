@@ -1,0 +1,184 @@
+// Validates: GoPMO 1.18.11.36 (a check on the caller's own Gemini key searches first, then judges)
+/**
+ * verifyClaim with a Gemini key alone is two requests: a Google search that
+ * only reports findings, then a judge with no search tool. Asked to do both at
+ * once, the model often skipped the search. Each test sets what the first
+ * search, the second search and the judge reply; the SDK is mocked at the
+ * module boundary.
+ */
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { requestKind, type GeminiRequest } from './gemini-search-judge.js';
+import type { Claim } from '../types.js';
+
+type Reply = Record<string, unknown> | Error;
+const sdk = vi.hoisted(() => ({ requests: [] as unknown[], searches: [] as unknown[], judge: {} as unknown }));
+vi.mock('@google/genai', () => ({
+  GoogleGenAI: class {
+    models = {
+      generateContent: async (req: GeminiRequest) => {
+        sdk.requests.push(req);
+        const reply = (requestKind(req) === 'search' ? sdk.searches.shift() : sdk.judge) as Reply | undefined;
+        if (reply === undefined) throw new Error('unexpected request');
+        if (reply instanceof Error) throw reply;
+        return reply;
+      },
+    };
+  },
+}));
+
+import { verifyClaim } from '../services/geminiService.js';
+import { captureUsage } from '../lib/usage-sink.js';
+import { NO_SOURCE_EXPLANATION, isBillableVerdict } from '../lib/verdict-guard.js';
+
+const CLAIM: Claim = { id: 'c1', text: 'Northwind opened its Harbour office in 2019.', type: 'fact', importance: 4 };
+const FOUND = 'northwind.example: the Harbour office opened on 4 March 2019.';
+const PAGE = { title: 'Northwind', uri: 'https://northwind.example/harbour' };
+
+/** A search reply. Each reply has its own token counts, so a cost recorded for the wrong request shows. */
+const search = (text: string, pages: unknown[], tokens: number, queries: string[] = [], finishReason = 'STOP') => ({
+  text,
+  usageMetadata: { promptTokenCount: tokens, candidatesTokenCount: tokens + 1 },
+  candidates: [{
+    finishReason,
+    groundingMetadata: {
+      groundingChunks: pages.map((web) => ({ web })), webSearchQueries: queries,
+      searchEntryPoint: { renderedContent: `<div>${queries.join(',')}</div>` },
+    },
+  }],
+});
+const judge = (text: string, finishReason = 'STOP') => ({
+  text, usageMetadata: { promptTokenCount: 700, candidatesTokenCount: 70 }, candidates: [{ finishReason }],
+});
+const SUPPORTED = '{"status":"supported","sourcesAddressClaim":true,"explanation":"Opened in March 2019."}';
+
+const requests = () => sdk.requests as Array<GeminiRequest & { contents: string }>;
+const kinds = () => requests().map(requestKind);
+const run = () => captureUsage(() => verifyClaim(CLAIM, 'key'));
+const legsOf = (legs: Awaited<ReturnType<typeof run>>['legs']) =>
+  legs.map((l) => [l.callType, l.isGrounding, l.inputTokens, l.outputTokens, l.searchQueries]);
+
+beforeEach(() => {
+  sdk.requests = [];
+  sdk.searches = [];
+  sdk.judge = judge(SUPPORTED);
+  vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+});
+afterEach(() => { vi.restoreAllMocks(); });
+
+describe('the search', () => {
+  it('a first search with a source is the only one', async () => {
+    sdk.searches = [search(FOUND, [PAGE], 100), search('unused', [PAGE], 200)];
+    const { result } = await run();
+    expect(kinds()).toEqual(['search', 'judge']);
+    expect(result).toMatchObject({ status: 'supported', explanation: 'Opened in March 2019.', sources: [PAGE] });
+    expect(isBillableVerdict(result)).toBe(true);
+  });
+
+  it('asks only for findings: the claim is in it, no verdict is asked for', async () => {
+    sdk.searches = [search(FOUND, [PAGE], 100)];
+    await run();
+    const [first] = requests();
+    expect(first.contents).toContain(CLAIM.text);
+    expect(first.contents).not.toMatch(/supported|contradicted|JSON/);
+    expect(first.config!.responseSchema).toBeUndefined();
+  });
+
+  it.each([
+    ['no page', []],
+    ['only pages without an address', [{ title: 'No address' }, { title: 'Empty', uri: '' }]],
+  ])('a first search with %s is asked again in other words, and the second one is used', async (_name, pages) => {
+    sdk.searches = [search('from memory', pages, 100, ['first query']), search(FOUND, [PAGE], 200, ['second query'])];
+    const { result } = await run();
+    expect(kinds()).toEqual(['search', 'search', 'judge']);
+    const [first, second, judged] = requests();
+    expect(second.contents).not.toBe(first.contents);
+    expect(second.contents).toContain(CLAIM.text);
+    expect(judged.contents).toContain(FOUND);
+    expect(judged.contents).not.toContain('from memory');
+    expect(result.status).toBe('supported');
+    expect(result.sources).toEqual([PAGE]);
+    expect(result.webSearchQueries).toEqual(['second query']);
+    expect(result.searchEntryPoint).toEqual({ renderedContent: '<div>second query</div>' });
+  });
+
+  it('no source after both: no judge request, and the claim is unverified, not billed', async () => {
+    sdk.searches = [search('from memory', [], 100), search('from memory', [], 200)];
+    const { result } = await run();
+    expect(kinds()).toEqual(['search', 'search']);
+    expect(result).toMatchObject({ status: 'unverified', noSourceAbstain: true, explanation: NO_SOURCE_EXPLANATION, sources: [] });
+    expect(result.apiError).toBeUndefined();
+    expect(isBillableVerdict(result)).toBe(false);
+  });
+
+  it.each([
+    ['first', [search(FOUND, [PAGE], 100, [], 'MAX_TOKENS')], ['search']],
+    ['second', [search('', [], 100), search('', [], 200, [], 'MAX_TOKENS')], ['search', 'search']],
+  ])('a %s search cut at its ceiling reads as truncated, not as nothing found', async (_name, searches, sent) => {
+    sdk.searches = searches;
+    const { result, legs } = await run();
+    expect(kinds()).toEqual(sent);
+    expect(result).toMatchObject({ status: 'unverified', apiError: true, apiErrorReason: 'output_truncated', sources: [] });
+    expect('noSourceAbstain' in result).toBe(false);
+    // The cut search still cost money.
+    expect(legs).toHaveLength(sent.length);
+  });
+});
+
+describe('the judge', () => {
+  it('has no search tool, is held to one JSON object, and holds the claim and the findings', async () => {
+    sdk.searches = [search(FOUND, [PAGE], 100)];
+    await run();
+    const judged = requests()[1];
+    expect(judged.config!.tools).toBeUndefined();
+    expect(judged.config!.responseMimeType).toBe('application/json');
+    expect(judged.config!.responseSchema.type).toBe('OBJECT');
+    expect(judged.config!.responseSchema.required).toContain('status');
+    expect(judged.contents).toContain(`Claim: "${CLAIM.text}"`);
+    expect(judged.contents).toContain(FOUND);
+    expect(judged.contents).toContain('ONLY the search findings');
+  });
+
+  it.each([
+    ['cut at its ceiling', judge(SUPPORTED, 'MAX_TOKENS'), 'output_truncated'],
+    ['unreadable', judge('It looks right to me.'), 'provider_unparseable'],
+  ])('a judge reply that is %s is not a verdict, and carries no source', async (_name, reply, reason) => {
+    sdk.searches = [search(FOUND, [PAGE], 100, ['q'])];
+    sdk.judge = reply;
+    const { result, legs } = await run();
+    expect(result).toMatchObject({ status: 'unverified', apiError: true, apiErrorReason: reason, sources: [] });
+    expect('searchEntryPoint' in result).toBe(false);
+    expect(legs).toHaveLength(2);
+  });
+
+  it('a judge request that fails is not checked; the search that ran is still recorded', async () => {
+    sdk.searches = [search(FOUND, [PAGE], 100)];
+    sdk.judge = new Error('503 overloaded');
+    const { result, legs } = await run();
+    expect(kinds()).toEqual(['search', 'judge']);
+    expect(result).toMatchObject({ status: 'unverified', apiError: true, sources: [] });
+    expect(result.provenance).toBeUndefined();
+    expect(legs.map((l) => l.callType)).toEqual(['grounded-retrieve:gemini']);
+  });
+});
+
+describe('what each request costs', () => {
+  it('each search and the judge are recorded under their own name, with their own tokens and queries', async () => {
+    sdk.searches = [search('', [], 100, ['a']), search(FOUND, [PAGE], 200, ['b', 'c'])];
+    const { legs } = await run();
+    expect(legsOf(legs)).toEqual([
+      ['grounded-retrieve:gemini', true, 100, 101, 1],
+      ['grounded-retrieve:gemini', true, 200, 201, 2],
+      ['grounded-verify:gemini', false, 700, 70, undefined],
+    ]);
+  });
+
+  it('two searches that found nothing are both recorded, and no judge is', async () => {
+    sdk.searches = [search('', [], 100, ['a']), search('', [], 200)];
+    const { legs } = await run();
+    expect(legsOf(legs)).toEqual([
+      ['grounded-retrieve:gemini', true, 100, 101, 1],
+      ['grounded-retrieve:gemini', true, 200, 201, 0],
+    ]);
+  });
+});
