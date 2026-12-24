@@ -19,7 +19,8 @@ import type { GroundingMode } from './grounding.js';
 import { consensusVerify, type NamedProvider } from '../consensus/consensus_engine.js';
 import { classifyApiError } from '../providers/extraction-error.js';
 import { OUT_OF_CREDITS_VERIFY_MESSAGE } from '../services/verify-error.js';
-import { abstainWithoutSource, guardVerdict, isNotCheckable, referenceNotFoundVerdict } from '../lib/verdict-guard.js';
+import { abstainWithoutSource, guardVerdict, isNotCheckable, referenceNotFoundVerdict, unnamedReferenceVerdict } from '../lib/verdict-guard.js';
+import { isUnnamedReference } from '../lib/citation.js';
 import { attachEvidence, type EvidenceOptions } from '../evidence/passage.js';
 import { attachIndependentEvidence, type IndependentEvidenceOptions } from '../evidence/independent.js';
 import { checkCitationDoi, DOI_RETRIEVER, resolveDoiCheck, type DoiCheckOptions } from '../evidence/doi.js';
@@ -641,7 +642,10 @@ async function verifyOneClaim(
   // A citation claim whose sources do not address the work: the search found no
   // record of it. That is the finding for an existence claim, so it carries risk
   // (referenceNotFoundVerdict) instead of reading not checkable.
-  return claim.citation && isNotCheckable(result) ? referenceNotFoundVerdict(result) : result;
+  if (claim.citation && isNotCheckable(result)) return referenceNotFoundVerdict(result);
+  // A reference with no title and no DOI: support for "a work by these authors
+  // exists" says nothing about the cited one.
+  return result.status === 'supported' && isUnnamedReference(claim.citation) ? unnamedReferenceVerdict(result) : result;
 }
 
 async function verifyOneClaimByMode(
