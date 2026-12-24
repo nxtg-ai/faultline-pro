@@ -397,13 +397,14 @@ export const GEMINI_ABOUT_SPEAKER_SCHEMA = {
  * which has 40 staff", so the judge is asked, and only a clear 'other' lets the verdict stand.
  */
 export function aboutSpeakerPrompt(claim: Pick<Claim, 'text' | 'sourceSentences'>, explanation: string): string {
-  const sentence = claim.sourceSentences?.[0]?.sentence;
+  // Every matching sentence in the first person: two that open alike both match, and one of them may be about somebody else.
+  const sentences = (claim.sourceSentences ?? []).map((s) => s.sentence).filter((s) => s !== claim.text && (hasFirstPersonWord(s) || hasSpeakerReferent(s)));
   return `A sentence is written in the first person by an unknown speaker. A fact checker called the claim taken from it contradicted. Whom is the contradicted part about?
 
-${sentence && sentence !== claim.text ? `Sentence: ${JSON.stringify(sentence)}\n` : ''}Claim: ${JSON.stringify(claim.text)}
+${sentences.map((s) => `Sentence it was taken from: ${JSON.stringify(s)}\n`).join('')}Claim: ${JSON.stringify(claim.text)}
 Why it was called contradicted: ${JSON.stringify(explanation)}
-
-Answer with JSON: "wrongPart" (the part of the claim that is contradicted, in the claim's own words) and "about":
+${sentences.length > 0 ? 'The claim was shortened and may leave out whose figure or fact it is. Go by the sentence.\n' : ''}
+Answer with JSON: "wrongPart" (the contradicted part, in the words of ${sentences.length > 0 ? 'the sentence, with everything it says about whose it is' : 'the claim'}) and "about":
 "speaker": it says something about the speaker, or about anything the speaker is, has, makes, runs, bought, decided, measured or did: their company, team, product, office, customers, prices, results. Also when that thing has a name, and also what a public thing did for them ("the new version cut build times by a third").
 "other": it is a general fact about a public thing that is not the speaker's, and it would be just as wrong if anybody else had written it.
 "cannot tell": it could be either.`;

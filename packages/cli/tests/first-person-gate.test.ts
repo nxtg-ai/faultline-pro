@@ -470,9 +470,14 @@ describe('a contradicted first-person claim: is the wrong part about the speaker
   it('the prompt holds the whole sentence when the claim is a reworded part of it, and only three answers count', async () => {
     const { ABOUT_SPEAKER_ANSWERS, aboutSpeakerOf, aboutSpeakerPrompt } = await import('../lib/claim-context');
     const p = aboutSpeakerPrompt({ text: 'Python 3.13 removed the lock.', sourceSentences: [{ sentence: S, neighbours: [] }] }, 'The lock stays by default.');
-    expect(p).toContain(`Sentence: ${JSON.stringify(S)}`);
+    expect(p).toContain(`Sentence it was taken from: ${JSON.stringify(S)}`);
+    // Two sentences that open alike both match: the one about somebody else is not shown as the speaker's.
+    const [industry, ours] = ['In the first half of 2025, average build times in the industry fell by 5%.', 'In the first half of 2025, average build times at our company fell by 40%.'];
+    const twin = aboutSpeakerPrompt({ text: 'In the first half of 2025, average build times fell by 40%.', sourceSentences: [{ sentence: industry!, neighbours: [] }, { sentence: ours!, neighbours: [] }] }, 'They fell by 5%.');
+    expect(twin).toContain(ours);
+    expect(twin).not.toContain(industry);
     expect(p).toContain('Claim: "Python 3.13 removed the lock."');
-    expect(aboutSpeakerPrompt({ text: S }, 'x')).not.toContain('Sentence:');
+    expect(aboutSpeakerPrompt({ text: S }, 'x')).not.toContain('Sentence it was taken from');
     for (const a of ABOUT_SPEAKER_ANSWERS) expect(aboutSpeakerOf({ wrongPart: 'x', about: a })).toBe(a);
     for (const r of [{ about: 'nobody' }, {}, null, 'other', []]) expect(aboutSpeakerOf(r)).toBeUndefined();
   });
