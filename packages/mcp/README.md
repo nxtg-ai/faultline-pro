@@ -80,7 +80,7 @@ With no provider key and no `FAULTLINE_API_KEY`, and no provider named, `verify_
 
 - `degraded` — one or more claims could not be checked. **Not a clean bill of health.**
 - `risk_score` — 0-100, or **`null`** when not a single claim got a real verdict. A scan that checked nothing has no risk reading.
-- `grounded` — whether a web search really ran for at least one checked claim.
+- `grounded` — whether a web search came back for at least one checked claim (a page, or its queries).
 - `unsourced_count` — real verdicts carrying no source URL.
 - `audit_ref` / `audit_path` — pointer to the persisted evidence record. Omitted rather than faked when nothing was written.
 

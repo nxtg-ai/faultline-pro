@@ -246,7 +246,7 @@ describe('grounding — verdicts without evidence must not read as evidence', ()
   it('Gemini that answered without searching is not grounded, and the summary says so', async () => {
     const out = await scanWith({});
     expect(out.grounded).toBe(false);
-    expect(out.summary).toMatch(/NOT GROUNDED: no web search ran/);
+    expect(out.summary).toMatch(/NOT GROUNDED: no page and no search came back/);
     expect(out.summary).not.toMatch(/Set GEMINI_API_KEY/);
   });
 

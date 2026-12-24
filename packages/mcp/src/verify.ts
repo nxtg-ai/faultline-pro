@@ -81,7 +81,7 @@ export interface VerifyClaimsOutput {
   overall_risk: string;
   provider: string;
   /**
-   * True when a web search really ran for at least one checked claim. False when
+   * True when a web search came back for at least one checked claim (a page, or its queries). False when
    * the provider judged from its own knowledge, and also when a provider that can
    * search did not: usable as a signal, not as evidence.
    */
@@ -150,7 +150,7 @@ function buildSummary(o: Omit<VerifyClaimsOutput, 'summary'>, synthetic = false)
   } else if (!o.grounded && o.unchecked_count >= o.claims_total) {
     // No claim was checked: nothing to warn of, or the line above already says what failed.
   } else if (!o.grounded && isGrounded(o.provider)) {
-    out += ' · NOT GROUNDED: no web search ran for these claims, so nothing here rests on evidence. Run it again, or set FAULTLINE_API_KEY.';
+    out += ' · NOT GROUNDED: no page and no search came back for these claims, so nothing here can be looked up. Run it again, or set FAULTLINE_API_KEY.';
   } else if (!o.grounded) {
     out +=
       ` · NOT GROUNDED: provider "${o.provider}" judged from model knowledge without retrieving` +

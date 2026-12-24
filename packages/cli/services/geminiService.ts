@@ -373,7 +373,7 @@ class SearchRefusedError extends Error {}
 /**
  * The search half of verifyClaim: Google Search through the judge model, asked
  * only to report what it finds. Asked to search and judge in one request, the
- * Gemini 3 models often answered from memory, which gives no source and so no
+ * Gemini 3 models often sent no page back, which gives no source and so no
  * verdict (GoPMO 1.18.11.36). `reply` is the last one; `sources` is empty when a
  * search ran and found none. A reply Google blocked or stopped, or one that lists
  * pages and says nothing about them, is no answer: the second wording is tried, and
@@ -389,7 +389,7 @@ async function searchForClaim(claimText: string, ai: ReturnType<typeof getClient
       contents: ask(claimText),
       config: { ...geminiCeilingConfig('verify'), tools: [{ googleSearch: {} }] },
     }), true).catch((error: unknown) => { if (!isRateLimitError(error)) throw error;
-      console.error(`Google refused the web search of a claim: ${rateLimitQuotaOf(error)}`);
+      process.stderr.write(`Google refused the web search of a claim: ${rateLimitQuotaOf(error)}\n`);
       throw new SearchRefusedError();
     });
     const reply = answered.response;

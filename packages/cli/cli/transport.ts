@@ -197,10 +197,11 @@ export async function runScan(
 const NOT_A_SEARCH: ReadonlySet<string> = new Set(['gemini-grounding', 'doi-resolver']);
 
 /**
- * Whether a web search really ran for `result`: the engine says so for one of its claims
+ * Whether a web search came back for `result`: the engine says so for one of its claims
  * (`searched`), or a claim names a retriever that always searches, or, on a reply from an
- * older hosted API, the pages or queries of a search. A Gemini verdict with none of these
- * was given without searching, whatever the provider could have done.
+ * older hosted API, the pages or queries of a search. Google can search and
+ * not say so (24 test calls on 2026-12-24: right answers, a search reported once), so
+ * false means there is nothing to look up, not that nobody searched.
  */
 export function searchRan(result: Pick<ScanResult, 'verifications'>): boolean {
   return Object.values(result.verifications ?? {}).some((v) => {

@@ -321,7 +321,7 @@ export interface VerificationResult {
    * `sources`: those are what the verdict was grounded on.
    */
   independentEvidence?: IndependentEvidence;
-  /** True when a web search ran for this claim, also when nothing it found could count (an abstained, not-checkable or failed verdict loses its sources and queries). Set by the engine. */
+  /** True when a web search came back for this claim, also when nothing it found could count (an abstained, not-checkable or failed verdict loses its sources and queries). Set by the engine. */
   searched?: true;
   /** The Google Search queries the grounded prompt ran (same source, same rule, also removed on abstain). */
   webSearchQueries?: string[];
