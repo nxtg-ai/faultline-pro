@@ -68,6 +68,16 @@ describe('what the model leaves out is never guessed from the reference', () => 
     }
   });
 
+  it.each([
+    ['Vaswani et al., 2017', 'Vaswani et al.', 'A work by Vaswani et al. (2017) exists as cited.'],
+    ['LeCun, Bengio and Hinton (2017)', 'LeCun, Bengio and Hinton', 'A work by LeCun, Bengio and Hinton (2017) exists as cited.'],
+    ['Marlowe v. Trident Coastal Airways', 'Marlowe v. Trident Coastal Airways', 'The work "Marlowe v. Trident Coastal Airways" (2017) exists as cited.'],
+    ['Obama', 'Barack Obama', 'The work "Obama" by Barack Obama (2017) exists as cited.'],
+    ['1984', 'Orwell, G.', 'The work "1984" by Orwell, G. (2017) exists as cited.'],
+  ])('a title that only repeats the authors is no title: %s by %s', (title, authors, text) => {
+    expect(claimOf({ title, authors, year: '2017' }).text).toBe(text);
+  });
+
   it('authors are not made from a title', () => {
     expect(claimOf({ raw: 'Interpersonal skills. (2019). Harbour Press.', title: 'Interpersonal skills', year: '2019' }).citation!.authors).toBeUndefined();
   });

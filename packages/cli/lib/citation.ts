@@ -29,7 +29,7 @@ export const CITATION_EXTRACTION_RULE = `CITATIONS RULE: A bibliography or refer
  * on inside `year` ("2021IndexError: ...") in 36 of 60 replies and left out the
  * fields after it (the DOI in 27); with it first, in 0 of 60. `title` must be given,
  * null when the reference prints none: left optional, 14 of 60 printed titles were
- * left out; required, 0 of 90, and none was made up for 50 references without one
+ * left out; required, 0 of 90 (repeatsAuthors holds the one thing it made up)
  * (2026-12-24, gemini-3.5-flash-lite, GoPMO 1.18.11.7.169).
  */
 export const GEMINI_CITATION_SCHEMA = {
@@ -146,6 +146,21 @@ function yearOf(value: unknown): string | undefined {
   return m !== null && m.index <= YEAR_WITHIN_CHARS ? m[0] : undefined;
 }
 
+/** The words of a names-and-year string, without the year, "et al.", "and" and punctuation. */
+function nameWordsOf(value: string | undefined): string {
+  return (value ?? '').toLowerCase().replace(/\b(?:et al|and|\d{4}[a-z]?|n\.?d)\b/g, ' ').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
+
+/**
+ * True when `title` only repeats the authors, with or without the year: asked for a
+ * title, the model gave "Vaswani et al., 2017" for that in-text citation in 2 of 16
+ * replies (2026-12-24). No work is called that, so a true citation would read false.
+ */
+function repeatsAuthors(title: string | undefined, authors: string | undefined): boolean {
+  const names = nameWordsOf(authors);
+  return names !== '' && nameWordsOf(title) === names;
+}
+
 /**
  * The citation object a model returned, reduced to known string fields of
  * bounded length, or undefined when it names neither a title nor authors with a
@@ -165,6 +180,11 @@ export function sanitizeCitation(value: unknown): CitationRef | undefined {
     doi: normalizeDoi(v.doi) ?? (raw ? findDoiInText(raw) : null) ?? undefined,
     raw,
   };
+  if (repeatsAuthors(citation.title, citation.authors)) {
+    // A court case has no authors; anywhere else the names are not a title.
+    if (/\sv(?:s)?\.?\s/.test(citation.title!)) delete citation.authors;
+    else delete citation.title;
+  }
   const dated = cleanField(v.year, 1) !== undefined;
   if (!citation.title && !(citation.authors && (dated || citation.doi))) return undefined;
   for (const key of Object.keys(citation) as Array<keyof CitationRef>) {
