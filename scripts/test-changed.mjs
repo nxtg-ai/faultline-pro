@@ -25,6 +25,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 
+// Git starts a hook with its own folder in GIT_DIR and friends. Tests that make a small repository
+// would then write to this one, so the names are dropped; every git call here says which folder it means.
+for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_PREFIX', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY']) delete process.env[name];
+
 const MAX_WORKERS = 4;
 /** One line to the terminal: file names and counts, nothing a customer sent. */
 const say = (line) => process.stdout.write(`${line}\n`);

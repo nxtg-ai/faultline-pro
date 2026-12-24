@@ -24,3 +24,7 @@ function memoryTmp(): Record<string, string> {
 }
 
 export const MEMORY_TMP = memoryTmp();
+
+// A test run started by a git hook inherits the hook's GIT_DIR: a test that makes its own small
+// repository would write to the real one (2026-12-24). No test needs these names.
+for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_PREFIX', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY']) delete process.env[name];

@@ -268,4 +268,14 @@ describe('the command', { timeout: 30_000 }, () => {
     start(true);
     expect(dryRun()).toMatchObject({ changes: [], everything: false, tests: [] });
   });
+
+  it('started by a git hook, which hands over its own folder, it reads the folder it stands in', () => {
+    start(true);
+    write({ 'packages/cli/lib/verdict-guard.ts': 'export const changed = 1;' });
+    const other = mkdtempSync(join(tmpdir(), 'test-changed-other-'));
+    try {
+      const run = (env: Record<string, string>) => JSON.parse(execFileSync(process.execPath, [SCRIPT, '--dry-run', '--json'], { cwd: dir, encoding: 'utf8', env: { PATH: process.env.PATH, HOME: dir, ...env } }));
+      expect(run({ GIT_DIR: other, GIT_WORK_TREE: other, GIT_INDEX_FILE: join(other, 'index') })).toEqual(run({}));
+    } finally { rmSync(other, { recursive: true, force: true }); }
+  });
 });
