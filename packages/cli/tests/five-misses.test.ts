@@ -50,7 +50,7 @@ describe('1. a true share whose group is left out gets its context', () => {
     extracted = [fact('c1', 'The Harbour Institute asked 420 port managers about automation.'), fact('c2', 'Eighty-three percent saw waiting times fall, by 12 hours on average.')];
     context = [{ id: 'c2', subject: '420 port managers', scope: 'The Harbour Institute' }];
     await scan(TEXT, NAME);
-    expect(seen.context).toEqual(['Eighty-three percent saw waiting times fall, by 12 hours on average.']);
+    expect(seen.context).toContain('Eighty-three percent saw waiting times fall, by 12 hours on average.');
     expect(seen.judged.find((c) => c.id === 'c2')?.context).toEqual({ subject: '420 port managers', scope: 'The Harbour Institute' });
   });
 });
@@ -462,18 +462,12 @@ describe('1d. a reworded claim is checked in the writer\'s words, with its conte
     expect(seen.judged.find((c) => c.id === 'c4')?.context).toEqual({ subject: 'port managers', scope: SCOPE });
   });
 
-  it('a claim no sentence can be told for still goes to the context call of its paragraph', async () => {
+  it('a claim no sentence can be told for still goes to the context call', async () => {
     const reworded = 'The share of managers with cranes run by software was up from 70% the year before.';
     context = [{ id: 'c1', scope: SCOPE }];
     await texts(TEXT, [fact('c1', reworded)]);
     expect(seen.context).toContain(reworded);
     expect(seen.judged.find((c) => c.id === 'c1')?.context).toEqual({ scope: SCOPE });
-  });
-
-  it('two paragraphs that fit a reworded claim equally well give it no context', async () => {
-    const reworded = 'The managers said software cranes save money.';
-    await texts('Software cranes, the managers said, will save them money.\n\nMoney, the managers said: software cranes save it.', [fact('c1', reworded)]);
-    expect(seen.context).not.toContain(reworded);
   });
 
   it('a changed figure is put right by the writer\'s sentence', async () => {
@@ -522,9 +516,10 @@ describe('1f. a finding keeps the survey or report it belongs to', () => {
     expect(got.get('Most of them use it for cranes.')).toEqual({ scope: INTRO });
   });
 
-  it('a heading and a new paragraph still end what a sentence may lean on', async () => {
-    const got = await judge(`${INTRO}\n\n## Costs\n\nIt fell in May.`, [INTRO, 'It fell in May.'], [{ id: 'c2', scope: SURVEY }]);
-    expect(got.get('It fell in May.')).toBeUndefined();
+  it('after a heading a claim gets what the call copied, never the sentence before the heading', async () => {
+    const text = `${INTRO}\n\n## Costs\n\nIt fell in May.`;
+    expect((await judge(text, [INTRO, 'It fell in May.'], [{ id: 'c2', scope: SURVEY }])).get('It fell in May.')).toEqual({ scope: SURVEY });
+    expect((await judge(text, [INTRO, 'It fell in May.'], [])).get('It fell in May.')).toBeUndefined();
   });
 
   it('a subject that only repeats the claim is no context; the sentences before it are, one after the other', async () => {
@@ -548,10 +543,9 @@ describe('1f. a finding keeps the survey or report it belongs to', () => {
     expect(got.get(c)).toEqual({ scope: `the Liberty Arch; ${b}` });
   });
 
-  it('a comparison or a figure in a paragraph about a named report is asked about, though it holds no pronoun', async () => {
+  it('a comparison or a figure of a named report gets that report, though it holds no pronoun', async () => {
     const claim = 'Rotterdam had the lowest average delay of any port.';
     const got = await judge(`${INTRO} ${claim}`, [INTRO, claim], [{ id: 'c2', scope: SURVEY }]);
-    expect(seen.context).toEqual([claim]);
     expect(got.get(claim)).toEqual({ scope: SURVEY });
   });
 
@@ -587,12 +581,6 @@ describe('1f. a finding keeps the survey or report it belongs to', () => {
     expect(named("Lind's Cost of Waiting Report 2024", 'The 2024 Cost of Waiting Report by Lind found ...')).toEqual(['independent_source']);
     expect(named('Brazil is the largest producer of coffee, followed by Vietnam', 'Brazil and Vietnam grow 53%.')).toEqual(['independent_source']);
     expect(named('Dana Reed', 'A page about someone called Reed.')).toEqual(['subject_not_named_in_sources', 'independent_source']);
-  });
-
-  it('a plain statement there, or a comparison in a paragraph that names no report, is not', async () => {
-    await judge(`${INTRO} Rotterdam lies in the Netherlands.`, [INTRO, 'Rotterdam lies in the Netherlands.'], []);
-    await judge('Oslo is a port. Rotterdam had the lowest average delay of any port.', ['Oslo is a port.', 'Rotterdam had the lowest average delay of any port.'], []);
-    expect(seen.context).toEqual([]);
   });
 });
 

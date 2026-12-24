@@ -1,6 +1,7 @@
 import type { Claim, VerificationResult, Source } from '../types';
+import type { SameSubjectAnswer } from '../lib/claim-context';
 import type { LLMProvider, ImageInput, CritiqueResult, ProviderFactory, GroundedVerifyOptions, RetrievalOutcome, StatusRetriever } from './base_provider';
-import { extractClaims, extractClaimContext, verifyClaim, verifyClaimGrounded, retrieveSources, retrieveSourcesWithStatus, generateCritiqueAndPrompt, GEMINI_MODEL } from '../services/geminiService';
+import { askSameSubject, extractClaims, extractClaimContext, verifyClaim, verifyClaimGrounded, retrieveSources, retrieveSourcesWithStatus, generateCritiqueAndPrompt, GEMINI_MODEL } from '../services/geminiService';
 
 /**
  * Gemini provider — wraps the existing geminiService.ts functions
@@ -23,8 +24,8 @@ class GeminiProvider implements LLMProvider {
     return extractClaims(text, this.apiKey, image);
   }
 
-  async extractContext(paragraph: string, claims: ReadonlyArray<{ id: string; text: string }>): Promise<unknown> {
-    return extractClaimContext(paragraph, claims, this.apiKey);
+  async extractContext(text: string, claims: ReadonlyArray<{ id: string; text: string }>): Promise<unknown> {
+    return extractClaimContext(text, claims, this.apiKey);
   }
 
   async verifyClaim(claim: Claim): Promise<VerificationResult> {
@@ -33,6 +34,10 @@ class GeminiProvider implements LLMProvider {
 
   async verifyClaimGrounded(claim: Claim, sources: Source[], opts?: GroundedVerifyOptions): Promise<VerificationResult> {
     return verifyClaimGrounded(claim, sources, this.apiKey, opts);
+  }
+
+  async askSameSubject(claim: Claim, explanation: string, sources: Source[]): Promise<SameSubjectAnswer> {
+    return askSameSubject(claim, explanation, sources, this.apiKey);
   }
 
   async generateCritiqueAndPrompt(originalText: string, failedClaims: Claim[]): Promise<CritiqueResult> {

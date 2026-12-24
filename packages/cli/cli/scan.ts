@@ -11,7 +11,7 @@ import { calculateRisk } from '../lib/overall-risk.js';
 import { citationSpans, mergeRepeatedCitations, isCitationClaim, isInsideReferences } from '../lib/citation.js';
 import { groundClaims } from '../lib/claim-grounding.js';
 import { stripAiMarkup } from '../lib/ai-markup.js';
-import { checkContextFields, contentTokens, contentWords as contentWordsOnce, contextShapeOf, hasFirstPersonWord, hasReferenceWord, holdsOwnLink, isLeaningFinding, lastStudyNamed, linksOf, mayBeFindingOf, leansOnSentenceBefore, namesNothing, needsContext, withoutAddresses, withoutLinks, withoutUrls } from '../lib/claim-context.js';
+import { checkContextFields, contentTokens, contentWords as contentWordsOnce, contextShapeOf, hasFirstPersonWord, hasReferenceWord, holdsOwnLink, isLeaningFinding, lastStudyNamed, linksOf, leansOnSentenceBefore, namesNothing, needsContext, normaliseForMatch, withoutAddresses, withoutLinks, withoutUrls } from '../lib/claim-context.js';
 import type { LLMProvider } from '../providers/base_provider.js';
 import { runAllRules, runRules, type Finding } from '../rules/index.js';
 import { ExtractionError, isExtractionError, type ExtractionErrorReason } from '../providers/extraction-error.js';
@@ -455,6 +455,17 @@ const HEADLINE_VERB = /(?<![\p{L}])(?:is|are|was|were|has|have|had|will|can|rose
 /** True when a claim's text is only an address or a source's linked name: nothing a source could confirm. */
 function isBareLink(claimText: string): boolean {
   return addressesOnly(claimText) || (isSourceLabel(claimText) && !linksOf(claimText).labels.some((label) => HEADLINE_VERB.test(label)));
+}
+
+/** A label for a source ("Harbour Office reference 1", "Fleet Register link"): names or numbers, then a word for a source and perhaps its number. */
+const SOURCE_LABEL = /^((?:\S+\s+){0,6})(?:references?|sources?|links?|citations?|footnotes?|urls?|websites?|web\s?pages?)(?:\s+(?:no\.?\s*)?\d{1,3})?[.:]?$/iu;
+
+/** True when a claim is a label a model made for a bare address: it only names a source, and the text does not hold it. */
+export function isInventedLabel(text: string, claimText: string): boolean {
+  const claim = claimText.trim();
+  const label = SOURCE_LABEL.exec(claim);
+  if (label === null || normaliseForMatch(text).toLowerCase().includes(normaliseForMatch(claim).toLowerCase())) return false;
+  return label[1]!.split(/\s+/).every((w) => !/^\p{Ll}/u.test(w) || TITLE_SMALL_WORDS.has(w.toLowerCase()));
 }
 
 function addressesOnly(text: string): boolean {
@@ -1004,25 +1015,65 @@ function inWritersWords(text: string, claims: Claim[]): Claim[] {
 
 /**
  * The code check on extracted context fields: each claim keeps only the fields
- * that are exact substrings of its own paragraph after whitespace and quote-mark
- * normalisation (checkContextFields). A field found only in another paragraph,
- * or in no paragraph, is dropped; a claim whose paragraph cannot be told
- * (claimParagraph) keeps none. Claim text, ids and order are unchanged.
+ * that are exact substrings of `text`, the text its context call was given, after
+ * whitespace, quote-mark and markdown normalisation (checkContextFields). A subject
+ * or scope that names nothing, or only repeats the claim, is dropped too
+ * (namesNothing). Claim text, ids and order are unchanged.
  */
 export function checkExtractedContext(text: string, claims: Claim[]): Claim[] {
   return claims.map((claim) => {
     if (claim.context === undefined) return claim;
     const { context, ...rest } = claim;
-    const paragraph = claimParagraph(text, claim.text);
-    const found = paragraph === undefined ? undefined : checkContextFields(context, paragraph);
-    const entries = Object.entries(found ?? {}).filter(([field, value]) => (field !== 'subject' && field !== 'scope') || !namesNothing(value, claim.text));
+    const entries = Object.entries(checkContextFields(context, text) ?? {}).filter(([field, value]) => (field !== 'subject' && field !== 'scope') || !namesNothing(value, claim.text));
     const kept = entries.length > 0 ? (Object.fromEntries(entries) as Claim['context']) : undefined;
     return kept ? { ...rest, context: kept } : rest;
   });
 }
 
-/** How many context calls (addClaimContext, one per paragraph) may run at once. */
+/** How many context calls (addClaimContext) may run at once. */
 export const CONTEXT_CALL_CONCURRENCY = 4;
+/** The most claims one context call is asked about. */
+export const CONTEXT_CALL_CLAIMS = 40;
+/** A text up to this long goes into its context call whole; a longer one as the part around the claims (contextWindow). */
+export const CONTEXT_TEXT_CHARS = 40_000;
+/** The opening of a long text that every context call gets: its title, and who it is about. */
+const CONTEXT_OPENING_CHARS = 2_000;
+/** What a call gets of a long text before its first claim (its headings stand there) and after its last. */
+const CONTEXT_BEFORE_CHARS = 15_000;
+const CONTEXT_AFTER_CHARS = 3_000;
+/** How far apart the claims of one call may stand in a long text. */
+const CONTEXT_SPAN_CHARS = CONTEXT_TEXT_CHARS - CONTEXT_OPENING_CHARS - CONTEXT_BEFORE_CHARS - CONTEXT_AFTER_CHARS;
+
+/** One context call: the text it is given, and the claims (by index) it asks about. */
+interface ContextCall { text: string; indexes: number[] }
+
+/** The part of a long `text` for claims that stand between `first` and `last`: its opening, then what is around them. */
+function contextWindow(text: string, first: number, last: number): string {
+  const from = Math.max(0, first - CONTEXT_BEFORE_CHARS);
+  const around = text.slice(from <= CONTEXT_OPENING_CHARS ? 0 : from, last + CONTEXT_AFTER_CHARS);
+  return from <= CONTEXT_OPENING_CHARS ? around : `${text.slice(0, CONTEXT_OPENING_CHARS)}\n\n[...]\n\n${around}`;
+}
+
+/** The context calls for the claims at `indexes`: in the order of the text, CONTEXT_CALL_CLAIMS at most in one, and in a long text only claims that stand near each other. */
+function contextCalls(text: string, claims: Claim[], indexes: number[]): ContextCall[] {
+  const { sentences } = layoutOf(text);
+  const starts = sentenceStarts(text, sentences);
+  let last = 0;
+  // A claim matched to no sentence stands with the claim before it.
+  const placed = indexes.map((i) => {
+    const at = sentenceIndexesOfClaimWithFallback(sentences, claims[i]!.text)[0];
+    if (at !== undefined && starts[at]! >= 0) last = starts[at]!;
+    return { i, at: last };
+  });
+  const whole = text.length <= CONTEXT_TEXT_CHARS;
+  const groups: Array<typeof placed> = [];
+  for (const p of placed.sort((a, b) => a.at - b.at)) {
+    const group = groups.at(-1);
+    if (group === undefined || group.length >= CONTEXT_CALL_CLAIMS || (!whole && p.at - group[0]!.at > CONTEXT_SPAN_CHARS)) groups.push([p]);
+    else group.push(p);
+  }
+  return groups.map((g) => ({ text: whole ? text : contextWindow(text, g[0]!.at, g.at(-1)!.at), indexes: g.map((p) => p.i) }));
+}
 
 /** The claim without the fields only the scan's own code may set (context, ownLink). */
 function withoutEngineFields(claim: Claim): Claim {
@@ -1036,17 +1087,20 @@ function withoutEngineFields(claim: Claim): Claim {
  * request is not changed; this runs after it, on its claims:
  * 1. Any `context` or `ownLink` a model put on a claim is removed: only this
  *    step and markOwnLinks set them.
- * 2. A claim that does not lean on its paragraph (lib/claim-context.ts
- *    needsContext) gets no context. Nor does one whose paragraph cannot be
- *    told (claimParagraph).
- * 3. The rest are grouped by paragraph, and each paragraph is one call to the
- *    extraction provider's `extractContext` with the paragraph and those claims'
- *    ids and texts. A provider without it makes no call.
+ * 2. Every claim that is not a citation goes to the context call, also one with no
+ *    word that points elsewhere: a sentence under a heading or late in a paragraph
+ *    can read as complete and still be about one building, one company or one year. A
+ *    citation goes only when it leans on its text (needsContext), and a sentence the
+ *    text holds twice never does.
+ * 3. One call to the extraction provider's `extractContext` takes the whole text and
+ *    all claims; a long text or many claims take several (contextCalls). A provider
+ *    without it makes no call.
  * 4. Each reply entry is matched to its claim by id, shape-checked
- *    (contextShapeOf), then checked against the claim's paragraph
+ *    (contextShapeOf), then checked against the text the call was given
  *    (checkExtractedContext): a field that is not an exact substring of it is dropped.
- * A failed, truncated or unreadable context call gives that paragraph's claims
- * no context; the scan goes on. Claim text, ids and order are unchanged.
+ * A call that failed, was cut off or could not be read is asked again as two halves,
+ * once; claims still without an answer get no context and the scan goes on. Claim
+ * text, ids and order are unchanged.
  */
 export async function addClaimContext(
   text: string,
@@ -1055,46 +1109,44 @@ export async function addClaimContext(
 ): Promise<Claim[]> {
   const clean = claims.map(withoutEngineFields);
   if (typeof provider.extractContext !== 'function') return clean;
-  const groups = new Map<string, number[]>();
-  clean.forEach((claim, i) => {
-    const leans = needsContext(claim.text);
-    if (!leans && isCitationClaim(claim)) return;
-    const paragraph = claimParagraph(text, claim.text);
-    if (paragraph === undefined || !(leans || mayBeFindingOf(paragraph, claim.text))) return;
-    const group = groups.get(paragraph);
-    if (group) group.push(i);
-    else groups.set(paragraph, [i]);
-  });
-  if (groups.size === 0) return clean;
+  const { sentences } = layoutOf(text);
+  // The same sentence at two places ("It fell 10%." under two companies): nobody can tell which one a claim means.
+  const saidTwice = (claim: Claim): boolean => {
+    const own = sentenceIndexesOfClaim(sentences, claim.text).map((n) => sentences[n]!);
+    return new Set(own).size < own.length;
+  };
+  const indexes = clean.map((_, i) => i).filter((i) => (!isCitationClaim(clean[i]!) || needsContext(clean[i]!.text)) && !saidTwice(clean[i]!));
+  if (indexes.length === 0) return clean;
 
-  const found = new Map<number, unknown>();
-  const pending = [...groups];
-  const ask = async ([paragraph, indexes]: [string, number[]]): Promise<void> => {
+  const withContext = [...clean];
+  const ask = async (call: ContextCall): Promise<boolean> => {
     let reply: unknown;
     try {
-      reply = await provider.extractContext!(paragraph, indexes.map((i) => ({ id: clean[i].id, text: clean[i].text })));
+      reply = await provider.extractContext!(call.text, call.indexes.map((i) => ({ id: clean[i]!.id, text: clean[i]!.text })));
     } catch {
-      return; // no context for this paragraph's claims; they are searched and judged as without it
+      return false;
     }
-    if (!Array.isArray(reply)) return;
-    for (const i of indexes) {
+    if (!Array.isArray(reply)) return false;
+    for (const i of call.indexes) {
       // An id the reply gives twice, or two claims sharing an id, is ambiguous: no context.
-      if (indexes.filter((j) => clean[j].id === clean[i].id).length !== 1) continue;
-      const entries = reply.filter((e) => e && typeof e === 'object' && (e as { id?: unknown }).id === clean[i].id);
-      if (entries.length === 1) found.set(i, entries[0]);
+      if (call.indexes.filter((j) => clean[j]!.id === clean[i]!.id).length !== 1) continue;
+      const entries = reply.filter((e) => e && typeof e === 'object' && (e as { id?: unknown }).id === clean[i]!.id);
+      const shaped = entries.length === 1 ? contextShapeOf(entries[0]) : undefined;
+      if (shaped) withContext[i] = checkExtractedContext(call.text, [{ ...clean[i]!, context: shaped }])[0]!;
     }
+    return true;
   };
+  const pending = contextCalls(text, clean, indexes);
   // At most CONTEXT_CALL_CONCURRENCY context calls in flight at once.
   const worker = async (): Promise<void> => {
-    for (let next = pending.shift(); next !== undefined; next = pending.shift()) await ask(next);
+    for (let next = pending.shift(); next !== undefined; next = pending.shift()) {
+      if (await ask(next)) continue;
+      const half = Math.ceil(next.indexes.length / 2);
+      for (const part of [next.indexes.slice(0, half), next.indexes.slice(half)]) if (part.length > 0) await ask({ text: next.text, indexes: part });
+    }
   };
   await Promise.all(Array.from({ length: Math.min(CONTEXT_CALL_CONCURRENCY, pending.length) }, worker));
-
-  const withRaw = clean.map((claim, i) => {
-    const shaped = found.has(i) ? contextShapeOf(found.get(i)) : undefined;
-    return shaped ? { ...claim, context: shaped } : claim;
-  });
-  return addSentenceBefore(text, checkExtractedContext(text, withRaw));
+  return addSentenceBefore(text, withContext);
 }
 
 /** A sentence whose own subject was named elsewhere ("That arch was dedicated in 1886."), so the next one's "it" may mean the same. */
@@ -1194,7 +1246,7 @@ async function claimsOfText(input: string, provider: Pick<LLMProvider, 'extractC
   try {
     // AI-tool leftovers (citation codes, invisible characters) are not the writer's words: no model and no sentence sees them.
     const text = stripAiMarkup(input);
-    const extracted = (await provider.extractClaims(text)).filter((c) => isCitationClaim(c) || !isBareLink(c.text));
+    const extracted = (await provider.extractClaims(text)).filter((c) => isCitationClaim(c) || !(isBareLink(c.text) || isInventedLabel(text, c.text)));
     const grounded = groundClaims(text, extracted, sentencesOf(text).map((s) => s.text)).filter((c) => !isNamedSourceOnly(text, c));
     const covered = guaranteeFactCoverage(text, inWritersWords(text, mergeRepeatedCitations(grounded)));
     return markSourceSentences(text, markFirstPersonSources(text, markOwnLinks(text, await addClaimContext(text, covered, provider))));

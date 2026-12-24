@@ -113,7 +113,7 @@ const isExtractionBody = (body) => body.includes('decompose it into');
  * provider), with a transport that sends nothing. The extraction request is
  * answered with `extractionReply` (the claims, as the model's JSON text), any
  * other Gemini request with `contextReply` when its prompt is the context call
- * ("You are given a paragraph"), the Parallel search with the canned result,
+ * ("You are given a text and claims"), the Parallel search with the canned result,
  * and the judge with the canned verdict. Placeholder keys are set for the run
  * only. Returns the serialised requests, split by kind and each list sorted (the
  * claims are verified concurrently, so the order they are sent in is not fixed).
@@ -134,7 +134,7 @@ export async function captureScanRequests(engine, text, extractionReply, { groun
     const body = await bodyText(input, init);
     captured.push({ url, method, body });
     if (isGeminiUrl(url) && isExtractionBody(body)) return geminiTextResponse(extractionReply);
-    if (isGeminiUrl(url) && body.includes('You are given a paragraph')) return geminiTextResponse(contextReply);
+    if (isGeminiUrl(url) && body.includes('You are given a text and claims')) return geminiTextResponse(contextReply);
     return cannedResponse(url);
   };
   try {
@@ -153,7 +153,7 @@ export async function captureScanRequests(engine, text, extractionReply, { groun
     if (isSearchUrl(r.url)) out.search.push(serialised);
     else if (!isGeminiUrl(r.url)) throw new Error('capture saw a request to an unexpected host');
     else if (isExtractionBody(r.body)) out.extraction.push(serialised);
-    else if (r.body.includes('You are given a paragraph')) out.context.push(serialised);
+    else if (r.body.includes('You are given a text and claims')) out.context.push(serialised);
     else out.judge.push(serialised);
   }
   for (const list of Object.values(out)) list.sort();

@@ -29,7 +29,7 @@ import { createOpenAIProvider } from '../providers/openai_provider';
 import { createClaudeProvider } from '../providers/claude_provider';
 import { createPerplexityProvider } from '../providers/perplexity_provider';
 import { registerProvider } from '../providers/registry';
-import { scan, extractForFullScan, addClaimContext, markOwnLinks, CONTEXT_CALL_CONCURRENCY } from '../cli/scan';
+import { scan, extractForFullScan, addClaimContext, markOwnLinks, CONTEXT_CALL_CLAIMS, CONTEXT_CALL_CONCURRENCY, CONTEXT_TEXT_CHARS } from '../cli/scan';
 
 beforeEach(() => { sdk.requests = []; sdk.finishReason = 'STOP'; });
 
@@ -188,7 +188,7 @@ describe('the own-link test', () => {
   });
 });
 
-describe('a scan asks for context only for claims with a reference word', () => {
+describe('a scan asks for the context of every claim, from the whole text', () => {
   const P1 = 'The Lakeside water board published an annual report in March.';
   const P2 = 'Their repair backlog fell by a third compared with the year before. Leak reports also dropped across the northern district.';
   const TEXT = `${P1}\n\n${P2}`;
@@ -198,7 +198,7 @@ describe('a scan asks for context only for claims with a reference word', () => 
     { id: 'c3', text: 'Leak reports also dropped across the northern district.', type: 'fact', importance: 3 },
   ];
   let extracted: Claim[] = base;
-  // subject is only in paragraph 1: dropped. baseline is in paragraph 2: kept. c3 was not asked about.
+  // The subject stands in the paragraph before c2's: kept. c3's time is in no part of the text: dropped.
   let contextReply: unknown = [
     { id: 'c2', subject: 'The Lakeside water board', baseline: 'the year before' },
     { id: 'c3', time: 'in the first quarter' },
@@ -236,15 +236,34 @@ describe('a scan asks for context only for claims with a reference word', () => 
     ];
   });
 
-  it('scan(): one context call, for paragraph 2 and c2 only; checked context reaches the claim and the verify call', async () => {
+  it('scan(): one context call with the whole text and every claim; checked context reaches the claim and the verify call', async () => {
     const r = await scan(TEXT, 'context-fixture');
-    expect(contextCalls).toEqual([{ paragraph: P2, claims: [{ id: 'c2', text: base[1].text }] }]);
+    expect(contextCalls).toEqual([{ paragraph: TEXT, claims: base.map((c) => ({ id: c.id, text: c.text })) }]);
     const byId = Object.fromEntries(r.claims.map((c) => [c.id, c]));
-    expect(byId.c2.context).toEqual({ baseline: 'the year before' });
+    expect(byId.c2.context).toEqual({ subject: 'The Lakeside water board', baseline: 'the year before' });
     expect(byId.c3).not.toHaveProperty('context');
     expect(byId.c1).not.toHaveProperty('context');
     expect(r.claims.map((c) => c.text)).toEqual(base.map((c) => c.text));
-    expect(judged.find((c) => c.id === 'c2')?.context).toEqual({ baseline: 'the year before' });
+    expect(judged.find((c) => c.id === 'c2')?.context).toEqual({ subject: 'The Lakeside water board', baseline: 'the year before' });
+  });
+
+  // The five true claims of the 12-24 proof that were called false had no word that points back: nobody asked what they were about.
+  it('a sentence that reads as complete gets the name in the heading above it', async () => {
+    const text = '## The Lind Lighthouse\n\nThe tower was raised in 1861.\n\nTwelve keepers lived there in 1890.';
+    extracted = [{ id: 'c1', text: 'Twelve keepers lived there in 1890.', type: 'fact', importance: 3 }];
+    contextReply = [{ id: 'c1', subject: 'The Lind Lighthouse', time: '1861' }];
+    const r = await scan(text, 'context-fixture');
+    expect(r.claims.find((c) => c.id === 'c1')?.context).toEqual({ subject: 'The Lind Lighthouse', time: '1861' });
+  });
+
+  it('a sentence the text holds twice is not asked about: nobody can tell which one is meant', async () => {
+    const text = '## Northwind\n\nSales fell 10% in May.\n\n## Southwind\n\nSales fell 10% in May.\n\nCosts rose 4%.';
+    extracted = [{ id: 'c1', text: 'Sales fell 10% in May.', type: 'fact', importance: 3 }, { id: 'c2', text: 'Costs rose 4%.', type: 'fact', importance: 3 }];
+    contextReply = [{ id: 'c1', subject: 'Northwind' }, { id: 'c2', subject: 'Southwind' }];
+    const r = await scan(text, 'context-fixture');
+    expect(contextCalls.map((c) => c.claims.map((x) => x.id))).toEqual([['c2']]);
+    expect(r.claims.find((c) => c.id === 'c1')).not.toHaveProperty('context');
+    expect(r.claims.find((c) => c.id === 'c2')?.context).toEqual({ subject: 'Southwind' });
   });
 
   it('a context or own-link mark on the extraction reply is removed, never trusted', async () => {
@@ -255,11 +274,12 @@ describe('a scan asks for context only for claims with a reference word', () => 
     expect(c3).not.toHaveProperty('ownLink');
   });
 
-  it('no claim with a reference word: no context call, and no claim carries context', async () => {
+  it('an answer that gives no field: no claim carries context', async () => {
     const text = `${P1}\n\nLeak reports also dropped across the northern district.`;
     extracted = [base[0], base[2]];
+    contextReply = [{ id: 'c1' }, { id: 'c3' }];
     const r = await scan(text, 'context-fixture');
-    expect(contextCalls).toHaveLength(0);
+    expect(contextCalls).toHaveLength(1);
     for (const c of r.claims) expect(c).not.toHaveProperty('context');
     for (const c of judged) expect(c).not.toHaveProperty('context');
   });
@@ -267,7 +287,8 @@ describe('a scan asks for context only for claims with a reference word', () => 
   it('a failed or malformed context call: the scan goes on and no claim carries context', async () => {
     contextError = new Error('provider 503');
     const failed = await scan(TEXT, 'context-fixture');
-    expect(contextCalls).toHaveLength(1);
+    // Asked once for all, then once as two halves, and no more.
+    expect(contextCalls.map((c) => c.claims.map((x) => x.id))).toEqual([['c1', 'c2', 'c3'], ['c1', 'c2'], ['c3']]);
     for (const c of failed.claims) expect(c).not.toHaveProperty('context');
     contextError = null;
     for (const reply of [{ id: 'c2', baseline: 'the year before' }, 'text', null, [{ id: 'c2', baseline: 'the year before' }, { id: 'c2', baseline: 'the year before' }]]) {
@@ -277,21 +298,52 @@ describe('a scan asks for context only for claims with a reference word', () => 
     }
   });
 
-  it('one context call per paragraph, at most CONTEXT_CALL_CONCURRENCY at once', async () => {
-    const paragraphs = Array.from({ length: 9 }, (_, i) => `Their output rose ${i + 1}0% against the year before in region ${i + 1}.`);
-    const claims: Claim[] = paragraphs.map((p, i) => ({ id: `c${i + 1}`, text: p, type: 'fact', importance: 3 }));
-    let inFlight = 0;
-    let peak = 0;
-    const asked: string[] = [];
-    const out = await addClaimContext(paragraphs.join('\n\n'), claims, {
-      extractContext: async (paragraph: string, cs: ReadonlyArray<{ id: string }>) => {
-        inFlight += 1; peak = Math.max(peak, inFlight); asked.push(paragraph);
-        await new Promise((r) => setTimeout(r, 5));
-        inFlight -= 1;
-        return [{ id: cs[0].id, baseline: 'the year before' }];
+  it('a call that failed for all claims is answered for the half that works', async () => {
+    const out = await addClaimContext(TEXT, base, {
+      extractContext: async (_text: string, cs: ReadonlyArray<{ id: string }>) => {
+        if (cs.length > 2 || cs[0]!.id === 'c1') throw new Error('cut off');
+        return cs.map((c) => ({ id: c.id, subject: 'The Lakeside water board' }));
       },
     });
-    expect(asked.sort()).toEqual([...paragraphs].sort());
+    expect(out.map((c) => c.context)).toEqual([undefined, undefined, { subject: 'The Lakeside water board' }]);
+  });
+
+  it('a long text goes in parts: each call holds the opening, the headings before its claims and the claims themselves', async () => {
+    const filler = 'Quiet words fill this part of the report without a figure. '.repeat(500);
+    const parts = Array.from({ length: 4 }, (_, i) => `## Region ${'ABCD'[i]}\n\nOutput rose ${i + 1}1% that year.\n\n${filler}`);
+    const text = `The Lakeside water board, annual report\n\n${parts.join('\n\n')}`;
+    expect(text.length).toBeGreaterThan(CONTEXT_TEXT_CHARS * 2);
+    const claims: Claim[] = parts.map((_, i) => ({ id: `c${i + 1}`, text: `Output rose ${i + 1}1% that year.`, type: 'fact', importance: 3 }));
+    const asked: Array<{ text: string; ids: string[] }> = [];
+    const out = await addClaimContext(text, claims, {
+      extractContext: async (part: string, cs: ReadonlyArray<{ id: string }>) => {
+        asked.push({ text: part, ids: cs.map((c) => c.id) });
+        return cs.map((c) => ({ id: c.id, subject: 'The Lakeside water board', scope: `Region ${'ABCD'[Number(c.id.slice(1)) - 1]}` }));
+      },
+    });
+    expect(asked.flatMap((a) => a.ids).sort()).toEqual(['c1', 'c2', 'c3', 'c4']);
+    for (const a of asked) {
+      expect(a.text.length).toBeLessThanOrEqual(CONTEXT_TEXT_CHARS + 100);
+      expect(a.text.startsWith('The Lakeside water board, annual report')).toBe(true);
+    }
+    expect(out.map((c) => c.context)).toEqual(['A', 'B', 'C', 'D'].map((r) => ({ subject: 'The Lakeside water board', scope: `Region ${r}` })));
+  });
+
+  it('CONTEXT_CALL_CLAIMS claims at most in one call, at most CONTEXT_CALL_CONCURRENCY calls at once', async () => {
+    const sentences = Array.from({ length: CONTEXT_CALL_CLAIMS * 5 + 1 }, (_, i) => `Output rose ${i + 1}% against the year before in region ${i + 1}.`);
+    const claims: Claim[] = sentences.map((p, i) => ({ id: `c${i + 1}`, text: p, type: 'fact', importance: 3 }));
+    let inFlight = 0;
+    let peak = 0;
+    const asked: number[] = [];
+    const out = await addClaimContext(sentences.join('\n\n'), claims, {
+      extractContext: async (_text: string, cs: ReadonlyArray<{ id: string }>) => {
+        inFlight += 1; peak = Math.max(peak, inFlight); asked.push(cs.length);
+        await new Promise((r) => setTimeout(r, 5));
+        inFlight -= 1;
+        return cs.map((c) => ({ id: c.id, baseline: 'the year before' }));
+      },
+    });
+    expect(asked).toEqual([...Array(5).fill(CONTEXT_CALL_CLAIMS), 1]);
     expect(peak).toBe(CONTEXT_CALL_CONCURRENCY);
     for (const c of out) expect(c.context).toEqual({ baseline: 'the year before' });
   });
@@ -316,7 +368,7 @@ describe('a scan asks for context only for claims with a reference word', () => 
   it('extractForFullScan(): the same call and check, and the same units', async () => {
     const est = await extractForFullScan(TEXT, 'context-fixture');
     expect(contextCalls).toHaveLength(1);
-    expect(est.claims.find((c) => c.id === 'c2')?.context).toEqual({ baseline: 'the year before' });
+    expect(est.claims.find((c) => c.id === 'c2')?.context).toEqual({ subject: 'The Lakeside water board', baseline: 'the year before' });
     expect(est.claims.find((c) => c.id === 'c3')).not.toHaveProperty('context');
     contextReply = [];
     const plain = await extractForFullScan(TEXT, 'context-fixture');
@@ -328,8 +380,8 @@ describe('a scan asks for context only for claims with a reference word', () => 
 // 24 Nov mock session, gold row G01: a first-person claim ("agents in our fleet") had no subject set,
 // so the judge used another author's post. The context call's rule names first person and asks for the named speaker.
 describe('context rule: first person', () => {
-  it('asks the context call to set the subject for first-person claims from the speaker the paragraph names', () => {
+  it('asks the context call to set the subject for first-person claims from the speaker the text names', () => {
     expect(CONTEXT_FIELD_RULE).toMatch(/first person \(I, we, our, ours, us, my, me\)/);
-    expect(CONTEXT_FIELD_RULE).toContain('copy the name of the person or organization the paragraph says is speaking');
+    expect(CONTEXT_FIELD_RULE).toContain('copy the name of the person or organization the text says is speaking');
   });
 });

@@ -11,7 +11,7 @@ import { isGeminiTruncated, OutputTruncatedError } from '../providers/output-tru
 import type { RetrievalOutcome } from '../providers/base_provider';
 import { RetrievalError } from '../providers/retrieval-error';
 import { abstainWithoutSource, notCheckableVerdict } from '../lib/verdict-guard';
-import { GEMINI_CONTEXT_CALL_SCHEMA, contextCallPrompt, contextJudgeBlock, ownLinkJudgeLine } from '../lib/claim-context';
+import { GEMINI_CONTEXT_CALL_SCHEMA, GEMINI_SAME_SUBJECT_SCHEMA, contextCallPrompt, contextJudgeBlock, ownLinkJudgeLine, sameSubjectAnswerOf, sameSubjectPrompt, type SameSubjectAnswer } from '../lib/claim-context';
 
 const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
 
@@ -282,24 +282,24 @@ async function askForClaims(apiKey: string, parts: any[], attempts: number): Pro
 }
 
 /**
- * The context call: one small request for one paragraph and the claims taken
- * from it that hold a reference word (cli/scan.ts addClaimContext). Separate
+ * The context call: one small request for a text and the claims taken from it
+ * (cli/scan.ts addClaimContext). Separate
  * from extractClaims, whose request it never changes. Same model, retry and
  * fallback as extraction, usage recorded as extraction. Resolves to the parsed
- * reply (untrusted: the scan checks every field against the paragraph); throws
+ * reply (untrusted: the scan checks every field against the text); throws
  * on a failed call, a truncated reply or an unreadable one, and the scan then
  * gives those claims no context.
  */
 export const extractClaimContext = async (
-  paragraph: string,
+  text: string,
   claims: ReadonlyArray<{ id: string; text: string }>,
   apiKey: string,
 ): Promise<unknown> => {
-  if (!apiKey || !paragraph || claims.length === 0) return [];
+  if (!apiKey || !text || claims.length === 0) return [];
   const ai = getClient(apiKey);
   const { response, model } = await callExtraction(ai, (m) => ({
     model: m,
-    contents: { parts: [{ text: contextCallPrompt(paragraph, claims) }] },
+    contents: { parts: [{ text: contextCallPrompt(text, claims) }] },
     config: {
       ...geminiCeilingConfig('extract'),
       responseMimeType: 'application/json',
@@ -721,6 +721,35 @@ ${sourcesRule ? `
       ...(classifyApiError(error) === 'provider_out_of_credits' ? { apiErrorReason: 'provider_out_of_credits' as const } : {}),
     };
   }
+};
+
+/**
+ * The question asked about a claim this judge has just called contradicted
+ * (lib/claim-context.ts sameSubjectPrompt): is the evidence about the same subject
+ * and time? The judge's model, ceiling and rate-limit fallback. Resolves to the
+ * answer; throws when the call failed, was cut off or gave none.
+ */
+export const askSameSubject = async (
+  claim: Claim,
+  explanation: string,
+  sources: Array<{ title: string; uri: string; snippet?: string }>,
+  apiKey: string,
+): Promise<SameSubjectAnswer> => {
+  if (!apiKey) throw new Error('API Key required');
+  const { response, model } = await callJudge(getClient(apiKey), (judgeModel) => ({
+    model: judgeModel,
+    contents: sameSubjectPrompt(claim, explanation, sources),
+    config: {
+      ...geminiCeilingConfig('verifyGrounded'),
+      responseMimeType: 'application/json',
+      responseSchema: GEMINI_SAME_SUBJECT_SCHEMA,
+    },
+  }), true);
+  recordGeminiUsage(response, false, 'same-subject:gemini', model);
+  if (isGeminiTruncated(response)) throw new OutputTruncatedError('gemini', 'verifyGrounded');
+  const answer = sameSubjectAnswerOf(JSON.parse(cleanJson(response.text || '')));
+  if (answer === undefined) throw new Error('The same-subject question gave no answer');
+  return answer;
 };
 
 export const generateCritiqueAndPrompt = async (originalText: string, failedClaims: Claim[], apiKey: string): Promise<{ critique: string; improvedPrompt: string }> => {

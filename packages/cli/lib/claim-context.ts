@@ -6,12 +6,13 @@ import type { Claim, ClaimContext } from '../types';
  * subject, scope, time and baseline.
  *
  * The claim extraction request is not changed. The fields come from a second,
- * separate call (contextCallPrompt), made only for claims that lean on their
- * paragraph (needsContext), one call per paragraph (cli/scan.ts
- * addClaimContext). The model's values are never trusted: a field is kept only
- * when it is an exact substring of the claim's own paragraph after whitespace
- * and quote-mark normalisation (checkContextFields). A field the model invented
- * is therefore dropped by construction.
+ * separate call (contextCallPrompt) for every claim that is not a citation: what a
+ * sentence is about often stands in a heading or an earlier paragraph, and nothing
+ * in the sentence says so ("Twelve keepers lived there."). One call takes the
+ * whole text and all its claims (cli/scan.ts addClaimContext). The model's values
+ * are never trusted: a field is kept only when it is an exact substring of the text
+ * the call was given, after whitespace and quote-mark normalisation
+ * (checkContextFields). A field the model invented is therefore dropped by construction.
  *
  * With no field set, nothing here changes a request: contextSearchTerms is '' (the
  * search runs on the claim text alone) and the judge block is an empty string.
@@ -23,9 +24,8 @@ export type ContextField = (typeof CONTEXT_FIELDS)[number];
 
 /**
  * The words that make a claim lean on its paragraph, checked by code
- * (hasReferenceWord): pronouns, short references and first person. Only a claim
- * whose text holds one of them goes to the context call; every other claim gets
- * no context, so its search and judge requests are exactly as before.
+ * (hasReferenceWord): pronouns, short references and first person. A claim with one
+ * may take what it points to from the sentence before it (cli/scan.ts addSentenceBefore).
  */
 export const REFERENCE_WORDS = [
   'their', 'its', 'it', 'they', 'them', 'this', 'these', 'those',
@@ -91,12 +91,10 @@ function hasUnnamedSubject(text: string): boolean {
 }
 
 /**
- * True when a claim leans on its paragraph for what it is about, so it goes to
- * the context call: it holds a reference word (hasReferenceWord), a share or count
+ * True when a claim leans on its paragraph for what it is about: it holds a reference word (hasReferenceWord), a share or count
  * whose group is left out (SHARE_WITHOUT_GROUP), a study's group named only by
  * its role (STUDY_ROLE), no subject at all (SUBJECT_LEFT_OUT), or a common noun
- * for one (hasUnnamedSubject). Every other claim gets no context and its requests
- * are unchanged. A claim sent without need costs one small call and gets no field.
+ * for one (hasUnnamedSubject).
  */
 export function needsContext(text: string): boolean {
   if (typeof text !== 'string') return false;
@@ -124,16 +122,6 @@ export function isLeaningFinding(text: string): boolean {
 
 /** A figure or a comparison: what a survey or report finds. */
 const FINDING = /\d|(?<![\p{L}])(?:percent|per\s+cent|half|most|least|more|less|fewer|average|median|(?!best\b|west|east|test|rest|forest|guest|interest|request|invest|protest|harvest|honest)\p{L}{2,20}est)(?![\p{L}])/iu;
-
-/**
- * True when a claim with no pronoun may still be a finding of the survey or report
- * its paragraph names ("Healthcare had the highest average cost of any industry."),
- * so the context call is asked. Alone it reads as being about everything of that
- * kind, and any other survey seems to answer it.
- */
-export function mayBeFindingOf(paragraph: string, text: string): boolean {
-  return FINDING.test(text) && !NAMED_STUDY.test(text) && NAMED_STUDY.test(paragraph);
-}
 
 const MONTH_OR_DAY = '(?:January|February|March|April|May|June|July|August|September|October|November|December|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|spring|summer|autumn|winter)';
 /** What may stand before the word that points back: an adverb or a short phrase without a name ("Additionally, ", "In March ", "Despite this, ", "On Monday, "). */
@@ -301,12 +289,12 @@ export function selfIntroducedName(text: string): string | undefined {
  * The context call's rule for the four fields, shared by every provider that
  * implements the call so a field means the same thing whichever model answers.
  */
-export const CONTEXT_FIELD_RULE = `For each claim, copy from the paragraph, word for word, what the claim depends on elsewhere in the paragraph for what it means:
-- subject: who or what the claim is about, when the claim refers to it only by a pronoun or a short reference, or leaves it out. This includes first person (I, we, our, ours, us, my, me): copy the name of the person or organization the paragraph says is speaking. For a share or a count with no group ("Ninety-seven percent saw ..."), copy the group that was asked or measured
-- scope: the group, place or condition the claim is limited to. When the claim is a finding of a survey, study or report the paragraph names, copy that name with its publisher
-- time: the time frame the claim applies to
+export const CONTEXT_FIELD_RULE = `A reader will see each claim alone. For each claim, copy from the text, word for word, what that reader needs to know what the claim is about:
+- subject: the NAME of the thing, person, organization, place, study or event the claim is about. Look in the headings and in the sentences before the claim, also far before it. Give the most specific name the text gives. A plain noun is not a name ("Output", "Visitors", "Fuel spend"): give the name of the company, place, study or project whose output, visitors or fuel spend it is. This includes first person (I, we, our, ours, us, my, me): copy the name of the person or organization the text says is speaking. For a share or a count with no group ("Ninety-seven percent saw ..."), copy the group that was asked or measured
+- scope: the group, place or condition the claim is limited to. When the claim is a finding or a figure of one survey, study, trial or report the text names, copy that name with its publisher
+- time: the year, period or date the claim is about, as a year, a date or a named period; never a relative one ("a year earlier")
 - baseline: what a comparison or change in the claim is measured against
-Leave out any field the claim's own text already states, and any field the paragraph does not give.`;
+Leave out any field the claim's own text already states, and any field the text does not give. Never use words that are not in the text.`;
 
 /** The Gemini responseSchema for the context call: one object per claim, its id and four optional strings. */
 export const GEMINI_CONTEXT_CALL_SCHEMA = {
@@ -324,17 +312,69 @@ export const GEMINI_CONTEXT_CALL_SCHEMA = {
   },
 } as const;
 
-/** The context call's prompt for one paragraph and the claims taken from it (ids and texts only). */
-export function contextCallPrompt(paragraph: string, claims: ReadonlyArray<{ id: string; text: string }>): string {
-  return `You are given a paragraph and claims taken from it.
+/** The context call's prompt for one text and the claims taken from it (ids and texts only). */
+export function contextCallPrompt(text: string, claims: ReadonlyArray<{ id: string; text: string }>): string {
+  return `You are given a text and claims taken from it.
 ${CONTEXT_FIELD_RULE}
 
-Paragraph: ${JSON.stringify(paragraph)}
+Text: ${JSON.stringify(text)}
 
 Claims:
 ${claims.map((c) => JSON.stringify({ id: c.id, text: c.text })).join('\n')}
 
 Return a JSON array with one object per claim: "id" (the claim's id) and any of "subject", "scope", "time", "baseline".`;
+}
+
+/** What the same-subject question can answer (sameSubjectPrompt). */
+export const SAME_SUBJECT_ANSWERS = ['yes', 'no', 'cannot tell'] as const;
+export type SameSubjectAnswer = (typeof SAME_SUBJECT_ANSWERS)[number];
+
+/** The Gemini responseSchema for the same-subject question. */
+export const GEMINI_SAME_SUBJECT_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    claimIsAbout: { type: 'STRING' },
+    evidenceIsAbout: { type: 'STRING' },
+    same: { type: 'STRING', enum: [...SAME_SUBJECT_ANSWERS] },
+  },
+  required: ['claimIsAbout', 'evidenceIsAbout', 'same'],
+  propertyOrdering: ['claimIsAbout', 'evidenceIsAbout', 'same'],
+} as const;
+
+/** The longest excerpt of one source the same-subject question shows. */
+const SAME_SUBJECT_EXCERPT_CHARS = 1500;
+
+/**
+ * The question asked about a claim the judge has just called contradicted, and only
+ * then: is that evidence about the same subject and the same time as the claim? The
+ * judge's own request is not changed by it.
+ */
+export function sameSubjectPrompt(
+  claim: Pick<Claim, 'text' | 'context'>,
+  explanation: string,
+  sources: ReadonlyArray<{ title: string; uri: string; snippet?: string }>,
+): string {
+  const about = contextEntries(claim).map(([field, value]) => `- ${FIELD_LABELS[field]}: ${value.trim()}`).join('\n');
+  return `A fact checker called a claim contradicted. Check only one thing: is the evidence about the same subject and the same time as the claim?
+
+Claim: ${JSON.stringify(claim.text)}
+${about ? `What the claim is about, copied from the text it was taken from:\n${about}` : 'The text it was taken from says nothing more about it.'}
+
+Why it was called contradicted: ${JSON.stringify(explanation)}
+
+Evidence:
+${sources.map((s, i) => `[${i + 1}] ${s.title} (${s.uri})\n${(s.snippet ?? '').slice(0, SAME_SUBJECT_EXCERPT_CHARS)}`).join('\n')}
+
+Answer with JSON: "claimIsAbout" (the subject and time of the claim, or unknown), "evidenceIsAbout" (the subject and time of the evidence that contradicts it) and "same".
+"yes": the contradicting evidence is about the very thing the claim is about, at the time the claim speaks of. A claim about a general fact needs no named subject.
+"no": it is about another thing of the same kind, or another period.
+"cannot tell": the claim does not say what it is about, so nobody can know.`;
+}
+
+/** The answer in a reply to sameSubjectPrompt, or undefined when it holds none. */
+export function sameSubjectAnswerOf(reply: unknown): SameSubjectAnswer | undefined {
+  const same = (Array.isArray(reply) ? reply[0] : reply) as { same?: unknown } | null | undefined;
+  return SAME_SUBJECT_ANSWERS.find((a) => a === same?.same);
 }
 
 /**
@@ -396,10 +436,16 @@ export function normaliseForMatch(text: string): string {
     .trim();
 }
 
+/** Markdown marks a model leaves out when it copies a heading or a bold word ("## The *Lind* Lighthouse"). */
+const MARKS = /[*_`#]+/g;
+const withoutMarks = (text: string): string => normaliseForMatch(text.replace(MARKS, ''));
+
 /**
- * The context fields that survive the check against `paragraph`, or undefined
+ * The context fields that survive the check against `paragraph` (the text the
+ * context call was given), or undefined
  * when none does. A field survives only when it is a non-empty string whose
- * normalised text is a substring of the normalised paragraph. Anything else (an
+ * normalised text is a substring of the normalised paragraph, markdown marks left
+ * out on both sides. Anything else (an
  * invented phrase, a near miss, an empty or non-string value, an unknown key, a
  * context that is not an object) is dropped. A kept value is the model's text
  * with its whitespace collapsed.
@@ -407,15 +453,15 @@ export function normaliseForMatch(text: string): string {
 export function checkContextFields(context: unknown, paragraph: string): ClaimContext | undefined {
   if (typeof context !== 'object' || context === null || Array.isArray(context)) return undefined;
   if (typeof paragraph !== 'string') return undefined;
-  const haystack = normaliseForMatch(paragraph);
+  const haystack = withoutMarks(paragraph);
   if (haystack === '') return undefined;
   const out: ClaimContext = {};
   for (const field of CONTEXT_FIELDS) {
     const value = (context as Record<string, unknown>)[field];
     if (typeof value !== 'string') continue;
-    const needle = normaliseForMatch(value);
+    const needle = withoutMarks(value);
     if (needle === '' || !haystack.includes(needle)) continue;
-    out[field] = value.replace(/\s+/g, ' ').trim();
+    out[field] = value.replace(MARKS, '').replace(/\s+/g, ' ').trim();
   }
   return Object.keys(out).length > 0 ? out : undefined;
 }

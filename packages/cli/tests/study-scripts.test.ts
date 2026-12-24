@@ -338,7 +338,7 @@ describe('context-fields-study.mjs', () => {
       seen.push({ url, body });
       if (url.startsWith('https://api.parallel.ai/')) return json({ search_id: 's', results: [{ url: 'https://councils.example/budget', title: 'Budget', excerpts: ['Road repair spend fell 12% in 2025.'] }] });
       const text = body.includes('decompose') ? extraction
-        : body.includes('You are given a paragraph') ? contextReply
+        : body.includes('You are given a text and claims') ? contextReply
           : '{"status":"supported","sourcesAddressClaim":true,"explanation":"ok"}';
       return json({ candidates: [{ content: { role: 'model', parts: [{ text }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1 } });
     }) as typeof fetch;
@@ -359,14 +359,14 @@ describe('context-fields-study.mjs', () => {
       const search = JSON.parse(parallel[0].body);
       expect(search.objective).toContain('(context from the text it was taken from: The coastal councils)');
       expect(search.search_queries[search.search_queries.length - 1]).toBe('coastal councils');
-      // One context call for the one paragraph, asking about the two claims with "their"; c3 has no reference word.
-      const contextCalls = seen.filter((r) => r.body.includes('You are given a paragraph'));
+      // One context call for the text, asking about every claim.
+      const contextCalls = seen.filter((r) => r.body.includes('You are given a text and claims'));
       expect(contextCalls).toHaveLength(1);
       const asked = JSON.parse(contextCalls[0].body).contents[0].parts[0].text as string;
       expect(asked).toContain('"id":"c1"');
       expect(asked).toContain('"id":"c2"');
-      expect(asked).not.toContain('"id":"c3"');
-      const judge = seen.filter((r) => !r.url.startsWith('https://api.parallel.ai/') && !r.body.includes('decompose') && !r.body.includes('You are given a paragraph'));
+      expect(asked).toContain('"id":"c3"');
+      const judge = seen.filter((r) => !r.url.startsWith('https://api.parallel.ai/') && !r.body.includes('decompose') && !r.body.includes('You are given a text and claims'));
       expect(judge).toHaveLength(1);
       const prompt = JSON.parse(judge[0].body).contents[0].parts[0].text as string;
       expect(prompt).toContain('CONTEXT RULE');

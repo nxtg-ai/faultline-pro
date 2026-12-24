@@ -169,14 +169,18 @@ describe('claim to paragraph mapping', () => {
     expect(claimParagraph(repeated, 'Their ticket revenue rose 9% against the previous winter.')).toBeUndefined();
   });
 
-  it('drops a field found only in another paragraph (subject in paragraph 1, claim from paragraph 2)', () => {
-    const claims: Claim[] = [{ id: 'c1', text: 'Their ticket revenue rose 9% against the previous winter.', type: 'fact', importance: 3, context: { subject: 'Northwind Rail', baseline: 'the previous winter' } }];
-    const out = checkExtractedContext(TWO, claims);
-    // "the previous winter" is in paragraph 2 but also in the claim text; it is kept: the check is on the paragraph.
-    expect(out[0].context).toEqual({ baseline: 'the previous winter' });
-    const onlyP1 = checkExtractedContext(TWO, [{ ...claims[0], context: { subject: 'Northwind Rail' } }]);
-    expect(onlyP1[0]).not.toHaveProperty('context');
-    expect(onlyP1[0].text).toBe(claims[0].text);
+  it('keeps a field from any paragraph of the text, and drops one the text does not hold', () => {
+    const claim: Claim = { id: 'c1', text: 'Their ticket revenue rose 9% against the previous winter.', type: 'fact', importance: 3 };
+    const out = checkExtractedContext(TWO, [{ ...claim, context: { subject: 'Northwind Rail', scope: 'Southwind Ferries', baseline: 'the previous winter' } }]);
+    expect(out[0].context).toEqual({ subject: 'Northwind Rail', baseline: 'the previous winter' });
+    expect(out[0].text).toBe(claim.text);
+  });
+
+  it('a heading or a bold name copied without its marks is in the text; a mark is never kept', () => {
+    const claim: Claim = { id: 'c1', text: 'Twelve keepers lived there.', type: 'fact', importance: 3 };
+    const text = '## The *Lind Lighthouse*\n\nThe tower was raised in **1861**.\n\nTwelve keepers lived there.';
+    expect(checkExtractedContext(text, [{ ...claim, context: { subject: 'The Lind Lighthouse', time: '**1861**' } }])[0].context).toEqual({ subject: 'The Lind Lighthouse', time: '1861' });
+    expect(checkExtractedContext(text, [{ ...claim, context: { subject: 'The Reed Lighthouse' } }])[0]).not.toHaveProperty('context');
   });
 
   it('keeps a field from the claim\'s own paragraph', () => {
@@ -184,9 +188,9 @@ describe('claim to paragraph mapping', () => {
     expect(out[0].context).toEqual({ subject: 'Their ticket revenue' });
   });
 
-  it('a claim of a multi-paragraph input with no paragraph keeps no context', () => {
-    const out = checkExtractedContext(TWO, [{ id: 'c3', text: 'Northwind Rail ticket revenue rose 9%.', type: 'fact', importance: 3, context: { subject: 'Northwind Rail' } }]);
-    expect(out[0]).not.toHaveProperty('context');
+  it('a claim reworded past any sentence keeps what the text holds', () => {
+    const out = checkExtractedContext(TWO, [{ id: 'c3', text: 'Ticket revenue rose 9%.', type: 'fact', importance: 3, context: { subject: 'Northwind Rail', time: 'in the 2025 season' } }]);
+    expect(out[0].context).toEqual({ subject: 'Northwind Rail' });
   });
 
   it('leaves claims without context, and every claim\'s text, id and order, unchanged', () => {

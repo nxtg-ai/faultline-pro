@@ -502,6 +502,21 @@ export function firstPersonVerdict<T extends VerificationResult>(
   return out;
 }
 
+/** The explanation a claim carries when what spoke against it was about something else, or nobody can know what the claim is about. */
+export const OTHER_SUBJECT_EXPLANATION =
+  'The sources that disagree speak of another subject or another period, so they do not show that this statement is wrong. It is not confirmed either.';
+export const SUBJECT_UNKNOWN_EXPLANATION =
+  'The sources found give something else, but the text does not say clearly enough what this statement is about, so they do not show that it is wrong.';
+
+/**
+ * `result` for a claim the judge called contradicted from evidence about another
+ * subject or period ('no'), or one that does not say what it is about ('cannot
+ * tell'): `unverified`, with the sources kept so the reader can look. Never billed.
+ */
+export function otherSubjectVerdict<T extends VerificationResult>(result: T, answer: 'no' | 'cannot tell'): T {
+  return { ...result, status: 'unverified', explanation: answer === 'no' ? OTHER_SUBJECT_EXPLANATION : SUBJECT_UNKNOWN_EXPLANATION };
+}
+
 /** The explanation a citation claim carries when the reference gives no title and no DOI, so no search can tell which work it means. */
 export const REFERENCE_UNNAMED_EXPLANATION =
   'This reference was read without a title or a DOI. The search found work by these authors, but that does not show that the cited work exists. Add its title or DOI to have it checked.';

@@ -1,0 +1,123 @@
+// GoPMO 1.18.11.7.162: "contradicted" stands only on evidence about the same subject and time as the claim.
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const generateContent = vi.fn();
+vi.mock('@google/genai', () => ({ GoogleGenAI: class { models = { generateContent }; } }));
+
+import { retrieveThenVerify } from '../cli/verify-runner';
+import { isInventedLabel, scan } from '../cli/scan';
+import { registerProvider } from '../providers/registry';
+import { sameSubjectAnswerOf, sameSubjectPrompt } from '../lib/claim-context';
+import { isBillableVerdict, OTHER_SUBJECT_EXPLANATION, SUBJECT_UNKNOWN_EXPLANATION } from '../lib/verdict-guard';
+import { askSameSubject } from '../services/geminiService';
+import { captureUsage } from '../lib/usage-sink';
+import type { Claim, VerificationResult } from '../types';
+
+const claim: Claim = { id: 'c1', text: 'Output rose 12% that year.', type: 'fact', importance: 3, context: { subject: 'Northwind Mills', time: '2024' } };
+const SOURCE = { title: 'Southwind Mills annual report', uri: 'https://example.org/southwind', snippet: 'Output rose 3% in 2024.' };
+const retriever = { name: 'fixture-search', retrieve: async () => [SOURCE] };
+
+const judgeWith = (status: VerificationResult['status'], ask?: (...a: unknown[]) => Promise<unknown>, extra: Partial<VerificationResult> = {}) => {
+  const asked: unknown[][] = [];
+  const provider = {
+    name: 'judge', modelId: 'judge-model',
+    verifyClaimGrounded: async () => ({ claimId: 'c1', status, explanation: 'The report gives 3%.', sources: [SOURCE], ...extra }),
+    ...(ask ? { askSameSubject: async (...a: unknown[]) => { asked.push(a); return ask(...a); } } : {}),
+  };
+  return { provider: provider as never, asked };
+};
+
+describe('the same-subject question', () => {
+  it('yes: the claim stays contradicted, with the judge\'s words and sources', async () => {
+    const { provider, asked } = judgeWith('contradicted', async () => 'yes');
+    const r = await retrieveThenVerify(claim, provider, 'gemini', retriever as never);
+    expect(r).toMatchObject({ status: 'contradicted', explanation: 'The report gives 3%.', sources: [SOURCE] });
+    expect(asked).toEqual([[claim, 'The report gives 3%.', [SOURCE]]]);
+  });
+
+  it.each([['no', OTHER_SUBJECT_EXPLANATION], ['cannot tell', SUBJECT_UNKNOWN_EXPLANATION]])('%s: the claim reads unverified, keeps its sources and is not billed', async (answer, explanation) => {
+    const { provider } = judgeWith('contradicted', async () => answer);
+    const r = await retrieveThenVerify(claim, provider, 'gemini', retriever as never);
+    expect(r).toMatchObject({ status: 'unverified', explanation, sources: [SOURCE], provenance: { retriever: 'fixture-search' } });
+    expect(r.apiError).toBeUndefined();
+    expect(isBillableVerdict(r)).toBe(false);
+  });
+
+  it('no answer: the claim was not checked, never called false', async () => {
+    const { provider } = judgeWith('contradicted', async () => { throw new Error('503 provider down'); });
+    const r = await retrieveThenVerify(claim, provider, 'gemini', retriever as never);
+    expect(r).toMatchObject({ status: 'unverified', apiError: true });
+    expect(isBillableVerdict(r)).toBe(false);
+  });
+
+  it.each(['supported', 'mixed', 'unverified'] as const)('%s: never asked', async (status) => {
+    const { provider, asked } = judgeWith(status, async () => 'no');
+    expect((await retrieveThenVerify(claim, provider, 'gemini', retriever as never)).status).toBe(status);
+    expect(asked).toEqual([]);
+  });
+
+  it('a cited work is never asked about, and a provider that cannot ask keeps its verdict', async () => {
+    const { provider, asked } = judgeWith('contradicted', async () => 'no');
+    const work = { ...claim, citation: { title: 'The Slow Quay' } } as Claim;
+    expect((await retrieveThenVerify(work, provider, 'gemini', retriever as never)).status).toBe('contradicted');
+    expect(asked).toEqual([]);
+    expect((await retrieveThenVerify(claim, judgeWith('contradicted').provider, 'openai', retriever as never)).status).toBe('contradicted');
+  });
+
+  it('the question holds the claim, what it is about, why it was called false and the evidence', () => {
+    const p = sameSubjectPrompt(claim, 'The report gives 3%.', [SOURCE]);
+    for (const part of ['"Output rose 12% that year."', '- Subject: Northwind Mills', '- Time: 2024', '"The report gives 3%."', '[1] Southwind Mills annual report (https://example.org/southwind)', 'Output rose 3% in 2024.']) expect(p).toContain(part);
+    expect(sameSubjectPrompt({ text: 'Water boils at 90 C at sea level.' }, 'x', [])).toContain('says nothing more about it');
+  });
+
+  it('only the three answers count', () => {
+    expect(sameSubjectAnswerOf({ same: 'yes' })).toBe('yes');
+    expect(sameSubjectAnswerOf([{ same: 'cannot tell' }])).toBe('cannot tell');
+    for (const reply of [{ same: 'maybe' }, {}, null, 'yes', []]) expect(sameSubjectAnswerOf(reply)).toBeUndefined();
+  });
+});
+
+describe('askSameSubject on Gemini', () => {
+  const reply = (text: string, finishReason = 'STOP') => ({ text, candidates: [{ content: { parts: [{ text }] }, finishReason }], usageMetadata: { promptTokenCount: 900, candidatesTokenCount: 40, thoughtsTokenCount: 60 } });
+  beforeEach(() => generateContent.mockReset());
+
+  it('one call on the judge\'s model, held to the three answers, with its cost recorded', async () => {
+    generateContent.mockResolvedValue(reply('{"claimIsAbout":"Northwind","evidenceIsAbout":"Southwind","same":"no"}'));
+    const { result, legs } = await captureUsage(() => askSameSubject(claim, 'x', [SOURCE], 'k'));
+    expect(result).toBe('no');
+    expect(generateContent).toHaveBeenCalledTimes(1);
+    expect(generateContent.mock.calls[0]![0].config.responseSchema.properties.same.enum).toEqual(['yes', 'no', 'cannot tell']);
+    expect(legs).toEqual([expect.objectContaining({ callType: 'same-subject:gemini', inputTokens: 900, outputTokens: 100, isGrounding: false })]);
+  });
+
+  it.each([['an answer outside the three', reply('{"same":"perhaps"}')], ['no JSON', reply('no idea')], ['a cut-off reply', reply('{"same":"no"}', 'MAX_TOKENS')]])('%s: rejects, so the claim reads not checked', async (_name, r) => {
+    generateContent.mockResolvedValue(r);
+    await expect(askSameSubject(claim, 'x', [SOURCE], 'k')).rejects.toThrow();
+  });
+});
+
+describe('a bare address never becomes a claim with a label of ours', () => {
+  const TEXT = 'Northwind Harbour Office counted 40 ships in 2025.\n\nhttps://example.org/a\nhttps://example.org/b\n\nSource 2 is a leaflet.';
+
+  it('scan(): the label is dropped, the statement stays', async () => {
+    registerProvider('label-fixture', () => ({
+      name: 'Label fixture', modelId: 'fixture-v1',
+      extractClaims: async (): Promise<Claim[]> => ['Northwind Harbour Office counted 40 ships in 2025.', 'Northwind reference 1', 'Harbour Office link'].map((text, i) => ({ id: `c${i + 1}`, text, type: 'fact', importance: 2 })),
+      verifyClaim: async (c: Claim) => ({ claimId: c.id, status: 'supported', explanation: 'ok', sources: [] }),
+      generateCritiqueAndPrompt: async () => ({ critique: '', improvedPrompt: '' }),
+    }) as never);
+    const saved = process.env.GEMINI_API_KEY; process.env.GEMINI_API_KEY = 'fixture-unused';
+    try {
+      const claims = (await scan(TEXT, 'label-fixture')).claims.map((c) => c.text);
+      expect(claims).toContain('Northwind Harbour Office counted 40 ships in 2025.');
+      expect(claims.filter((c) => /reference 1|office link/i.test(c))).toEqual([]);
+    } finally { if (saved === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = saved; }
+  });
+
+  it('a statement, and a label the text itself holds, are not such a label', () => {
+    expect(isInventedLabel(TEXT, 'Northwind reference 1')).toBe(true);
+    expect(isInventedLabel(TEXT, 'Reference 2')).toBe(true);
+    expect(isInventedLabel(TEXT, 'Source 2')).toBe(false);
+    for (const t of ['Northwind relies on three sources.', 'The report cites 12 references.', 'Northwind counted 40 ships in 2025.', 'Oslo is linked to Bergen by 2 links']) expect(isInventedLabel(TEXT, t)).toBe(false);
+  });
+});

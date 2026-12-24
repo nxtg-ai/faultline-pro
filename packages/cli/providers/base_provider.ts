@@ -1,3 +1,4 @@
+import type { SameSubjectAnswer } from '../lib/claim-context';
 import type { Claim, VerificationResult, Source, RetrievalStatus } from '../types';
 
 export interface ImageInput {
@@ -63,14 +64,14 @@ export interface LLMProvider {
   /** Extract atomic claims from text (and optional image). */
   extractClaims(text: string, image?: ImageInput): Promise<Claim[]>;
   /**
-   * The context call (optional): one request for one paragraph and the claims
-   * taken from it that hold a reference word (cli/scan.ts addClaimContext).
+   * The context call (optional): one request for a text and the claims taken
+   * from it (cli/scan.ts addClaimContext).
    * Resolves to the model's reply as parsed JSON, an array of
    * `{ id, subject?, scope?, time?, baseline? }`; nothing in it is trusted, the
-   * scan checks every field against the paragraph. A provider without it gives
+   * scan checks every field against the text. A provider without it gives
    * no claim context.
    */
-  extractContext?(paragraph: string, claims: ReadonlyArray<{ id: string; text: string }>): Promise<unknown>;
+  extractContext?(text: string, claims: ReadonlyArray<{ id: string; text: string }>): Promise<unknown>;
   /** Verify a single claim and return its status + explanation. */
   verifyClaim(claim: Claim): Promise<VerificationResult>;
   /**
@@ -85,6 +86,13 @@ export interface LLMProvider {
    * the single-provider hot path byte-for-byte unchanged.
    */
   verifyClaimGrounded?(claim: Claim, sources: Source[], opts?: GroundedVerifyOptions): Promise<VerificationResult>;
+  /**
+   * Asked (optional) only about a claim this provider's grounded judge has just called
+   * contradicted: is that evidence about the same subject and time as the claim
+   * (lib/claim-context.ts sameSubjectPrompt)? Rejects when no answer came. A provider
+   * without it keeps its verdict.
+   */
+  askSameSubject?(claim: Claim, explanation: string, sources: Source[]): Promise<SameSubjectAnswer>;
   /** Generate a critique of failed claims and a reinforced prompt. */
   generateCritiqueAndPrompt(originalText: string, failedClaims: Claim[]): Promise<CritiqueResult>;
 }

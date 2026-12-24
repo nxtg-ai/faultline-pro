@@ -22,8 +22,8 @@ import type { GroundingMode } from './grounding.js';
 import { consensusVerify, type NamedProvider } from '../consensus/consensus_engine.js';
 import { classifyApiError } from '../providers/extraction-error.js';
 import { OUT_OF_CREDITS_VERIFY_MESSAGE } from '../services/verify-error.js';
-import { abstainWithoutSource, firstPersonVerdict, guardVerdict, isNotCheckable, referenceNotFoundVerdict, unnamedReferenceVerdict } from '../lib/verdict-guard.js';
-import { isUnnamedReference } from '../lib/citation.js';
+import { abstainWithoutSource, firstPersonVerdict, guardVerdict, isNotCheckable, otherSubjectVerdict, referenceNotFoundVerdict, unnamedReferenceVerdict } from '../lib/verdict-guard.js';
+import { isCitationClaim, isUnnamedReference } from '../lib/citation.js';
 import { attachEvidence, type EvidenceOptions } from '../evidence/passage.js';
 import { attachIndependentEvidence, type IndependentEvidenceOptions } from '../evidence/independent.js';
 import { checkCitationDoi, DOI_RETRIEVER, resolveDoiCheck, type DoiCheckOptions } from '../evidence/doi.js';
@@ -578,6 +578,10 @@ function notCheckedResult(claim: Claim, explanation: string, reason: Verificatio
  * judged exactly as before. A claim with `ownLink` (its source sentence holds
  * its own link) is judged with the own-link line (`ownLinkRule`); any other
  * claim's judge request is unchanged.
+ *
+ * A claim that comes back contradicted gets one more question, when the provider
+ * can answer it (askSameSubject): is that evidence about the same subject and time?
+ * Unless the answer is yes, the claim reads unverified (otherSubjectVerdict).
  */
 export async function retrieveThenVerify(
   claim: Claim,
@@ -632,6 +636,16 @@ export async function retrieveThenVerify(
   if (!judged || typeof judged !== 'object') return notCheckedResult(claim, 'Verify failed.', 'provider_error');
   // A judge that reported its own failure (a 429, an unreadable reply) is not checked; it keeps its reason.
   if (judged.apiError === true) return { ...judged, claimId: claim.id, provenance: undefined };
+  // "Contradicted" stands only on evidence about the same subject and time. Asked after
+  // the judge, whose request is unchanged, and only then. No answer: the claim is not checked.
+  if (judged.status === 'contradicted' && !isCitationClaim(claim) && typeof provider.askSameSubject === 'function') {
+    try {
+      const answer = await provider.askSameSubject(claim, judged.explanation ?? '', sources);
+      if (answer !== 'yes') judged = otherSubjectVerdict(judged, answer);
+    } catch (err) {
+      return notCheckedResult(claim, sanitizeVerifyError(err), classifyApiError(err));
+    }
+  }
   const own = judged.provenance;
   const retrieverModel = (retriever as { model?: unknown }).model;
   return {

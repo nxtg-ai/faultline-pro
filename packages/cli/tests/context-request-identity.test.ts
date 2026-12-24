@@ -179,7 +179,7 @@ const OWN_LINK_LINE = '\n\n    This sentence cites its own source. If that sourc
 const CONTEXT_BLOCK = /\n\n {4}CONTEXT RULE:[\s\S]*?neither supports nor contradicts the claim\./;
 const NORTHWIND_P1 = 'Northwind Rail reported a record winter season across the coastal routes. Their ticket revenue rose 9% against the previous winter.';
 
-describe('a whole scan: extraction is main\'s; the context call runs only for reference words', () => {
+describe('a whole scan: extraction is main\'s; one context call holds the text and its claims', () => {
   it('the fixture was captured from main, on the same model, with no context call', () => {
     expect(scanFixture.capturedFrom).toMatch(/^origin\/main [0-9a-f]{7}$/);
     expect(scanFixture.geminiModel).toBe(fixture.geminiModel);
@@ -192,7 +192,7 @@ describe('a whole scan: extraction is main\'s; the context call runs only for re
     }
   });
 
-  it('claims with no reference word: the extraction, search and judge requests are main\'s; a subject that is only a common noun is asked about once, and no answer changes nothing', async () => {
+  it('claims with nothing to add: one context call, and with no answer the extraction, search and judge requests are main\'s', async () => {
     const c = scanFixture.cases[0];
     const got = await capture.captureScanRequests(engine, c.text, c.extractionReply);
     expect(got.extraction).toEqual(c.extraction);
@@ -204,7 +204,7 @@ describe('a whole scan: extraction is main\'s; the context call runs only for re
     expect(got.extraction[0]).not.toMatch(/context|subject:|\\"subject\\"/i);
   });
 
-  it('a paragraph with a reference word: extraction is still main\'s; one context call for that paragraph and that claim only', async () => {
+  it('a checked field: extraction is still main\'s, and only that claim\'s search and judge change', async () => {
     const c = scanFixture.cases[1];
     const contextReply = JSON.stringify([{ id: 'c2', subject: 'Northwind Rail', baseline: 'the previous winter', time: 'in the 2025 season' }]);
     const got = await capture.captureScanRequests(engine, c.text, c.extractionReply, { contextReply });
@@ -212,10 +212,8 @@ describe('a whole scan: extraction is main\'s; the context call runs only for re
 
     expect(got.context).toHaveLength(1);
     const asked = promptOf(got.context[0]);
-    expect(asked).toContain(JSON.stringify(NORTHWIND_P1));
+    expect(asked).toContain(`Text: ${JSON.stringify(c.text)}`);
     expect(asked).toContain('{"id":"c2","text":"Their ticket revenue rose 9% against the previous winter."}');
-    expect(asked).not.toContain('"id":"c1"');
-    expect(asked).not.toContain('Average fares');
 
     // Searches: every claim but c2 sends main's; c2's adds the checked subject and not the invented time.
     const isC2 = (s: string) => s.includes('Their ticket revenue');
@@ -254,13 +252,14 @@ describe('a whole scan: extraction is main\'s; the context call runs only for re
     const c = scanFixture.cases[1];
     const got = await capture.captureScanRequests(engine, c.text, c.extractionReply, { contextReply: 'not json at all' });
     expect(got.extraction).toEqual(c.extraction);
-    expect(got.context).toHaveLength(1);
+    // Once for all claims, then once as two halves.
+    expect(got.context).toHaveLength(3);
     onlyC2HasTheSentenceBefore(got, c);
   });
 
-  it('a context reply with a field the paragraph does not hold, or for a claim not asked about: none of it is kept', async () => {
+  it('a context reply with a field the text does not hold, or for a claim not asked about: none of it is kept', async () => {
     const c = scanFixture.cases[1];
-    const contextReply = JSON.stringify([{ id: 'c2', subject: 'Southwind Ferries' }, { id: 'c1', subject: 'Northwind Rail' }]);
+    const contextReply = JSON.stringify([{ id: 'c2', subject: 'Southwind Ferries' }, { id: 'c99', subject: 'Northwind Rail' }]);
     const got = await capture.captureScanRequests(engine, c.text, c.extractionReply, { contextReply });
     expect(JSON.stringify(got)).not.toContain('Southwind');
     onlyC2HasTheSentenceBefore(got, c);
