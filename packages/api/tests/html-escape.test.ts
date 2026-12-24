@@ -11,12 +11,8 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import '../src/server.js'; // loaded here, so no test pays for it inside its time limit
 import { esc, escHtml } from '../src/lib/html.js';
-
-// The route tests import the whole server inside the test. Under the pre-push suite at
-// load average ~45 on NXTG-AI that first import alone passed the 5 s default (ET13 timed
-// out twice on 2026-10-12 and passed 3/3 alone). Same fix as accuracy-g0-runner.test.ts.
-vi.setConfig({ testTimeout: 30_000 });
 
 // ── esc() unit tests ──────────────────────────────────────────────────────────
 
@@ -161,7 +157,8 @@ describe('Route HTML responses — escape integration', () => {
     // The page itself must not contain bare unescaped < in visible text content
     // (script/style tags are expected — check that the body element is present)
     expect(res.body).toContain('</html>');
-  });
+    // The page starts git, which reads the whole history from a disk that may be busy.
+  }, 30_000);
 
   it('ET15: GET /claims/view with a search query containing < is escaped in the response', async () => {
     const { buildServer } = await import('../src/server.js');

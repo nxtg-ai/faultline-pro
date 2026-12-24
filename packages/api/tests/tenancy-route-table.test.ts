@@ -11,7 +11,7 @@
 //  - red controls: the sweep flags a deliberately unguarded data route, the
 //    no-key check flags an open route, and a route with no declaration (or an
 //    unlisted public one) cannot register.
-import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import Fastify from 'fastify';
 import type { FastifyInstance, RouteOptions } from 'fastify';
 import { buildServer } from '../src/server.js';
@@ -37,6 +37,10 @@ const CANARY = 'CANARYA9q2';
 
 beforeAll(() => { process.env.FAULTLINE_CUSTOMER_KEYS = 'on'; });
 afterAll(() => { delete process.env.FAULTLINE_CUSTOMER_KEYS; });
+
+// Nothing here is about another host's answer, and a slow network would fail the test.
+beforeAll(() => { vi.stubGlobal('fetch', async () => { throw new TypeError('no network in this test'); }); });
+afterAll(() => { vi.unstubAllGlobals(); });
 
 interface RouteRow { method: string; url: string; access: string | undefined; schema: RouteOptions['schema'] }
 

@@ -3,6 +3,9 @@
  * Targets gaps in store/keys, store/audit, store/usage, auth edge cases, upload audit.
  */
 import { describe, it, expect, vi, beforeEach, afterEach, beforeAll, afterAll } from 'vitest';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { buildServer } from '../src/server.js';
 import { getKeyStore, resetKeyStore } from '../src/store/keys.js';
 import { getAuditLogger, resetAuditLogger, hashInput } from '../src/store/audit.js';
@@ -128,17 +131,20 @@ describe('AuditLogger unit', () => {
     expect(logger.getEntries().length).toBe(0);
   });
 
-  it('C12. file write triggered when FAULTLINE_AUDIT_PATH is set', async () => {
-    const appendFileSyncMock = vi.fn();
-    vi.doMock('node:fs', () => ({ appendFileSync: appendFileSyncMock }));
-    // Write via logger with path set
-    process.env.FAULTLINE_AUDIT_PATH = '/tmp/test-audit.log';
-    resetAuditLogger();
-    getAuditLogger().log({ timestamp: new Date().toISOString(), keyId: 'k', endpoint: '/x', method: 'GET', statusCode: 200, latencyMs: 1 });
-    // Verify entry was logged (the mock may or may not intercept fs depending on module cache)
-    expect(getAuditLogger().getEntries().length).toBe(1);
-    delete process.env.FAULTLINE_AUDIT_PATH;
-    vi.doUnmock('node:fs');
+  it('C12. file write triggered when FAULTLINE_AUDIT_PATH is set', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'fl-audit-'));
+    process.env.FAULTLINE_AUDIT_PATH = join(dir, 'audit.log');
+    try {
+      resetAuditLogger();
+      getAuditLogger().log({ timestamp: new Date().toISOString(), keyId: 'k', endpoint: '/x', method: 'GET', statusCode: 200, latencyMs: 1 });
+      expect(getAuditLogger().getEntries().length).toBe(1);
+      const lines = readFileSync(join(dir, 'audit.log'), 'utf8').trim().split('\n');
+      expect(lines).toHaveLength(1);
+      expect(JSON.parse(lines[0])).toMatchObject({ keyId: 'k', endpoint: '/x', statusCode: 200 });
+    } finally {
+      delete process.env.FAULTLINE_AUDIT_PATH;
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

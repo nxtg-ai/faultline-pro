@@ -284,7 +284,8 @@ describe('E2E smoke — full API surface', () => {
     // Give fire-and-forget dispatch time to complete.
     // dispatchWebhook calls _sleep(0) = setTimeout(0) before fetch; setImmediate
     // fires before setTimeout, so we must wait past the setTimeout queue.
-    await new Promise(resolve => setTimeout(resolve, 20));
+    await vi.waitFor(() => expect(mockFetch).toHaveBeenCalled(), { timeout: 4_000 });
+    await new Promise(resolve => setTimeout(resolve, 20)); // a second delivery would show here
 
     expect(mockFetch).toHaveBeenCalledOnce();
     const [url, init] = mockFetch.mock.calls[0] as [string, RequestInit];

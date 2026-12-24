@@ -1,5 +1,6 @@
 import { defineConfig } from 'vitest/config';
 import path from 'path';
+import { MEMORY_TMP } from '../../vitest.memory-tmp';
 
 export default defineConfig({
   resolve: {
@@ -8,9 +9,7 @@ export default defineConfig({
     },
   },
   test: {
-    // No test here measures speed. On a busy machine the default 5 seconds failed one or two of 8,000, a different one each time.
-    testTimeout: 30_000,
-    hookTimeout: 30_000,
+    env: MEMORY_TMP,
     globals: true,
     environment: 'jsdom',
     setupFiles: ['./tests/setup.ts'],

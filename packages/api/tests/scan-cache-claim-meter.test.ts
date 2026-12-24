@@ -84,6 +84,10 @@ let app: FastifyInstance;
 beforeAll(() => { process.env.FAULTLINE_CUSTOMER_KEYS = 'on'; });
 afterAll(() => { delete process.env.FAULTLINE_CUSTOMER_KEYS; });
 
+// Nothing here is about another host's answer, and a slow network would fail the test.
+beforeAll(() => { vi.stubGlobal('fetch', async () => { throw new TypeError('no network in this test'); }); });
+afterAll(() => { vi.unstubAllGlobals(); });
+
 beforeEach(async () => {
   saved = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
   dir = mkdtempSync(join(tmpdir(), 'fl-cache-meter-'));

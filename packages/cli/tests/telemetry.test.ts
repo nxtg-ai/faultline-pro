@@ -5,6 +5,7 @@
  * NEXUS: N-226 (opt-in telemetry, no PII, fire-and-forget)
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import '../cli/telemetry.js'; // loaded here, so no test pays for it inside its time limit
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -80,6 +81,9 @@ describe('sendTelemetry — disabled', () => {
 
 // ── sendTelemetry — enabled ───────────────────────────────────────────────────
 
+/** The event is sent after the call returns. Wait for the send itself, not for a fixed time. */
+const sent = (n = 1) => vi.waitFor(() => expect(vi.mocked(fetch).mock.calls.length).toBeGreaterThanOrEqual(n), { timeout: 4_000 });
+
 describe('sendTelemetry — enabled', () => {
   let tmpDir: string;
 
@@ -99,14 +103,15 @@ describe('sendTelemetry — enabled', () => {
   it('TEL-S1: calls fetch when telemetry is enabled', async () => {
     const { sendTelemetry } = await import('../cli/telemetry.js');
     sendTelemetry({ version: '0.5.3', provider: 'gemini', exit_status: 0, eval_count: 3 });
-    await new Promise((r) => setTimeout(r, 50));
+    await sent();
+    await new Promise((r) => setTimeout(r, 50)); // a second one would show here
     expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1);
   });
 
   it('TEL-S2: sends to /events endpoint', async () => {
     const { sendTelemetry } = await import('../cli/telemetry.js');
     sendTelemetry({ version: '0.5.3', provider: 'openai', exit_status: 0, eval_count: 7 });
-    await new Promise((r) => setTimeout(r, 50));
+    await sent();
     const url = vi.mocked(fetch).mock.calls[0]?.[0] as string;
     expect(url).toMatch(/\/events$/);
   });
@@ -114,7 +119,7 @@ describe('sendTelemetry — enabled', () => {
   it('TEL-S3: payload contains only whitelisted fields', async () => {
     const { sendTelemetry } = await import('../cli/telemetry.js');
     sendTelemetry({ version: '0.5.3', provider: 'claude', exit_status: 0, eval_count: 2 });
-    await new Promise((r) => setTimeout(r, 50));
+    await sent();
     const payload = capturedPayload();
     expect(payload).not.toBeNull();
     for (const key of Object.keys(payload!)) {
@@ -125,7 +130,7 @@ describe('sendTelemetry — enabled', () => {
   it('TEL-S4: provider field is in allowed set', async () => {
     const { sendTelemetry } = await import('../cli/telemetry.js');
     sendTelemetry({ version: '0.5.3', provider: 'gemini', exit_status: 0, eval_count: 0 });
-    await new Promise((r) => setTimeout(r, 50));
+    await sent();
     const payload = capturedPayload();
     expect(ALLOWED_PROVIDERS.has(payload!.provider as string)).toBe(true);
   });
@@ -133,7 +138,7 @@ describe('sendTelemetry — enabled', () => {
   it('TEL-S5: os_platform is in allowed set', async () => {
     const { sendTelemetry } = await import('../cli/telemetry.js');
     sendTelemetry({ version: '0.5.3', provider: 'mock', exit_status: 0, eval_count: 0 });
-    await new Promise((r) => setTimeout(r, 50));
+    await sent();
     const payload = capturedPayload();
     expect(ALLOWED_PLATFORMS.has(payload!.os_platform as string)).toBe(true);
   });
@@ -141,7 +146,7 @@ describe('sendTelemetry — enabled', () => {
   it('TEL-S6: install_id is a valid UUID format', async () => {
     const { sendTelemetry } = await import('../cli/telemetry.js');
     sendTelemetry({ version: '0.5.3', provider: 'gemini', exit_status: 0, eval_count: 0 });
-    await new Promise((r) => setTimeout(r, 50));
+    await sent();
     const payload = capturedPayload();
     expect(payload!.install_id).toMatch(/^[0-9a-f-]{36}$/i);
   });
@@ -149,7 +154,7 @@ describe('sendTelemetry — enabled', () => {
   it('TEL-S7: run_id is a valid UUID format', async () => {
     const { sendTelemetry } = await import('../cli/telemetry.js');
     sendTelemetry({ version: '0.5.3', provider: 'gemini', exit_status: 0, eval_count: 0 });
-    await new Promise((r) => setTimeout(r, 50));
+    await sent();
     const payload = capturedPayload();
     expect(payload!.run_id).toMatch(/^[0-9a-f-]{36}$/i);
   });
@@ -157,7 +162,7 @@ describe('sendTelemetry — enabled', () => {
   it('TEL-S8: error_code is omitted when not provided', async () => {
     const { sendTelemetry } = await import('../cli/telemetry.js');
     sendTelemetry({ version: '0.5.3', provider: 'gemini', exit_status: 0, eval_count: 1 });
-    await new Promise((r) => setTimeout(r, 50));
+    await sent();
     const payload = capturedPayload();
     expect('error_code' in payload!).toBe(false);
   });
@@ -165,7 +170,7 @@ describe('sendTelemetry — enabled', () => {
   it('TEL-S9: error_code is included when provided', async () => {
     const { sendTelemetry } = await import('../cli/telemetry.js');
     sendTelemetry({ version: '0.5.3', provider: 'gemini', exit_status: 1, eval_count: 0, error_code: 'API_ERROR' });
-    await new Promise((r) => setTimeout(r, 50));
+    await sent();
     const payload = capturedPayload();
     expect(payload!.error_code).toBe('API_ERROR');
   });
@@ -192,7 +197,7 @@ describe('install_id reuse', () => {
     const { sendTelemetry } = await import('../cli/telemetry.js');
     sendTelemetry({ version: '0.5.3', provider: 'gemini', exit_status: 0, eval_count: 0 });
     sendTelemetry({ version: '0.5.3', provider: 'gemini', exit_status: 0, eval_count: 0 });
-    await new Promise((r) => setTimeout(r, 50));
+    await sent(2);
 
     const calls = vi.mocked(fetch).mock.calls;
     if (calls.length >= 2) {

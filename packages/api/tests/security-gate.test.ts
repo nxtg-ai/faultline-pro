@@ -318,13 +318,15 @@ describe('security-gate CLI and committed files', () => {
     expect(cli('--sarif', `bearer=${bearerFile}`, '--baseline', write('b1.json', { entries: [SECRET_ENTRY] })).status).toBe(0);
     expect(cli('--sarif', `bearer=${join(dir, 'gone.sarif')}`, '--baseline', write('b2.json', { entries: [] })).status).toBe(2);
     expect(cli('--bogus', 'x').status).toBe(2);
-  });
+    // Starts node four times, which on a busy machine can take longer than the default 5 seconds.
+  }, 30_000);
 
   it('SG-41 the process exits 1 on an unaccepted advisory', () => {
     const r = cli('--npm', write('audit.json', audit([HIGH])), '--accepted', write('accepted.json', []));
     expect(r.status).toBe(1);
     expect(r.stdout).toContain('UNACCEPTED HIGH: GHSA-xcpc-8h2w-3j85');
-  });
+    // Starts node, as SG-40 does.
+  }, 30_000);
 
   it('SG-42 security/baseline.json is valid: 120 bearer entries, every one with a disposition and reason', () => {
     const baseline = JSON.parse(readFileSync(join(REPO_ROOT, 'security/baseline.json'), 'utf8'));

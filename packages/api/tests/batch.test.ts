@@ -278,8 +278,8 @@ describe('POST /scan/batch — Analytics + webhooks', () => {
     });
     expect(res.statusCode).toBe(200);
 
-    // Allow microtask queue / async dispatch to flush
-    await new Promise((r) => setTimeout(r, 30));
+    // Dispatch is fire-and-forget: wait for it
+    await vi.waitFor(() => expect(vi.mocked(fetch)).toHaveBeenCalled(), { timeout: 4_000 });
 
     // fetch should be called for each of the 2 succeeded scans
     expect(vi.mocked(fetch).mock.calls.length).toBeGreaterThan(0);

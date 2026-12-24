@@ -164,7 +164,7 @@ describe('POST /admin/verify-claims: judgeModel names the model that judged', ()
       expect(sdk.models.filter((m) => m === FALLBACK)).toHaveLength(2);
       expect(spendRows().length).toBeGreaterThan(0);
     });
-  }, 30_000);
+  });
 
   it('Google arm, primary rate-limited: the fallback judges, and judgeModel says so', async () => {
     await withServer(async (server) => {
@@ -178,7 +178,7 @@ describe('POST /admin/verify-claims: judgeModel names the model that judged', ()
       expect(res.json().results[0].usage.costUsd).toBeCloseTo(
         2 * (90 * rate.inputPerM + 20 * rate.outputPerM) / 1_000_000 + rate.groundingPerQuery!, 10);
     });
-  }, 30_000);
+  });
 
   it('fallback rate-limited too: not checked, no judge model, never the primary', async () => {
     sdk.fallbackFails = true;
@@ -190,7 +190,7 @@ describe('POST /admin/verify-claims: judgeModel names the model that judged', ()
       }
       expect(sdk.models).toEqual([PRIMARY, FALLBACK, PRIMARY, FALLBACK]);
     });
-  }, 30_000);
+  });
 });
 
 describe('GET /health names the judge fallback model', () => {

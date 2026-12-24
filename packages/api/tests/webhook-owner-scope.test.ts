@@ -90,6 +90,15 @@ function resetAll() {
   resetClaimIndex();
 }
 
+/**
+ * Dispatch runs after the call returns. Wait for the deliveries a test expects, not for a fixed
+ * time, and then long enough for one too many to show.
+ */
+async function delivered(n = 1): Promise<void> {
+  await vi.waitFor(() => expect(deliveries().length).toBeGreaterThanOrEqual(n), { timeout: 4_000 });
+  await flush();
+}
+
 /** URLs fetch was called with, and the parsed bodies. */
 function deliveries(): Array<{ url: string; body: Record<string, unknown>; raw: string }> {
   return vi.mocked(fetch).mock.calls.map(([url, init]) => {
@@ -151,7 +160,7 @@ describe('webhook delivery is scoped to the scan owner', () => {
     await register(server, b.key.key, 'https://b.example.com/hook', ['scan.complete']);
 
     await scanAs(server, a.key.key, { text: CLAIM_TEXT, provider: 'mock' });
-    await flush();
+    await delivered();
 
     const sent = deliveries();
     expect(sent.length).toBe(1);
@@ -167,7 +176,7 @@ describe('webhook delivery is scoped to the scan owner', () => {
     await register(server, a.key.key, 'https://a.example.com/hook', ['scan.complete']);
 
     await scanAs(server, second.key, { text: CLAIM_TEXT, provider: 'mock' });
-    await flush();
+    await delivered();
     expect(deliveries().map((d) => d.url)).toEqual(['https://a.example.com/hook']);
   });
 
@@ -205,7 +214,7 @@ describe('webhook delivery is scoped to the scan owner', () => {
     expect(deliveries()).toEqual([]);
 
     await scanAs(server, one.key, { text: CLAIM_TEXT, provider: 'mock' });
-    await flush();
+    await delivered();
     expect(deliveries().map((d) => d.url)).toEqual(['https://one.example.com/hook']);
   });
 
@@ -219,7 +228,7 @@ describe('webhook delivery is scoped to the scan owner', () => {
     expect(deliveries()).toEqual([]);
 
     await scanAs(server, ADMIN, { text: CLAIM_TEXT, provider: 'mock' }, 'fpwebuser0001');
-    await flush();
+    await delivered();
     expect(deliveries().map((d) => d.url)).toEqual(['https://web.example.com/hook-u1']);
   });
 
@@ -293,7 +302,7 @@ describe('a Gemini-grounded result reaches no webhook', () => {
     const res = await scanAs(server, a.key.key, { text: CLAIM_TEXT, provider: 'gemini' });
     // The submitter still gets the full result in the response.
     expect(res.body).toContain(EXPLANATION);
-    await flush();
+    await delivered();
 
     const sent = deliveries();
     expect(sent.length).toBe(1);
@@ -318,7 +327,7 @@ describe('a Gemini-grounded result reaches no webhook', () => {
   it('WG-4. a scheduled job posting to its own webhookUrl sends the minimal event for a grounded result', async () => {
     const job = getJobStore().create({ text: CLAIM_TEXT, provider: 'gemini', schedule: '*/5 * * * *', webhookUrl: 'https://job.example.com/hook', owner: { keyId: 'admin', caller: null } });
     await getJobScheduler().triggerJob(job.id);
-    await flush();
+    await delivered();
 
     const sent = deliveries();
     expect(sent.length).toBe(1);
@@ -411,7 +420,7 @@ describe('ownership holds for the whole delivery, on every route, for live keys 
     });
     expect(res.statusCode).toBe(201);
     await getJobScheduler().triggerJob(JSON.parse(res.body).id);
-    await flush();
+    await delivered();
     expect(deliveries().map((d) => d.url)).toEqual(['https://a.example.com/hook']);
   });
 
@@ -432,7 +441,7 @@ describe('ownership holds for the whole delivery, on every route, for live keys 
     await register(server, b.key.key, 'https://b.example.com/hook', ['scan.complete']);
     const res = await run(server, a.key.key);
     expect(res.statusCode).toBe(200);
-    await flush();
+    await delivered();
     const urls = deliveries().map((d) => d.url);
     expect(urls).toContain('https://a.example.com/hook');
     expect(urls).not.toContain('https://b.example.com/hook');
@@ -468,7 +477,7 @@ describe('ownership holds for the whole delivery, on every route, for live keys 
     await register(server, a.key.key, 'https://a.example.com/hook', ['scan.failed']);
     const owner = { keyId: a.key.id, caller: `${a.key.id}\u0000${a.key.id}` };
     fireWebhookEvent('scan.failed', { error: `provider said: ${EXPLANATION} see ${GROUNDING_URI} ${'x'.repeat(600)}` }, owner);
-    await flush();
+    await delivered();
     const sent = deliveries();
     expect(sent.length).toBe(1);
     expect(sent[0].raw).not.toContain('vertexaisearch');
@@ -517,7 +526,7 @@ describe('notification settings belong to their key', () => {
     getNotificationStore().setPrefs(a.id, ['scan.completed'], 'https://a.example.com/n', null);
     const s = getScheduleStore().create({ name: 'nightly', cron: '0 9 * * *', text: CLAIM_TEXT }, a.id);
     await getScheduleRunner().runSchedule(s);
-    await flush();
+    await delivered();
     const sent = deliveries().filter((d) => d.url === 'https://a.example.com/n');
     expect(sent.length).toBe(1);
     expect(sent[0].body.grounded).toBe(true);
@@ -532,7 +541,7 @@ describe('notification settings belong to their key', () => {
     getWebhookStore().create('https://a.example.com/hook', ['compliance.gate_failed'], 's', undefined, 3, 500, { keyId: a.key.id, caller: `${a.key.id}\u0000${a.key.id}` });
     const res = await server.inject({ method: 'POST', url: '/scan/compliance-gate', headers: { 'x-api-key': a.key.key, 'content-type': 'application/json' }, body: JSON.stringify({ text: CLAIM_TEXT, provider: 'gemini', projectName: 'P1' }) });
     expect(res.statusCode).toBe(422);
-    await flush();
+    await delivered();
     const sent = deliveries();
     expect(sent.length).toBe(1);
     const data = sent[0].body.data as Record<string, unknown>;
@@ -576,7 +585,7 @@ describe('round 3: scan ids, job and notification ownership, error text', () => 
     const scanId = JSON.parse(res.body).scanId;
     expect(typeof scanId).toBe('string');
     expect(scanId.length).toBeGreaterThan(5);
-    await flush();
+    await delivered();
     const data = deliveries()[0].body.data as Record<string, unknown>;
     expect(data.scanId).toBe(scanId);
   });
@@ -628,7 +637,7 @@ describe('round 3: scan ids, job and notification ownership, error text', () => 
     const owner = { keyId: a.key.id, caller: `${a.key.id}\u0000${a.key.id}` };
     fireWebhookEvent('scan.failed', { error: `Gemini grounded response: ${EXPLANATION}` }, owner);
     fireWebhookEvent('scan.failed', { error: 'All providers circuit-broken.' }, owner);
-    await flush();
+    await delivered(2);
     const errors = deliveries().map((d) => (d.body.data as { error: string }).error);
     expect(errors).toContain('Scan failed (provider error).');
     expect(errors).toContain('All providers circuit-broken.');
@@ -642,7 +651,7 @@ describe('round 3: scan ids, job and notification ownership, error text', () => 
     vi.mocked(scan).mockRejectedValueOnce(new Error(`Gemini grounded response: ${EXPLANATION} ${GROUNDING_URI}`));
     const s = getScheduleStore().create({ name: 'nightly', cron: '0 9 * * *', text: CLAIM_TEXT }, a.id);
     await getScheduleRunner().runSchedule(s);
-    await flush();
+    await delivered();
     const sent = deliveries().filter((d) => d.url === 'https://a.example.com/n');
     expect(sent.length).toBe(1);
     expect(sent[0].raw).not.toContain(EXPLANATION);
@@ -709,7 +718,7 @@ describe('every scan route passes the scan\'s owner', () => {
     await register(server, a.key.key, 'https://a.example.com/hook', [event]);
     await register(server, b.key.key, 'https://b.example.com/hook', [event]);
     await run(server, a.key.key);
-    await flush();
+    await delivered();
     const urls = deliveries().map((d) => d.url);
     expect(urls).toContain('https://a.example.com/hook');
     expect(urls).not.toContain('https://b.example.com/hook');
@@ -800,7 +809,7 @@ describe('fire-time filter and the schedule webhookUrl', () => {
     const a = getKeyStore().create('A', ['scan']);
     const s = getScheduleStore().create({ name: 'nightly', cron: '0 9 * * *', text: CLAIM_TEXT, webhookUrl: 'https://a.example.com/sched', notifyEmail: 'owner@example.com' } as never, a.id);
     await getScheduleRunner().runSchedule(s);
-    await flush();
+    await delivered();
     const sent = deliveries().filter((d) => d.url === 'https://a.example.com/sched');
     expect(sent.length).toBe(1);
     expect(sent[0].body.event).toBe('scan.completed');
@@ -844,7 +853,7 @@ describe('fire-time filter and the schedule webhookUrl', () => {
     const { scan } = await import('@nxtg/faultline/cli/scan.js');
     vi.mocked(scan).mockRejectedValue(new Error('provider down'));
     await server.inject({ method: 'POST', url: '/scan/batch', headers: { 'x-api-key': a.key.key, 'content-type': 'application/json' }, body: JSON.stringify({ texts: [CLAIM_TEXT] }) });
-    await flush();
+    await delivered();
     const urls = deliveries().map((d) => d.url);
     expect(urls).toContain('https://a.example.com/hook');
     expect(urls).not.toContain('https://b.example.com/hook');

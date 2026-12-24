@@ -137,7 +137,7 @@ describe('POST /scan: a citation DOI is checked through the guarded fetch', () =
     expect(JSON.stringify(outbound)).not.toContain('Confidential');
     expect(resolved).toEqual(['doi.org']);
     expect(globalFetch).not.toHaveBeenCalled();
-  }, 30_000);
+  });
 
   it('FAULTLINE_DOI_CHECK=off: no lookup, the claim goes to the normal verify', async () => {
     process.env.FAULTLINE_DOI_CHECK = 'off';
@@ -147,7 +147,7 @@ describe('POST /scan: a citation DOI is checked through the guarded fetch', () =
     // The fixture judge cites nothing, so the no-source rule reports it unverified; it is not a DOI verdict.
     expect(body.verifications.c1.status).toBe('unverified');
     expect(body.verifications.c1.provenance?.retriever).not.toBe('doi-resolver');
-  }, 30_000);
+  });
 });
 
 describe('the default DOI check buildServer installs', () => {
