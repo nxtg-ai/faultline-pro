@@ -7,11 +7,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [v0.12.5] — 2026-12-24
+
+A repair release: with your own Gemini key, claims now get sources and verdicts. In 0.12.4 most read `unverified`. The `faultline-mcp` bin starts as before: `npx -y -p @nxtg/faultline faultline-mcp`, with `FAULTLINE_API_KEY` for the hosted API.
+
 ### Changed
 
-- **With your own Gemini key, Faultline now searches first and judges second** (GoPMO 1.18.11.36). One request asked Gemini to search and judge together, and the newer models then mostly answered without searching, which gives no source and so no verdict. Now one request only searches, a second wording is tried once when the first brings no source, and a separate request judges the claim on what was found, with no search tool. On the same 61 claims, 53 true and 8 false (2026-12-24, `gemini-3.5-flash-lite`; 0.12.4 once, this version three times):
+- **With your own Gemini key, Faultline now searches first and judges second** (GoPMO 1.18.11.36). One request asked Gemini to search and judge together, and the newer models then mostly answered without searching, which gives no source and so no verdict. Now one request only searches, a second wording is tried once when the first brings no source, and a separate request judges the claim on what was found, with no search tool. On the same 61 claims, 53 true and 8 false (2026-12-24, `gemini-3.5-flash-lite`; 0.12.4 once, 0.12.5 three times):
 
-  | | 0.12.4 | this version |
+  | | 0.12.4 | 0.12.5 |
   |---|---|---|
   | checks with a source | 4 of 61 | 163 of 183 |
   | true claims read supported | 2 of 53 | 133 of 159 |
