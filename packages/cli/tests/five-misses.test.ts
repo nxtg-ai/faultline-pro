@@ -80,6 +80,55 @@ describe('2. citation codes an AI tool leaves behind are never checked', () => {
   });
 });
 
+describe('2b. a link is not a statement, and a sentence is not checked twice', () => {
+  const texts = async (text: string, claims: string[]): Promise<string[]> => {
+    extracted = claims.map((c, i) => fact(`c${i + 1}`, c));
+    return (await scan(text, NAME)).claims.map((c) => c.text);
+  };
+
+  it('an address or a bare source name the model returns as a claim is left out', async () => {
+    const said = ['Protein shapes can be predicted (https://example.com/a1).', 'The method was introduced in 2017: https://example.org/abs/1706.1'];
+    expect(await texts(`${said.join(' ')}\n\nMore reading:\n- https://example.com/malaria\n- [example.com](https://example.com/b)\n- example.net/c`,
+      ['Protein shapes can be predicted.', 'https://example.com/a1', 'The method was introduced in 2017.', 'https://example.org/abs/1706.1', 'https://example.com/malaria', '[example.com](https://example.com/b)', 'example.net/c']))
+      .toEqual(['Protein shapes can be predicted.', 'The method was introduced in 2017.']);
+  });
+
+  it('a name that looks like a domain is not left out of the comparison', async () => {
+    expect(await texts('Node.js grew 40% in 2025.', ['Grew 40% in 2025.'])).toContain('Node.js grew 40% in 2025.');
+  });
+
+  it('a linked statement the model returns stays a claim', async () => {
+    const linked = '[Revenue grew 40% in 2025](https://example.com/r).';
+    expect(await texts(linked, [linked])).toEqual([linked]);
+  });
+
+  it.each<[string, string, string[]]>([
+    ['a dash', 'K2 is the second-highest mountain \u2014 it was first climbed in 1954.', ['K2 is the second-highest mountain.', 'It was first climbed in 1954.']],
+    ['"and"', 'The plant opened in 1998 and it closed in 2020.', ['The plant opened in 1998.', 'It closed in 2020.']],
+    ['a semicolon, three parts', 'Sales rose 4%; costs fell 2%; profit doubled.', ['Profit doubled.', 'Sales rose 4%.', 'Costs fell 2%.']],
+  ])('a sentence split at %s into parts that hold every word of it is not checked again', async (_name, text, parts) => {
+    expect(await texts(text, parts)).toEqual(parts);
+  });
+
+  it.each<[string, string, string[]]>([
+    ['a condition', 'If rates fall, housing starts rise.', ['Rates fall.', 'Housing starts rise.']],
+    ['a cause', 'The plant closed because demand fell.', ['The plant closed.', 'Demand fell.']],
+    ['a choice', 'The plant closed or it was sold.', ['The plant closed.', 'It was sold.']],
+    ['a changed figure', 'The plant opened in 1998 and it closed in 2020.', ['The plant opened in 1998.', 'It closed in 2021.']],
+    ['a skipped part', 'Sales rose 4%; costs fell 2%; profit doubled.', ['Sales rose 4%.', 'Profit doubled.']],
+    ['a denial', 'It is not so that the plant closed and it was sold.', ['The plant closed.', 'It was sold.']],
+    ['"and" in front of the first part', 'And the plant closed in 2020.', ['The plant closed in 2020 early.']],
+  ])('%s is still checked as written', async (_name, text, parts) => {
+    expect(await texts(text, parts)).toContain(text);
+  });
+
+  it('a part typed opinion covers nothing', async () => {
+    const text = 'The plant opened in 1998 and it closed in 2020.';
+    extracted = [fact('c1', 'The plant opened in 1998.'), fact('c2', 'It closed in 2020.', { type: 'opinion' })];
+    expect((await scan(text, NAME)).claims.map((c) => c.text)).toContain(text);
+  });
+});
+
 describe('3. a sentence the writer says about themselves is labelled so', () => {
   it('scan(): unverified, with first_person and speaker_own_account', async () => {
     extracted = [fact('c1', 'We run 14 kilns in our workshop.')];

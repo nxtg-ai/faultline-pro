@@ -8,10 +8,10 @@ import { join, relative } from 'node:path';
 import type { Claim, VerificationResult, AnalysisState, RetrievalStatus } from '../types.js';
 import { generateComplianceReport, type ComplianceReport } from '../compliance/report_generator.js';
 import { calculateRisk } from '../lib/overall-risk.js';
-import { citationSpans, isInsideReferences } from '../lib/citation.js';
+import { citationSpans, isCitationClaim, isInsideReferences } from '../lib/citation.js';
 import { groundClaims } from '../lib/claim-grounding.js';
 import { stripAiMarkup } from '../lib/ai-markup.js';
-import { checkContextFields, contentTokens, contentWords, contextShapeOf, hasFirstPersonWord, holdsOwnLink, linksOf, needsContext, withoutLinks, withoutUrls } from '../lib/claim-context.js';
+import { checkContextFields, contentTokens, contentWords, contextShapeOf, hasFirstPersonWord, holdsOwnLink, linksOf, needsContext, withoutAddresses, withoutLinks, withoutUrls } from '../lib/claim-context.js';
 import type { LLMProvider } from '../providers/base_provider.js';
 import { runAllRules, runRules, type Finding } from '../rules/index.js';
 import { ExtractionError, isExtractionError, type ExtractionErrorReason } from '../providers/extraction-error.js';
@@ -434,6 +434,15 @@ export function isSourceLabel(sentence: string): boolean {
   });
 }
 
+/** True when a claim's text is only an address or a source's linked name: nothing a source could confirm. */
+function isBareLink(claimText: string): boolean {
+  return addressesOnly(claimText) || isSourceLabel(claimText);
+}
+
+function addressesOnly(text: string): boolean {
+  return text.trim() !== '' && !/[\p{L}\p{N}]/u.test(withoutAddresses(text));
+}
+
 /**
  * Words that make a short sentence a reply, a courtesy or a reaction, not a
  * statement: a sentence of only these ("Yes.", "Thank you.", "Great question!")
@@ -531,8 +540,32 @@ interface CoverageForm {
   normalized: string;
 }
 
-function coverageForm(text: string): CoverageForm {
+/** Addresses are left out, a bare domain kept ("Node.js" is a name): a claim that drops its sentence's link still holds everything the sentence says. */
+function coverageForm(written: string): CoverageForm {
+  const text = withoutAddresses(written, true);
   return { padded: ` ${coverageText(text)} `, negations: negationCount(text), normalized: normalizeSentence(text) };
+}
+
+/**
+ * True when `parts` (the forms of claims that are checked) together hold every word
+ * of `sentence`, in its order, with nothing left over but an "and" between two of
+ * them: "K2 is the second-highest mountain \u2014 it was first climbed in 1954." split in
+ * two. Any other word left over ("if", "because", "or", "not") carries meaning no part
+ * holds, so the sentence is not covered. Numbers count exactly, as in coverageText.
+ */
+function heldInParts(sentence: CoverageForm, parts: readonly CoverageForm[]): boolean {
+  const words = sentence.padded;
+  if (words.trim() === '') return false;
+  const pieces = parts.filter((p) => p.padded.trim() !== '' && words.includes(p.padded));
+  if (pieces.length < 2) return false;
+  // Places a part may start at: each is the space before a word.
+  const reached = new Set([0]);
+  for (const at of reached) {
+    if (at === words.length - 1) return true;
+    if (at > 0 && words.startsWith(' and ', at)) reached.add(at + 4);
+    for (const piece of pieces) if (words.startsWith(piece.padded, at)) reached.add(at + piece.padded.length - 1);
+  }
+  return false;
 }
 
 /**
@@ -616,6 +649,7 @@ export function guaranteeClaimPerSentence(text: string, claims: Claim[]): Claim[
     const factual = carriesCheckableFact(sentence);
     const sentenceForm = coverageForm(sentence);
     if (result.some(c => accountsForSentence(c, formOf(c), sentenceForm, factual))) continue;
+    if (heldInParts(sentenceForm, result.filter(c => c.type === 'fact').map(formOf))) continue;
     // The re-check keeps the importance of a claim that begins like the sentence
     // (the 40-character fingerprint), at least 2 so it stays eligible; else 3.
     const startsLike = result.find(c => {
@@ -882,7 +916,7 @@ export function markFirstPersonSources(text: string, claims: Claim[]): Claim[] {
 async function claimsOfText(input: string, provider: Pick<LLMProvider, 'extractClaims' | 'extractContext'>): Promise<Claim[]> {
   // AI-tool leftovers (citation codes, invisible characters) are not the writer's words: no model and no sentence sees them.
   const text = stripAiMarkup(input);
-  const extracted = await provider.extractClaims(text);
+  const extracted = (await provider.extractClaims(text)).filter((c) => isCitationClaim(c) || !isBareLink(c.text));
   const covered = guaranteeFactCoverage(text, groundClaims(text, extracted, sentencesOf(text).map((s) => s.text)));
   return markSourceSentences(text, markFirstPersonSources(text, markOwnLinks(text, await addClaimContext(text, covered, provider))));
 }
