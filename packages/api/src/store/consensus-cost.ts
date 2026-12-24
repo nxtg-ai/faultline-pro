@@ -107,6 +107,7 @@ export const CALLTYPE_DEFAULT_MODEL: Record<string, string> = {
   'grounded-retrieve:gemini': 'gemini-2.5-flash',
   'critique:gemini':        'gemini-2.5-flash',
   'same-subject:gemini':    'gemini-2.5-flash',
+  'open-figure:gemini':     'gemini-2.5-flash',
   'web_search':             'gpt-4o',
   // A Parallel leg always carries its mode label; this is the default mode, for a leg that lost it.
   'parallel-search':        'parallel-search-advanced',

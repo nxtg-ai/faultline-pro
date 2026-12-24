@@ -436,9 +436,11 @@ export function normaliseForMatch(text: string): string {
     .trim();
 }
 
-/** Markdown marks a model leaves out when it copies a heading or a bold word ("## The *Lind* Lighthouse"). */
-const MARKS = /[*_`#]+/g;
+/** Markdown marks a model leaves out when it copies a heading or a bold word ("## The *Lind* Lighthouse"). A mark inside or after a word is part of a name ("E*TRADE", "C#"). */
+const MARKS = /^[ \t]*#{1,6}[ \t]+|(?<![\p{L}\p{N}])[*_`]+|[*_`]+(?![\p{L}\p{N}*_`])/gmu;
 const withoutMarks = (text: string): string => normaliseForMatch(text.replace(MARKS, ''));
+/** What stands between the two parts of a long text (cli/scan.ts contextWindow): ours, never the customer's words. */
+export const CUT_MARK = '[...]';
 
 /**
  * The context fields that survive the check against `paragraph` (the text the
@@ -460,7 +462,7 @@ export function checkContextFields(context: unknown, paragraph: string): ClaimCo
     const value = (context as Record<string, unknown>)[field];
     if (typeof value !== 'string') continue;
     const needle = withoutMarks(value);
-    if (needle === '' || !haystack.includes(needle)) continue;
+    if (needle === '' || value.includes(CUT_MARK) || !haystack.includes(needle)) continue;
     out[field] = value.replace(MARKS, '').replace(/\s+/g, ' ').trim();
   }
   return Object.keys(out).length > 0 ? out : undefined;

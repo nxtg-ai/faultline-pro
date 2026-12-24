@@ -24,7 +24,7 @@ import { classifyApiError } from '../providers/extraction-error.js';
 import { OUT_OF_CREDITS_VERIFY_MESSAGE } from '../services/verify-error.js';
 import { abstainWithoutSource, firstPersonVerdict, guardVerdict, isNotCheckable, otherSubjectVerdict, referenceNotFoundVerdict, unnamedReferenceVerdict } from '../lib/verdict-guard.js';
 import { isCitationClaim, isUnnamedReference } from '../lib/citation.js';
-import { openFigureVerdict } from '../lib/open-figure.js';
+import { farOpenFigure, OPEN_FIGURE_NOTE } from '../lib/open-figure.js';
 import { attachEvidence, type EvidenceOptions } from '../evidence/passage.js';
 import { attachIndependentEvidence, type IndependentEvidenceOptions } from '../evidence/independent.js';
 import { checkCitationDoi, DOI_RETRIEVER, resolveDoiCheck, type DoiCheckOptions } from '../evidence/doi.js';
@@ -583,8 +583,8 @@ function notCheckedResult(claim: Claim, explanation: string, reason: Verificatio
  * A claim that comes back contradicted gets one more question, when the provider
  * can answer it (askSameSubject): is that evidence about the same subject and time?
  * Unless the answer is yes, the claim reads unverified (otherSubjectVerdict). A
- * supported claim with an open figure far from the one the judge found is put right
- * by code before that (lib/open-figure.ts).
+ * supported claim with an open figure far from one in the judge's explanation gets one
+ * question too (askOpenFigure): is that figure a fair way to put it? If not, it is contradicted.
  */
 export async function retrieveThenVerify(
   claim: Claim,
@@ -639,14 +639,19 @@ export async function retrieveThenVerify(
   if (!judged || typeof judged !== 'object') return notCheckedResult(claim, 'Verify failed.', 'provider_error');
   // A judge that reported its own failure (a 429, an unreadable reply) is not checked; it keeps its reason.
   if (judged.apiError === true) return { ...judged, claimId: claim.id, provenance: undefined };
-  // "Over 11 million" when the judge found 1.4 billion: true word for word, and not what a reader takes from it.
-  judged = openFigureVerdict(claim, judged);
   // "Contradicted" stands only on evidence about the same subject and time. Asked after
   // the judge, whose request is unchanged, and only then. No answer: the claim is not checked.
   if (judged.status === 'contradicted' && !isCitationClaim(claim) && typeof provider.askSameSubject === 'function') {
     try {
       const answer = await provider.askSameSubject(claim, judged.explanation ?? '', sources);
       if (answer !== 'yes') judged = otherSubjectVerdict(judged, answer);
+    } catch (err) {
+      return notCheckedResult(claim, sanitizeVerifyError(err), classifyApiError(err));
+    }
+  } else if (judged.status === 'supported' && !isCitationClaim(claim) && typeof provider.askOpenFigure === 'function' && farOpenFigure(claim.text, judged.explanation ?? '')) {
+    // "Over 11 million" when the judge found 1.4 billion: true word for word, and not what a reader takes from it.
+    try {
+      if (await provider.askOpenFigure(claim, judged.explanation ?? '') === 'no') judged = { ...judged, status: 'contradicted', explanation: `${judged.explanation} ${OPEN_FIGURE_NOTE}` };
     } catch (err) {
       return notCheckedResult(claim, sanitizeVerifyError(err), classifyApiError(err));
     }

@@ -11,6 +11,7 @@ import { isGeminiTruncated, OutputTruncatedError } from '../providers/output-tru
 import type { RetrievalOutcome } from '../providers/base_provider';
 import { RetrievalError } from '../providers/retrieval-error';
 import { abstainWithoutSource, notCheckableVerdict } from '../lib/verdict-guard';
+import { GEMINI_OPEN_FIGURE_SCHEMA, openFigureAnswerOf, openFigurePrompt } from '../lib/open-figure';
 import { GEMINI_CONTEXT_CALL_SCHEMA, GEMINI_SAME_SUBJECT_SCHEMA, contextCallPrompt, contextJudgeBlock, ownLinkJudgeLine, sameSubjectAnswerOf, sameSubjectPrompt, type SameSubjectAnswer } from '../lib/claim-context';
 
 const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
@@ -724,33 +725,31 @@ ${sourcesRule ? `
 };
 
 /**
- * The question asked about a claim this judge has just called contradicted
- * (lib/claim-context.ts sameSubjectPrompt): is the evidence about the same subject
- * and time? The judge's model, ceiling and rate-limit fallback. Resolves to the
- * answer; throws when the call failed, was cut off or gave none.
+ * One short question to the judge about its own verdict: the judge's model, ceiling and
+ * rate-limit fallback, held to `schema`. Resolves to the answer `read` finds; throws when
+ * the call failed, was cut off or gave none.
  */
-export const askSameSubject = async (
-  claim: Claim,
-  explanation: string,
-  sources: Array<{ title: string; uri: string; snippet?: string }>,
-  apiKey: string,
-): Promise<SameSubjectAnswer> => {
+async function askJudge<A>(apiKey: string, prompt: string, schema: unknown, callType: string, read: (reply: unknown) => A | undefined): Promise<A> {
   if (!apiKey) throw new Error('API Key required');
   const { response, model } = await callJudge(getClient(apiKey), (judgeModel) => ({
     model: judgeModel,
-    contents: sameSubjectPrompt(claim, explanation, sources),
-    config: {
-      ...geminiCeilingConfig('verifyGrounded'),
-      responseMimeType: 'application/json',
-      responseSchema: GEMINI_SAME_SUBJECT_SCHEMA,
-    },
+    contents: prompt,
+    config: { ...geminiCeilingConfig('verifyGrounded'), responseMimeType: 'application/json', responseSchema: schema as any },
   }), true);
-  recordGeminiUsage(response, false, 'same-subject:gemini', model);
+  recordGeminiUsage(response, false, callType, model);
   if (isGeminiTruncated(response)) throw new OutputTruncatedError('gemini', 'verifyGrounded');
-  const answer = sameSubjectAnswerOf(JSON.parse(cleanJson(response.text || '')));
-  if (answer === undefined) throw new Error('The same-subject question gave no answer');
+  const answer = read(JSON.parse(cleanJson(response.text || '')));
+  if (answer === undefined) throw new Error(`The ${callType} question gave no answer`);
   return answer;
-};
+}
+
+/** Asked about a claim the judge has just called contradicted: is the evidence about the same subject and time (lib/claim-context.ts sameSubjectPrompt)? */
+export const askSameSubject = (claim: Claim, explanation: string, sources: Array<{ title: string; uri: string; snippet?: string }>, apiKey: string): Promise<SameSubjectAnswer> =>
+  askJudge(apiKey, sameSubjectPrompt(claim, explanation, sources), GEMINI_SAME_SUBJECT_SCHEMA, 'same-subject:gemini', sameSubjectAnswerOf);
+
+/** Asked about a supported claim with a far-off open figure: is it a fair way to put it (lib/open-figure.ts openFigurePrompt)? */
+export const askOpenFigure = (claim: Claim, explanation: string, apiKey: string): Promise<'yes' | 'no'> =>
+  askJudge(apiKey, openFigurePrompt(claim.text, explanation), GEMINI_OPEN_FIGURE_SCHEMA, 'open-figure:gemini', openFigureAnswerOf);
 
 export const generateCritiqueAndPrompt = async (originalText: string, failedClaims: Claim[], apiKey: string): Promise<{ critique: string; improvedPrompt: string }> => {
   if (!apiKey) return { critique: "Auth Error", improvedPrompt: "Missing API Key" };

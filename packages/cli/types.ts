@@ -23,12 +23,10 @@ export interface Claim {
    */
   coverageRecheck?: boolean;
   /**
-   * What the claim depends on from elsewhere in its paragraph: who or what it is
+   * What the claim depends on from elsewhere in the text: who or what it is
    * about, the group or place it is limited to, its time frame, and the baseline
-   * of a comparison. Set only on a claim whose text holds a reference word
-   * (lib/claim-context.ts REFERENCE_WORDS), from a second, separate context call,
-   * and kept only after a code check that each field is an exact substring of the
-   * claim's own paragraph. When set, the search query and the judge prompt carry
+   * of a comparison. It comes from a second, separate context call and is kept only
+   * after a code check that each field is an exact substring of the text. When set, the search query and the judge prompt carry
    * it; when absent, both are exactly as before. The claim text itself is never
    * rewritten. A first-person claim is reported unverified unless a source names
    * its `subject` (verdict-guard.ts firstPersonVerdict).
@@ -64,9 +62,9 @@ export interface Claim {
   // to identify logical dependencies when this is added.
 }
 
-/** A claim's context fields (Claim.context). Each is text copied from the claim's own paragraph. */
+/** A claim's context fields (Claim.context). Each is text copied from the customer's text. */
 export interface ClaimContext {
-  /** Who or what the claim is about, when its text names it only by a pronoun or a short reference. */
+  /** Who or what the claim is about, when its own text does not name it. */
   subject?: string;
   /** The group, place or condition the claim is limited to. */
   scope?: string;

@@ -18,7 +18,7 @@
  * Per run:
  *   1. extraction: extractForFullScan(paragraph), the scan's extraction with its
  *      sentence coverage (guaranteeClaimPerSentence) and, on the change, the
- *      context call for claims with a reference word and the context check. A
+ *      context call and the context check. A
  *      failed extraction is recorded and judges nothing. The context call is not
  *      paced separately.
  *   2. mapping: the sentence's index among splitSentences(paragraph); the claims

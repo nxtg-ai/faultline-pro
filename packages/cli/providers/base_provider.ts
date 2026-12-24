@@ -93,6 +93,12 @@ export interface LLMProvider {
    * without it keeps its verdict.
    */
   askSameSubject?(claim: Claim, explanation: string, sources: Source[]): Promise<SameSubjectAnswer>;
+  /**
+   * Asked (optional) only about a supported claim whose open figure is far from one in the
+   * judge's explanation (lib/open-figure.ts farOpenFigure): is it a fair way to state that
+   * figure? Rejects when no answer came. A provider without it keeps its verdict.
+   */
+  askOpenFigure?(claim: Claim, explanation: string): Promise<'yes' | 'no'>;
   /** Generate a critique of failed claims and a reinforced prompt. */
   generateCritiqueAndPrompt(originalText: string, failedClaims: Claim[]): Promise<CritiqueResult>;
 }

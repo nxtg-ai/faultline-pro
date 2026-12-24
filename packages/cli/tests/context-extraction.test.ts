@@ -247,10 +247,10 @@ describe('a scan asks for the context of every claim, from the whole text', () =
     expect(judged.find((c) => c.id === 'c2')?.context).toEqual({ subject: 'The Lakeside water board', baseline: 'the year before' });
   });
 
-  // The five true claims of the 12-24 proof that were called false had no word that points back: nobody asked what they were about.
+  // A true sentence with no word that points back was called false, because nobody asked what it was about.
   it('a sentence that reads as complete gets the name in the heading above it', async () => {
-    const text = '## The Lind Lighthouse\n\nThe tower was raised in 1861.\n\nTwelve keepers lived there in 1890.';
-    extracted = [{ id: 'c1', text: 'Twelve keepers lived there in 1890.', type: 'fact', importance: 3 }];
+    const text = '## The Lind Lighthouse\n\nThe tower was raised in 1861.\n\nTwelve keepers lived there.';
+    extracted = [{ id: 'c1', text: 'Twelve keepers lived there.', type: 'fact', importance: 3 }];
     contextReply = [{ id: 'c1', subject: 'The Lind Lighthouse', time: '1861' }];
     const r = await scan(text, 'context-fixture');
     expect(r.claims.find((c) => c.id === 'c1')?.context).toEqual({ subject: 'The Lind Lighthouse', time: '1861' });
@@ -296,6 +296,31 @@ describe('a scan asks for the context of every claim, from the whole text', () =
       const r = await scan(TEXT, 'context-fixture');
       for (const c of r.claims) expect(c).not.toHaveProperty('context');
     }
+  });
+
+  it('the same sentence once plain and once bold counts as said twice', async () => {
+    const text = '## Northwind\n\nSales fell 10% in May.\n\n## Southwind\n\n**Sales fell 10% in May.**';
+    const asked: string[] = [];
+    await addClaimContext(text, [{ id: 'c1', text: 'Sales fell 10% in May.', type: 'fact', importance: 3 }], { extractContext: async (_t: string, cs: ReadonlyArray<{ id: string }>) => { asked.push(...cs.map((c) => c.id)); return []; } });
+    expect(asked).toEqual([]);
+  });
+
+  it('two claims with one id get no context: nobody can tell which one the answer is for', async () => {
+    const twins: Claim[] = [{ ...base[0], id: 'c1' }, { ...base[2], id: 'c1' }];
+    const out = await addClaimContext(TEXT, twins, { extractContext: async () => [{ id: 'c1', subject: 'The Lakeside water board' }] });
+    for (const c of out) expect(c).not.toHaveProperty('context');
+  });
+
+  it('a long text: a call holds 15,000 characters before its first claim and its last claim in full', async () => {
+    const filler = 'Quiet words fill this part of the report without a figure. '.repeat(200);
+    const long = `Output rose 41% that year${', in every one of the northern harbours and their yards'.repeat(80)}.`;
+    const text = `Lakeside report\n\n${filler.repeat(3)}\n\n## Region North\n\n${filler}\n\n${long}\n\n${filler.repeat(3)}`;
+    let seen = '';
+    await addClaimContext(text, [{ id: 'c1', text: long, type: 'fact', importance: 3 }], { extractContext: async (t: string) => { seen = t; return []; } });
+    expect(long.length).toBeGreaterThan(3_000);
+    expect(seen).toContain('## Region North');
+    expect(seen).toContain(long);
+    expect(seen.length).toBeLessThan(text.length);
   });
 
   it('a call that failed for all claims is answered for the half that works', async () => {

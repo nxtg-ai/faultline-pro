@@ -1,16 +1,16 @@
 /**
  * "Over 11 million cubic yards" when the sources give 1.4 billion: read word for word
  * that is true, and a judge says so about three times in four, yet no reader takes it
- * that way. This is the code check on a supported claim that gives an open figure
- * ("over", "more than", "at least", "fewer than" ...): the judge's own explanation names
- * the figure it found, and when that one, in the same unit, is far away on the open side,
- * the claim is not supported. The judge's request is unchanged and no call is made.
+ * that way. A supported claim with an open figure ("over", "more than", "at least",
+ * "fewer than" ...) whose explanation names a far larger (or smaller) figure in the same
+ * unit is looked at again. Code cannot tell whether that other figure counts the same
+ * thing ("paid more than $2 million in fines", "revenue of $4.5 billion"), so it only
+ * decides when to ask (farOpenFigure); the judge answers (openFigurePrompt). Few claims
+ * get here, and the judge's own request is unchanged.
  */
-import type { VerificationResult } from '../types.js';
 
-/** From this many times the claim's figure on, it no longer describes the fact; from FAR_WRONG on, it is wrong. */
+/** From this many times the claim's figure on, the question is asked. */
 const FAR = 3;
-const FAR_WRONG = 10;
 
 const SIZE: Readonly<Record<string, number>> = { thousand: 1e3, million: 1e6, billion: 1e9, trillion: 1e12 };
 const FIGURE = '(?<![\\p{L}\\p{N}.,])([$€£]?)(\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?)\\s*(thousand|million|billion|trillion)?\\s*(%|percent(?![\\p{L}])|(?:\\p{L}[\\p{L}-]*(?:\\s+\\p{L}[\\p{L}-]*)?)?)';
@@ -23,7 +23,7 @@ const NO_UNIT: ReadonlySet<string> = new Set(['in', 'of', 'to', 'and', 'or', 'by
 interface Figure { value: number; unit: string[] }
 
 function figureOf(money: string, digits: string, size: string | undefined, after: string): Figure {
-  const unit = /^(?:%|percent)/iu.test(after) ? ['%'] : after.toLowerCase().split(/\s+/).filter(Boolean);
+  const unit = /^(?:%|percent(?!\p{L}))/iu.test(after) ? ['%'] : after.toLowerCase().split(/\s+/).filter(Boolean);
   const words = unit.slice(0, unit.findIndex((w) => NO_UNIT.has(w)) === -1 ? unit.length : unit.findIndex((w) => NO_UNIT.has(w)));
   return { value: Number(digits.replace(/,/g, '')) * (SIZE[size?.toLowerCase() ?? ''] ?? 1), unit: [...(money ? [money] : []), ...words.map((w) => (w.length > 3 ? w.replace(/s$/, '') : w))] };
 }
@@ -37,30 +37,48 @@ function sameUnit(a: Figure, b: Figure): boolean {
   return !['cubic', 'square'].includes(a.unit[0]!) || a.unit[1] === b.unit[1];
 }
 
-/** How many times the figure found lies past the claim's open one, or undefined when the two cannot be compared. */
-export function openFigureGap(claimText: string, explanation: string): { times: number; tooLow: boolean } | undefined {
+/** True when the explanation of a supported claim gives a figure in the claim's unit at least FAR times past its one open figure. */
+export function farOpenFigure(claimText: string, explanation: string): boolean {
   const open = [...claimText.matchAll(OPEN)];
   // Two open figures: nobody can tell which one the explanation speaks of.
-  if (open.length !== 1) return undefined;
+  if (open.length !== 1) return false;
   const m = open[0]!;
   const said = figureOf(m[2]!, m[3]!, m[4], m[5] ?? '');
+  if (!(said.value > 0)) return false;
   const tooLow = !DOWNWARD.test(m[1]!);
-  if (!(said.value > 0)) return undefined;
-  const found = [...explanation.matchAll(ANY)].map((x) => figureOf(x[1]!, x[2]!, x[3], x[4] ?? '')).filter((f) => f.value > 0 && f.value !== said.value && sameUnit(said, f));
-  if (found.length === 0) return undefined;
-  // The figure nearest to the claim's decides, so one other number in the explanation never marks a good claim.
-  const times = Math.min(...found.map((f) => (tooLow ? f.value / said.value : said.value / f.value)));
-  return times > 0 ? { times, tooLow } : undefined;
+  return [...explanation.matchAll(ANY)].map((x) => figureOf(x[1]!, x[2]!, x[3], x[4] ?? ''))
+    .some((f) => f.value > 0 && sameUnit(said, f) && (tooLow ? f.value / said.value : said.value / f.value) >= FAR);
 }
 
-/** `result` with a supported open figure that is far off marked mixed, or contradicted from FAR_WRONG times on; anything else unchanged. */
-export function openFigureVerdict<T extends VerificationResult>(claim: { text: string; citation?: unknown }, result: T): T {
-  if (result.status !== 'supported' || claim.citation) return result;
-  const gap = openFigureGap(claim.text, result.explanation ?? '');
-  if (gap === undefined || gap.times < FAR) return result;
-  return {
-    ...result,
-    status: gap.times >= FAR_WRONG ? 'contradicted' : 'mixed',
-    explanation: `${result.explanation} The figure in the text is about ${Math.round(gap.times)} times too ${gap.tooLow ? 'low' : 'high'}.`,
-  };
+/** The Gemini responseSchema for the open-figure question. */
+export const GEMINI_OPEN_FIGURE_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    claimCounts: { type: 'STRING' },
+    evidenceFigure: { type: 'STRING' },
+    fair: { type: 'STRING', enum: ['yes', 'no'] },
+  },
+  required: ['claimCounts', 'evidenceFigure', 'fair'],
+  propertyOrdering: ['claimCounts', 'evidenceFigure', 'fair'],
+} as const;
+
+/** The question asked about a supported claim with a far-off open figure, and only then. */
+export function openFigurePrompt(claimText: string, explanation: string): string {
+  return `A fact checker called a claim supported. Check only the claim's open figure ("over", "more than", "at least", "fewer than" ...).
+
+Claim: ${JSON.stringify(claimText)}
+Why it was called supported: ${JSON.stringify(explanation)}
+
+Answer with JSON: "claimCounts" (the exact quantity the claim's figure counts), "evidenceFigure" (the figure the explanation gives for that same quantity, or none) and "fair".
+fair "yes": the claim's figure is a normal way to state the figure for that quantity, or the explanation gives no other figure for that same quantity. Figures for anything else (another year, a total, a price, a distance, a different group) do not count.
+fair "no": the explanation gives a figure for that very quantity, and the claim's figure is so far from it that a reader would be misled.`;
 }
+
+/** The answer in a reply to openFigurePrompt, or undefined when it holds none. */
+export function openFigureAnswerOf(reply: unknown): 'yes' | 'no' | undefined {
+  const fair = ((Array.isArray(reply) ? reply[0] : reply) as { fair?: unknown } | null | undefined)?.fair;
+  return fair === 'yes' || fair === 'no' ? fair : undefined;
+}
+
+/** Added to the judge's explanation when the figure in the text misleads. */
+export const OPEN_FIGURE_NOTE = 'Word for word the statement is true, but its figure is so far from this one that it misleads.';

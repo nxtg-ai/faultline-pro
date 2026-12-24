@@ -43,6 +43,14 @@ describe('the same-subject question', () => {
     expect(isBillableVerdict(r)).toBe(false);
   });
 
+  it('is asked with the sources the judge saw, never a copy of the customer\'s own text', async () => {
+    const { provider, asked } = judgeWith('contradicted', async () => 'yes');
+    const [a, b] = ['Output rose 12% that year, the best since the war.', 'The mill was rebuilt in brick after the great fire.'];
+    const copy = { title: 'Our own page', uri: 'https://example.org/own', snippet: `${a} ${b}` };
+    await retrieveThenVerify({ ...claim, text: a, sourceSentences: [{ sentence: a, neighbours: [b] }] } as Claim, provider, 'gemini', { name: 'fixture-search', retrieve: async () => [copy, SOURCE] } as never);
+    expect(asked[0]![2]).toEqual([SOURCE]);
+  });
+
   it('no answer: the claim was not checked, never called false', async () => {
     const { provider } = judgeWith('contradicted', async () => { throw new Error('503 provider down'); });
     const r = await retrieveThenVerify(claim, provider, 'gemini', retriever as never);
@@ -90,6 +98,17 @@ describe('askSameSubject on Gemini', () => {
     expect(legs).toEqual([expect.objectContaining({ callType: 'same-subject:gemini', inputTokens: 900, outputTokens: 100, isGrounding: false })]);
   });
 
+  it('a rate limit on the judge goes to its fallback model, as for the judge itself', async () => {
+    vi.resetModules();
+    vi.stubEnv('FAULTLINE_GEMINI_MODEL', 'gemini-3.1-pro-preview'); vi.stubEnv('FAULTLINE_GEMINI_FALLBACK_MODEL', 'gemini-4-carbon');
+    try {
+      const fresh = await import('../services/geminiService');
+      generateContent.mockRejectedValueOnce(Object.assign(new Error('{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}'), { status: 429 })).mockResolvedValueOnce(reply('{"same":"yes"}'));
+      await expect(fresh.askSameSubject(claim, 'x', [SOURCE], 'k')).resolves.toBe('yes');
+      expect(generateContent.mock.calls.map((c) => c[0].model)).toEqual(['gemini-3.1-pro-preview', 'gemini-4-carbon']);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it.each([['an answer outside the three', reply('{"same":"perhaps"}')], ['no JSON', reply('no idea')], ['a cut-off reply', reply('{"same":"no"}', 'MAX_TOKENS')]])('%s: rejects, so the claim reads not checked', async (_name, r) => {
     generateContent.mockResolvedValue(r);
     await expect(askSameSubject(claim, 'x', [SOURCE], 'k')).rejects.toThrow();
@@ -117,6 +136,7 @@ describe('a bare address never becomes a claim with a label of ours', () => {
   it('a statement, and a label the text itself holds, are not such a label', () => {
     expect(isInventedLabel(TEXT, 'Northwind reference 1')).toBe(true);
     expect(isInventedLabel(TEXT, 'Reference 2')).toBe(true);
+    for (const t of ['United Nations source 1', 'Harbour Office source #1']) expect(isInventedLabel(TEXT, t)).toBe(true);
     expect(isInventedLabel(TEXT, 'Source 2')).toBe(false);
     expect(isInventedLabel(TEXT, 'Northwind harbour report source 1')).toBe(true);
     for (const t of ['Northwind cites source 3', 'The harbour was linked to source 2', 'Northwind relies on three sources.', 'The report cites 12 references.', 'Northwind counted 40 ships in 2025.', 'Oslo is linked to Bergen by 2 links']) expect(isInventedLabel(TEXT, t)).toBe(false);

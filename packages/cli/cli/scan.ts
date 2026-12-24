@@ -11,7 +11,7 @@ import { calculateRisk } from '../lib/overall-risk.js';
 import { citationSpans, mergeRepeatedCitations, isCitationClaim, isInsideReferences } from '../lib/citation.js';
 import { groundClaims } from '../lib/claim-grounding.js';
 import { stripAiMarkup } from '../lib/ai-markup.js';
-import { checkContextFields, contentTokens, contentWords as contentWordsOnce, contextShapeOf, hasFirstPersonWord, hasReferenceWord, holdsOwnLink, isLeaningFinding, lastStudyNamed, linksOf, leansOnSentenceBefore, namesNothing, needsContext, normaliseForMatch, withoutAddresses, withoutLinks, withoutUrls } from '../lib/claim-context.js';
+import { CUT_MARK, checkContextFields, contentTokens, contentWords as contentWordsOnce, contextShapeOf, hasFirstPersonWord, hasReferenceWord, holdsOwnLink, isLeaningFinding, lastStudyNamed, linksOf, leansOnSentenceBefore, namesNothing, needsContext, normaliseForMatch, withoutAddresses, withoutLinks, withoutUrls } from '../lib/claim-context.js';
 import type { LLMProvider } from '../providers/base_provider.js';
 import { runAllRules, runRules, type Finding } from '../rules/index.js';
 import { ExtractionError, isExtractionError, type ExtractionErrorReason } from '../providers/extraction-error.js';
@@ -458,7 +458,7 @@ function isBareLink(claimText: string): boolean {
 }
 
 /** A label for a source ("Harbour Office reference 1", "Fleet Register link"): up to seven words, then a word for a source and perhaps its number. */
-const SOURCE_LABEL = /^((?:\S+\s+){0,7})(?:references?|sources?|links?|citations?|footnotes?|urls?|websites?|web\s?pages?)(\s+(?:no\.?\s*)?\d{1,3})?[.:]?$/iu;
+const SOURCE_LABEL = /^((?:\S+\s+){0,7})(?:references?|sources?|links?|citations?|footnotes?|urls?|websites?|web\s?pages?)(\s+(?:no\.?\s*|#)?\d{1,3})?[.:]?$/iu;
 /** Verbs that make a short text a statement about sources ("The report cites source 3"). */
 const SOURCE_VERB = /(?<![\p{L}])(?:cites?|uses?|gives?|lists?|names?|needs?|links?|relies|shows?|says?|comes?|holds?|contains?|includes?|adds?)(?![\p{L}])/iu;
 
@@ -467,8 +467,10 @@ export function isInventedLabel(text: string, claimText: string): boolean {
   const claim = claimText.trim();
   const label = SOURCE_LABEL.exec(claim);
   if (label === null || normaliseForMatch(text).toLowerCase().includes(normaliseForMatch(claim).toLowerCase())) return false;
+  // Capitalised words name ("United Nations source 1"); only the others can be a verb.
+  const plain = label[1]!.split(/\s+/).filter((w) => /^\p{Ll}/u.test(w)).join(' ');
   // A numbered one may hold plain words ("Harbour industry report source 1"); one without a number only names.
-  if (label[2] !== undefined) return !HEADLINE_VERB.test(label[1]!) && !SOURCE_VERB.test(label[1]!);
+  if (label[2] !== undefined) return !HEADLINE_VERB.test(plain) && !SOURCE_VERB.test(plain);
   return label[1]!.split(/\s+/).every((w) => !/^\p{Ll}/u.test(w) || TITLE_SMALL_WORDS.has(w.toLowerCase()));
 }
 
@@ -1022,16 +1024,27 @@ function inWritersWords(text: string, claims: Claim[]): Claim[] {
  * that are exact substrings of `text`, the text its context call was given, after
  * whitespace, quote-mark and markdown normalisation (checkContextFields). A subject
  * or scope that names nothing, or only repeats the claim, is dropped too
- * (namesNothing). Claim text, ids and order are unchanged.
+ * (namesNothing), and so is a time whose year is not one the claim itself gives:
+ * "Output rose 41% in 2024" stands under "Results 2023" and is still about 2024.
+ * Claim text, ids and order are unchanged.
  */
 export function checkExtractedContext(text: string, claims: Claim[]): Claim[] {
   return claims.map((claim) => {
     if (claim.context === undefined) return claim;
     const { context, ...rest } = claim;
-    const entries = Object.entries(checkContextFields(context, text) ?? {}).filter(([field, value]) => (field !== 'subject' && field !== 'scope') || !namesNothing(value, claim.text));
+    const entries = Object.entries(checkContextFields(context, text) ?? {}).filter(([field, value]) => (field === 'time' ? !otherYear(value, claim.text) : (field !== 'subject' && field !== 'scope') || !namesNothing(value, claim.text)));
     const kept = entries.length > 0 ? (Object.fromEntries(entries) as Claim['context']) : undefined;
     return kept ? { ...rest, context: kept } : rest;
   });
+}
+
+const YEAR = /(?<!\d)(?:1[5-9]|20)\d\d(?!\d)/g;
+
+/** True when both give a year and none of the claim's own is in `time`. */
+function otherYear(time: string, claimText: string): boolean {
+  const own: string[] = withoutUrls(claimText).match(YEAR) ?? [];
+  const given: string[] = time.match(YEAR) ?? [];
+  return own.length > 0 && given.length > 0 && !given.some((y) => own.includes(y));
 }
 
 /** How many context calls (addClaimContext) may run at once. */
@@ -1055,7 +1068,7 @@ interface ContextCall { text: string; indexes: number[] }
 function contextWindow(text: string, first: number, last: number): string {
   const from = Math.max(0, first - CONTEXT_BEFORE_CHARS);
   const around = text.slice(from <= CONTEXT_OPENING_CHARS ? 0 : from, last + CONTEXT_AFTER_CHARS);
-  return from <= CONTEXT_OPENING_CHARS ? around : `${text.slice(0, CONTEXT_OPENING_CHARS)}\n\n[...]\n\n${around}`;
+  return from <= CONTEXT_OPENING_CHARS ? around : `${text.slice(0, CONTEXT_OPENING_CHARS)}\n\n${CUT_MARK}\n\n${around}`;
 }
 
 /** The context calls for the claims at `indexes`: in the order of the text, CONTEXT_CALL_CLAIMS at most in one, and in a long text only claims that stand near each other. */
@@ -1067,7 +1080,7 @@ function contextCalls(text: string, claims: Claim[], indexes: number[]): Context
   const placed = indexes.map((i) => {
     const at = sentenceIndexesOfClaimWithFallback(sentences, claims[i]!.text)[0];
     if (at !== undefined && starts[at]! >= 0) last = starts[at]!;
-    return { i, at: last };
+    return { i, at: last, end: last + (at === undefined ? 0 : sentences[at]!.length) };
   });
   const whole = text.length <= CONTEXT_TEXT_CHARS;
   const groups: Array<typeof placed> = [];
@@ -1076,7 +1089,7 @@ function contextCalls(text: string, claims: Claim[], indexes: number[]): Context
     if (group === undefined || group.length >= CONTEXT_CALL_CLAIMS || (!whole && p.at - group[0]!.at > CONTEXT_SPAN_CHARS)) groups.push([p]);
     else group.push(p);
   }
-  return groups.map((g) => ({ text: whole ? text : contextWindow(text, g[0]!.at, g.at(-1)!.at), indexes: g.map((p) => p.i) }));
+  return groups.map((g) => ({ text: whole ? text : contextWindow(text, g[0]!.at, Math.max(...g.map((p) => p.end))), indexes: g.map((p) => p.i) }));
 }
 
 /** The claim without the fields only the scan's own code may set (context, ownLink). */
@@ -1116,7 +1129,7 @@ export async function addClaimContext(
   const { sentences } = layoutOf(text);
   // The same sentence at two places ("It fell 10%." under two companies): nobody can tell which one a claim means.
   const saidTwice = (claim: Claim): boolean => {
-    const own = sentenceIndexesOfClaim(sentences, claim.text).map((n) => sentences[n]!);
+    const own = sentenceIndexesOfClaim(sentences, claim.text).map((n) => sentences[n]!.replace(/[*_`#]/g, '').trim());
     return new Set(own).size < own.length;
   };
   const indexes = clean.map((_, i) => i).filter((i) => (!isCitationClaim(clean[i]!) || needsContext(clean[i]!.text)) && !saidTwice(clean[i]!));

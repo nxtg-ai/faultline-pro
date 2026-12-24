@@ -183,6 +183,25 @@ describe('claim to paragraph mapping', () => {
     expect(checkExtractedContext(text, [{ ...claim, context: { subject: 'The Reed Lighthouse' } }])[0]).not.toHaveProperty('context');
   });
 
+  it('a mark that is part of a name stays: C#, E*TRADE', () => {
+    const claim: Claim = { id: 'c1', text: 'It was released in 2000.', type: 'fact', importance: 3 };
+    for (const name of ['C#', 'E*TRADE', 'snake_case']) expect(checkExtractedContext(`## **${name}**\n\nIt was released in 2000.`, [{ ...claim, context: { subject: name } }])[0].context).toEqual({ subject: name });
+    expect(checkExtractedContext('C was released first.', [{ ...claim, context: { subject: 'C#' } }])[0]).not.toHaveProperty('context');
+  });
+
+  it('a time with another year than the claim\'s own is dropped; one with the same year or for a claim without a year stays', () => {
+    const text = 'Results 2023\n\nOutput rose 41% in 2024, the best since May 2024. Sales fell.';
+    const time = (claimText: string, value: string) => checkExtractedContext(text, [{ id: 'c1', text: claimText, type: 'fact', importance: 3, context: { time: value } }])[0].context;
+    expect(time('Output rose 41% in 2024.', '2023')).toBeUndefined();
+    expect(time('Output rose 41% in 2024.', 'May 2024')).toEqual({ time: 'May 2024' });
+    expect(time('Sales fell.', '2023')).toEqual({ time: '2023' });
+  });
+
+  it('a value that spans our own cut in a long text is not the customer\'s', () => {
+    const claim: Claim = { id: 'c1', text: 'Sales fell.', type: 'fact', importance: 3, context: { subject: 'Northwind [...] Mills' } };
+    expect(checkExtractedContext('Northwind [...] Mills', [claim])[0]).not.toHaveProperty('context');
+  });
+
   it('keeps a field from the claim\'s own paragraph', () => {
     const out = checkExtractedContext(TWO, [{ id: 'c2', text: 'Most of the growth came from weekend travel.', type: 'fact', importance: 3, context: { subject: 'Their ticket revenue' } }]);
     expect(out[0].context).toEqual({ subject: 'Their ticket revenue' });
