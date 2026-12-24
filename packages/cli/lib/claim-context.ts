@@ -283,8 +283,11 @@ Return a JSON array with one object per claim: "id" (the claim's id) and any of 
  */
 export const OWN_LINK_RULE = 'This sentence cites its own source. If that source gives a different number for the same thing, the claim is contradicted, not mixed.';
 
-export function ownLinkJudgeLine(claim: Pick<Claim, 'ownLink'>, indent: string): string {
-  return claim.ownLink === true ? `\n\n${indent}${OWN_LINK_RULE}` : '';
+const HOLDS_FIGURE = new RegExp(`\\d|(?<![\\p{L}])(?:${NUMBER_WORD}|half|third|quarter|hundred|thousand|million|billion|doubled|tripled)(?![\\p{L}])`, 'iu');
+
+/** Only for a claim with a figure: the rule is about numbers, and "contradicted, not mixed" pushed a judge to call a true claim without one false (2026-12-24). */
+export function ownLinkJudgeLine(claim: Pick<Claim, 'ownLink' | 'text'>, indent: string): string {
+  return claim.ownLink === true && HOLDS_FIGURE.test(withoutUrls(claim.text)) ? `\n\n${indent}${OWN_LINK_RULE}` : '';
 }
 
 /**

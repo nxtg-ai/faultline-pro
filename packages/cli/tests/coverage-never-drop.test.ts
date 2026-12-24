@@ -290,8 +290,18 @@ describe('end to end through scan() and the full-scan estimate', () => {
     }
   });
 
-  it('scan(): the sentence as written is verified, and its verdict is not billed', async () => {
+  it('scan(): a claim that only changes a word of its sentence is checked as the sentence, once, and billed once', async () => {
     const result = await scan(`${FIRST} ${HOURS}`, 'gemini', undefined, undefined, undefined, undefined, undefined, { grounding: 'parallel' });
+    expect(result.claims.map((c) => [c.id, c.text])).toEqual([['c1', FIRST], ['c2', HOURS]]);
+    expect(sdk.prompts.some((p) => p.includes(`Claim: "${HOURS}"`))).toBe(true);
+    expect(sdk.prompts.some((p) => p.includes(`Claim: "${DAYS}"`))).toBe(false);
+    expect(billingSummary(result.verifications)).toMatchObject({ billedClaims: 2, unbilled: [] });
+  });
+
+  it('scan(): the sentence as written is verified, and its verdict is not billed', async () => {
+    // Two claims from one sentence: neither stands for it, so the sentence itself is a re-check.
+    sdk.extracted = [{ id: 'c1', text: 'The airline allows refunds for all customers.', type: 'fact', importance: 3 }, { id: 'c2', text: DAYS, type: 'fact', importance: 4 }];
+    const result = await scan(HOURS, 'gemini', undefined, undefined, undefined, undefined, undefined, { grounding: 'parallel' });
     const recheck = result.claims.find((c) => c.coverageRecheck === true);
     expect(recheck?.text).toBe(HOURS);
     const v = result.verifications[recheck!.id];

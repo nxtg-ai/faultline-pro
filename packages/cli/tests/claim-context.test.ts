@@ -152,11 +152,12 @@ describe('claim to paragraph mapping', () => {
     expect(claimParagraph(TWO, 'Northwind Rail reported a record winter season across its coastal routes.')).toBe(P1);
   });
 
-  it('a single-paragraph input: a mapped claim gets the paragraph, an unmapped one gets none', () => {
+  it('a single-paragraph input: a mapped claim gets the paragraph, a reworded one by its words, one that shares nothing gets none', () => {
     expect(claimParagraph(PARA, 'Their “fuel” spend dropped 12% against the prior year’s level.')).toBe(PARA);
     expect(claimParagraph(PARA, 'A rewritten claim that matches no sentence.')).toBeUndefined();
     const out = checkExtractedContext(PARA, [{ id: 'c1', text: 'The fastest adopters cut fuel spend by 12%.', type: 'fact', importance: 3, context: { subject: 'the fastest adopters of route software' } }]);
-    expect(out[0]).not.toHaveProperty('context');
+    // Reworded past any sentence, but its words are in this paragraph (2026-12-24: a reworded share lost its survey and was judged by others').
+    expect(out[0].context).toEqual({ subject: 'the fastest adopters of route software' });
   });
 
   it('a claim related to no sentence of a multi-paragraph input has no paragraph', () => {

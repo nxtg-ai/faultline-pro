@@ -11,7 +11,7 @@ import { registerProvider } from '../providers/registry';
 import { scan, extractForFullScan, splitSentences, isSourceLabel } from '../cli/scan';
 import { groundCitation } from '../lib/citation';
 import { stripAiMarkup } from '../lib/ai-markup';
-import { hasFirstPersonWord, needsContext, withoutAddresses } from '../lib/claim-context';
+import { hasFirstPersonWord, needsContext, ownLinkJudgeLine, withoutAddresses } from '../lib/claim-context';
 
 const NAME = 'five-misses-fixture';
 let extracted: Claim[] = [];
@@ -95,6 +95,12 @@ describe('2b. a link is not a statement, and a sentence is not checked twice', (
 
   it('a name that looks like a domain is not left out of the comparison', async () => {
     expect(await texts('Node.js grew 40% in 2025.', ['Grew 40% in 2025.'])).toContain('Node.js grew 40% in 2025.');
+  });
+
+  it('the own-link rule is about figures, so only a claim with one gets it', () => {
+    for (const text of ['Sales rose 4%.', 'Ninety percent agreed.', 'Sales doubled.']) expect(ownLinkJudgeLine({ text, ownLink: true }, '')).toContain('cites its own source');
+    expect(ownLinkJudgeLine({ text: 'The tool predicts protein shapes with atomic accuracy.', ownLink: true }, '')).toBe('');
+    expect(ownLinkJudgeLine({ text: 'Sales rose 4%.' }, '')).toBe('');
   });
 
   it('a linked statement the model returns stays a claim', async () => {
@@ -389,6 +395,94 @@ describe('1b. every way a sentence leaves its subject to the paragraph', () => {
   });
   it.each(['Marie Curie won the Nobel Prize in 1903.', 'The Golden Gate Bridge opened in 1937.', 'Revenue grew 40% in 2025.', 'Half Moon Bay has a harbour.', 'United Airlines carried 160 million people.'])('no call for: %s', (t) => {
     expect(needsContext(t)).toBe(false);
+  });
+});
+
+describe('1c. a sentence that opens with "that" or "it" is read with the sentence before it', () => {
+  const TEXT = "The Harbour Institute's 2024 survey asked 420 port managers. In it, 76% said they use cranes run by software. That was up from 70% the year before.\n\nThat was a record.";
+  const claims = (): Claim[] => [fact('c1', "The Harbour Institute's 2024 survey asked 420 port managers."), fact('c2', '76% said they use cranes run by software.'), fact('c3', 'That was up from 70% the year before.'), fact('c4', 'That was a record.')];
+  const judged = (id: string) => seen.judged.find((c) => c.id === id)?.context;
+
+  it('when the model finds no subject, the sentence before it is the scope, with that sentence\'s own scope', async () => {
+    extracted = claims();
+    context = [{ id: 'c2', subject: '420 port managers', scope: "The Harbour Institute's 2024 survey" }, { id: 'c3', time: 'the year before' }];
+    await scan(TEXT, NAME);
+    expect(judged('c3')).toEqual({ time: 'the year before', scope: "The Harbour Institute's 2024 survey; In it, 76% said they use cranes run by software." });
+    // A new paragraph: nothing before it in its own.
+    expect(judged('c4')).toBeUndefined();
+  });
+
+  it('a subject the model found is left alone', async () => {
+    extracted = claims();
+    context = [{ id: 'c3', subject: 'cranes run by software' }];
+    await scan(TEXT, NAME);
+    expect(judged('c3')).toEqual({ subject: 'cranes run by software' });
+  });
+
+  it('a first-person sentence never gets one: the scope is not who is speaking', async () => {
+    const text = 'Dana Reed ran the port. It paid me well for our work.';
+    extracted = [fact('c1', 'Dana Reed ran the port.'), fact('c2', 'It paid me well for our work.')];
+    context = [];
+    await scan(text, NAME);
+    expect(judged('c2')).toBeUndefined();
+  });
+});
+
+describe('1d. a reworded claim is checked in the writer\'s words, with its context', () => {
+  const TEXT = "The Harbour Institute's 2024 survey asked 420 port managers. In it, 76% said they use cranes run by software. That was up from 70% the year before. Ninety-one percent said the cranes pay for themselves.";
+  const SCOPE = "The Harbour Institute's 2024 survey";
+  const texts = async (text: string, claims: Claim[]): Promise<string[]> => {
+    extracted = claims;
+    return (await scan(text, NAME)).claims.map((c) => c.text);
+  };
+
+  it('a claim that only rewords its sentence becomes that sentence: checked once, with the survey it belongs to', async () => {
+    context = [{ id: 'c4', subject: 'port managers', scope: SCOPE }];
+    expect(await texts(TEXT, [fact('c1', "The Harbour Institute's 2024 survey asked 420 port managers."), fact('c2', '76% of managers said they use cranes run by software.'), fact('c3', 'That was up from 70% the year before.'), fact('c4', 'Ninety-one percent of port managers said the cranes pay for themselves.')]))
+      .toEqual(["The Harbour Institute's 2024 survey asked 420 port managers.", 'In it, 76% said they use cranes run by software.', 'That was up from 70% the year before.', 'Ninety-one percent said the cranes pay for themselves.']);
+    expect(seen.judged).toHaveLength(4);
+    expect(seen.judged.find((c) => c.id === 'c4')?.context).toEqual({ subject: 'port managers', scope: SCOPE });
+  });
+
+  it('a claim no sentence can be told for still goes to the context call of its paragraph', async () => {
+    const reworded = 'The share of managers with cranes run by software was up from 70% the year before.';
+    context = [{ id: 'c1', scope: SCOPE }];
+    await texts(TEXT, [fact('c1', reworded)]);
+    expect(seen.context).toContain(reworded);
+    expect(seen.judged.find((c) => c.id === 'c1')?.context).toEqual({ scope: SCOPE });
+  });
+
+  it('two paragraphs that fit a reworded claim equally well give it no context', async () => {
+    const reworded = 'The managers said software cranes save money.';
+    await texts('Software cranes, the managers said, will save them money.\n\nMoney, the managers said: software cranes save it.', [fact('c1', reworded)]);
+    expect(seen.context).not.toContain(reworded);
+  });
+
+  it('a changed figure is put right by the writer\'s sentence', async () => {
+    expect(await texts('The port must report a spill to the agency within 90 hours.', [fact('c1', 'The port must report a spill to the agency within 90 days.')]))
+      .toEqual(['The port must report a spill to the agency within 90 hours.']);
+  });
+
+  it('two claims from one sentence both stay, and the sentence is checked as written', async () => {
+    const text = 'The port of Oslo handled 40 ships and lost 3 cranes in the storm.';
+    const parts = ['The port of Oslo handled 40 ships.', 'The port of Oslo lost 3 cranes in the storm.'];
+    expect(await texts(text, parts.map((p, i) => fact(`c${i}`, p)))).toEqual([...parts, text]);
+  });
+
+  it('a claim that names who a pronoun means stays, with its sentence beside it', async () => {
+    const text = 'Dana Reed joined the port in 2019. She built the first software crane there.';
+    expect(await texts(text, [fact('c1', 'Dana Reed joined the port in 2019.'), fact('c2', 'Dana Reed built the first software crane there.')]))
+      .toEqual(['Dana Reed joined the port in 2019.', 'Dana Reed built the first software crane there.', 'She built the first software crane there.']);
+  });
+
+  it('a claim that holds only a small part of a long sentence stays, with the sentence beside it', async () => {
+    const text = 'The port handled 40 ships in May, opened a second terminal in June, hired ninety crane drivers and closed its old warehouse near the river.';
+    expect(await texts(text, [fact('c1', 'The port hired ninety crane drivers.')])).toEqual(['The port hired ninety crane drivers.', text]);
+  });
+
+  it('a claim taken from an opinion keeps its own words', async () => {
+    const claim = 'The new cranes are lovely to look at.';
+    expect(await texts('The port opened in 1998. I think the new cranes are lovely to look at.', [fact('c1', 'The port opened in 1998.'), fact('c2', claim)])).toContain(claim);
   });
 });
 

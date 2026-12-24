@@ -737,6 +737,9 @@ export function sentenceIndexesOfClaimWithFallback(sentences: string[], claimTex
   return [best];
 }
 
+/** The share of a sentence's content words a claim must hold to be a rewording of all of it, not a part of it (inWritersWords). */
+export const REWORDED_MIN = 0.8;
+
 /** The input's paragraphs (split on blank lines), with where each starts and ends in the text. */
 function paragraphSpans(text: string): Array<{ start: number; end: number; text: string }> {
   const spans: Array<{ start: number; end: number; text: string }> = [];
@@ -759,9 +762,9 @@ function paragraphSpans(text: string): Array<{ start: number; end: number; text:
  * The paragraph a claim was taken from, or undefined when it cannot be told:
  * the one paragraph that holds every sentence the claim relates to
  * (sentenceIndexesOfClaim). A claim related to no sentence (one the model
- * rewrote in its first words), to sentences in two paragraphs, or only to a
- * sentence that runs across a blank line has no paragraph, even when the input
- * is a single paragraph.
+ * rewrote) belongs to the paragraph that holds its words (paragraphByWords). One
+ * related to sentences in two paragraphs, or only to a sentence that runs across a
+ * blank line, has no paragraph, even when the input is a single paragraph.
  */
 export function claimParagraph(text: string, claimText: string): string | undefined {
   const paragraphs = paragraphSpans(text);
@@ -776,8 +779,65 @@ export function claimParagraph(text: string, claimText: string): string | undefi
     return paragraphs.findIndex((p) => at >= p.start && at + sentence.length <= p.end);
   });
   const found = new Set(sentenceIndexesOfClaim(sentences, claimText).map((i) => paragraphOfSentence[i]));
+  if (found.size === 0) return paragraphByWords(paragraphs.map((p) => p.text), claimText);
   if (found.size !== 1 || found.has(-1)) return undefined;
   return paragraphs[[...found][0]].text;
+}
+
+/**
+ * The paragraph of a claim the model reworded so far that no sentence can be told:
+ * the one that holds the most of its content words, at least CONTENT_OVERLAP_MIN of
+ * them and CONTENT_SHARED_MIN, every name included. Two that hold as many: none.
+ */
+function paragraphByWords(paragraphs: string[], claimText: string): string | undefined {
+  const words = contentWords(claimText);
+  const names = contentTokens(claimText).filter((t) => t.name).map((t) => t.word);
+  let best: string | undefined;
+  let most = 0;
+  let tied = false;
+  for (const paragraph of paragraphs) {
+    const held = contentWords(paragraph);
+    if (names.some((n) => !held.has(n))) continue;
+    const shared = [...words].filter((w) => held.has(w)).length;
+    if (shared > most) { best = paragraph; most = shared; tied = false; } else if (shared === most) tied = true;
+  }
+  return !tied && most >= CONTENT_SHARED_MIN && most / words.size >= CONTENT_OVERLAP_MIN ? best : undefined;
+}
+
+/**
+ * `claims` with each fact claim that only rewords one sentence replaced by that
+ * sentence, as written: "Ninety-one percent of respondents said ..." from
+ * "Ninety-one percent said ...". The statement checked is then the writer's own, its
+ * context can be found, and the coverage guarantee has nothing to check again. A
+ * claim keeps its id, type and importance. It rewords a sentence when the two are
+ * matched (sentenceIndexesOfClaimWithFallback, which never matches a claim with a
+ * name the sentence lacks) and the claim holds at least REWORDED_MIN of the
+ * sentence's content words too, so a claim about one part of a sentence stays.
+ * Left as they are: a citation, a claim that holds a sentence in full, one of
+ * several fact claims from a sentence, and a sentence that states no fact.
+ */
+function inWritersWords(text: string, claims: Claim[]): Claim[] {
+  const sentences = splitSentences(text);
+  const forms = sentences.map(coverageForm);
+  const own = claims.map((c) => {
+    if (c.type !== 'fact' || isCitationClaim(c)) return -1;
+    const form = coverageForm(c.text);
+    const at = sentenceIndexesOfClaimWithFallback(sentences, c.text);
+    if (at.length !== 1) return -1;
+    return holdsWholeSentence(form, forms[at[0]!]!) ? -2 - at[0]! : at[0]!;
+  });
+  const references = citationSpans(text, claims);
+  return claims.map((claim, i) => {
+    const at = own[i]!;
+    // -2 - n: a claim that already holds sentence n in full; it counts as one from that sentence.
+    if (at < 0 || own.filter((o) => o === at || o === -2 - at).length !== 1) return claim;
+    const sentence = sentences[at]!;
+    if (!carriesCheckableFact(sentence) || isInsideReferences(sentence, references)) return claim;
+    const words = contentWords(sentence);
+    const held = contentWords(claim.text);
+    const shared = [...words].filter((w) => held.has(w)).length;
+    return shared >= CONTENT_SHARED_MIN && shared / words.size >= REWORDED_MIN ? { ...claim, text: sentence } : claim;
+  });
 }
 
 /**
@@ -869,7 +929,34 @@ export async function addClaimContext(
     const shaped = found.has(i) ? contextShapeOf(found.get(i)) : undefined;
     return shaped ? { ...claim, context: shaped } : claim;
   });
-  return checkExtractedContext(text, withRaw);
+  return addSentenceBefore(text, checkExtractedContext(text, withRaw));
+}
+
+/** A claim that opens by pointing back: "That was up from 70%", "It opened in 1937". */
+const POINTS_BACK = /^[\s"'\u201c\u2018*_-]*(?:that|this|these|those|it|they|he|she|both|such)\s+\p{Ll}/iu;
+
+/**
+ * A claim that points back and for which the context call gave no subject gets the
+ * sentence before it, as written, as its scope: what "that" means is there. When a
+ * claim of that sentence has a scope of its own ("In it, 76% said ..."), it goes
+ * first. Only within one paragraph, never for a first-person sentence (its subject
+ * is its speaker), and never over a scope the call gave.
+ */
+function addSentenceBefore(text: string, claims: Claim[]): Claim[] {
+  const open = claims.map((c) => c.context?.subject === undefined && c.context?.scope === undefined && POINTS_BACK.test(c.text) && !hasFirstPersonWord(c.text));
+  if (!open.includes(true)) return claims;
+  const sentences = splitSentences(text);
+  const places = claims.map((c) => sentenceIndexesOfClaim(sentences, c.text));
+  return claims.map((claim, i) => {
+    const at = places[i]!;
+    if (!open[i] || at.length !== 1 || at[0] === 0) return claim;
+    const before = sentences[at[0]! - 1]!;
+    const paragraph = claimParagraph(text, claim.text);
+    if (paragraph === undefined || paragraph !== claimParagraph(text, before)) return claim;
+    const itsScope = claims.find((c, j) => places[j]!.includes(at[0]! - 1) && c.context?.scope !== undefined)?.context?.scope;
+    const plain = withoutUrls(before).replace(/\s+/g, ' ').trim();
+    return { ...claim, context: { ...claim.context, scope: itsScope ? `${itsScope}; ${plain}` : plain } };
+  });
 }
 
 /**
@@ -917,7 +1004,8 @@ async function claimsOfText(input: string, provider: Pick<LLMProvider, 'extractC
   // AI-tool leftovers (citation codes, invisible characters) are not the writer's words: no model and no sentence sees them.
   const text = stripAiMarkup(input);
   const extracted = (await provider.extractClaims(text)).filter((c) => isCitationClaim(c) || !isBareLink(c.text));
-  const covered = guaranteeFactCoverage(text, groundClaims(text, extracted, sentencesOf(text).map((s) => s.text)));
+  const grounded = groundClaims(text, extracted, sentencesOf(text).map((s) => s.text));
+  const covered = guaranteeFactCoverage(text, inWritersWords(text, grounded));
   return markSourceSentences(text, markFirstPersonSources(text, markOwnLinks(text, await addClaimContext(text, covered, provider))));
 }
 
