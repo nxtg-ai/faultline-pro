@@ -11,7 +11,7 @@ import { calculateRisk } from '../lib/overall-risk.js';
 import { citationSpans, completeReferences, isCitationClaim, isInsideReferences } from '../lib/citation.js';
 import { groundClaims } from '../lib/claim-grounding.js';
 import { stripAiMarkup } from '../lib/ai-markup.js';
-import { checkContextFields, contentTokens, contentWords as contentWordsOnce, contextShapeOf, hasFirstPersonWord, hasReferenceWord, holdsOwnLink, isLeaningFinding, lastStudyNamed, linksOf, mayBeFindingOf, needsContext, repeatsClaim, withoutAddresses, withoutLinks, withoutUrls } from '../lib/claim-context.js';
+import { checkContextFields, contentTokens, contentWords as contentWordsOnce, contextShapeOf, hasFirstPersonWord, hasReferenceWord, holdsOwnLink, isLeaningFinding, lastStudyNamed, linksOf, mayBeFindingOf, namesItsReferent, namesNothing, needsContext, withoutAddresses, withoutLinks, withoutUrls } from '../lib/claim-context.js';
 import type { LLMProvider } from '../providers/base_provider.js';
 import { runAllRules, runRules, type Finding } from '../rules/index.js';
 import { ExtractionError, isExtractionError, type ExtractionErrorReason } from '../providers/extraction-error.js';
@@ -939,7 +939,7 @@ export function checkExtractedContext(text: string, claims: Claim[]): Claim[] {
     const { context, ...rest } = claim;
     const paragraph = claimParagraph(text, claim.text);
     const found = paragraph === undefined ? undefined : checkContextFields(context, paragraph);
-    const entries = Object.entries(found ?? {}).filter(([field, value]) => (field !== 'subject' && field !== 'scope') || !repeatsClaim(value, claim.text));
+    const entries = Object.entries(found ?? {}).filter(([field, value]) => (field !== 'subject' && field !== 'scope') || !namesNothing(value, claim.text));
     const kept = entries.length > 0 ? (Object.fromEntries(entries) as Claim['context']) : undefined;
     return kept ? { ...rest, context: kept } : rest;
   });
@@ -1043,6 +1043,8 @@ function addStudyBefore(text: string, claims: Claim[]): Claim[] {
 
 /** A claim that opens by pointing back: "That was up from 70%". */
 const POINTS_BACK = /^[\s"'\u201c\u2018*_-]*(?:that|this|these|those|both|such)\s+\p{Ll}/iu;
+/** A sentence whose own subject was named elsewhere ("That arch was dedicated in 1886."), so the next one's "it" may mean the same. */
+const POINTS = /^[\s"'\u201c\u2018*_-]*(?:that|this|these|those|it|they|he|she)(?![\p{L}])/iu;
 /** The longest scope the sentences before a claim may make together. */
 const MAX_SCOPE_BEFORE = 400;
 
@@ -1050,17 +1052,20 @@ const MAX_SCOPE_BEFORE = 400;
  * A claim with a word that stands for something said before ("it", "that", "the
  * report") and for which the context call gave neither a subject nor a scope gets the
  * sentence before it, as written, as its scope: what the word means is there. A claim
- * that only opens with a common noun ("The arch spans 503 metres.") does not. When a claim of that sentence has a
+ * that only opens with a common noun ("The arch spans 503 metres.") does not, nor one
+ * that names something before the word (namesItsReferent). What the sentence before was
+ * found to be about goes first. When a claim of that sentence has a
  * scope of its own ("In it, 76% said ..."), it goes first. Only within one
  * paragraph, and never for a first-person sentence (its subject is its speaker).
  */
 function addSentenceBefore(text: string, claims: Claim[]): Claim[] {
-  const open = claims.map((c) => c.context?.subject === undefined && c.context?.scope === undefined && (hasReferenceWord(c.text) || POINTS_BACK.test(c.text)) && !hasFirstPersonWord(c.text));
+  const open = claims.map((c) => c.context?.subject === undefined && c.context?.scope === undefined && (hasReferenceWord(c.text) || POINTS_BACK.test(c.text)) && !namesItsReferent(c.text) && !hasFirstPersonWord(c.text));
   if (!open.includes(true)) return claims;
   const sentences = splitSentences(text);
   const places = claims.map((c) => sentenceIndexesOfClaim(sentences, c.text));
   /** The scope found so far for each sentence, in the order of the text, so it carries from one sentence to the next. */
   const scopes = new Map<number, string>();
+  const subjects = new Map<number, string>();
   const out = [...claims];
   const order = claims.map((_, i) => i).sort((a, b) => (places[a]![0] ?? -1) - (places[b]![0] ?? -1));
   for (const i of order) {
@@ -1071,12 +1076,13 @@ function addSentenceBefore(text: string, claims: Claim[]): Claim[] {
       const paragraph = claimParagraph(text, claim.text);
       if (paragraph !== undefined && paragraph === claimParagraph(text, before)) {
         const plain = withoutUrls(before).replace(/\s+/g, ' ').trim();
-        const both = [scopes.get(at[0]! - 1), plain].filter((s) => s !== undefined).join('; ');
+        const both = [scopes.get(at[0]! - 1), subjects.get(at[0]! - 1), plain].filter((s) => s !== undefined).join('; ');
         out[i] = { ...claim, context: { ...claim.context, scope: both.length <= MAX_SCOPE_BEFORE ? both : plain } };
       }
     }
-    const scope = out[i]!.context?.scope;
+    const { scope, subject } = out[i]!.context ?? {};
     if (scope !== undefined) for (const n of at) if (!scopes.has(n)) scopes.set(n, scope);
+    if (subject !== undefined && POINTS.test(claim.text)) for (const n of at) if (!subjects.has(n)) subjects.set(n, subject);
   }
   return out;
 }

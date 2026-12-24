@@ -515,11 +515,11 @@ describe('1f. a finding keeps the survey or report it belongs to', () => {
   };
 
   it('a list after a blank line belongs to the paragraph that opens it', async () => {
-    const got = await judge(`${INTRO}\n\n- Cranes are where it is used most.\n- Only 12 percent have seen harm from it.`,
-      [INTRO, 'Cranes are where it is used most.', 'Only 12 percent have seen harm from it.'], [{ id: 'c3', scope: SURVEY }]);
+    const got = await judge(`${INTRO}\n\n- Most of them use it for cranes.\n- Only 12 percent have seen harm from it.`,
+      [INTRO, 'Most of them use it for cranes.', 'Only 12 percent have seen harm from it.'], [{ id: 'c3', scope: SURVEY }]);
     expect(got.get('Only 12 percent have seen harm from it.')).toEqual({ scope: SURVEY });
     // The call gave nothing for this one: the sentence before it says what "it" is about.
-    expect(got.get('Cranes are where it is used most.')).toEqual({ scope: INTRO });
+    expect(got.get('Most of them use it for cranes.')).toEqual({ scope: INTRO });
   });
 
   it('a heading and a new paragraph still end what a sentence may lean on', async () => {
@@ -532,6 +532,20 @@ describe('1f. a finding keeps the survey or report it belongs to', () => {
       [INTRO, 'The report covered nine ports.', 'It was run by Lind Research.'], [{ id: 'c2', subject: 'The report' }, { id: 'c3', subject: 'It' }]);
     expect(got.get('The report covered nine ports.')).toEqual({ scope: INTRO });
     expect(got.get('It was run by Lind Research.')).toEqual({ scope: `${INTRO}; The report covered nine ports.` });
+  });
+
+  it('a sentence that names what its own "it" means gets no other sentence as its scope', async () => {
+    const hill = 'Dana Reed and Ann Lind reached the top on 29 May.';
+    const k2 = 'K2 is the second-highest mountain \u2014 it was first climbed in 1954.';
+    const got = await judge(`${hill} ${k2}`, [hill, k2], []);
+    expect(got.get(k2)).toBeUndefined();
+  });
+
+  it('a subject that only points is no context; what the sentence before was about is carried on', async () => {
+    const [a, b, c] = ['Dana Reed worked on the frame of the Liberty Arch.', 'That arch was dedicated in 1886.', 'It stands in Oslo Harbour.'] as const;
+    const got = await judge(`${a} ${b} ${c}`, [a, b, c], [{ id: 'c2', subject: 'the Liberty Arch' }, { id: 'c3', subject: 'That arch' }]);
+    expect(got.get(b)).toEqual({ subject: 'the Liberty Arch' });
+    expect(got.get(c)).toEqual({ scope: `the Liberty Arch; ${b}` });
   });
 
   it('a comparison or a figure in a paragraph about a named report is asked about, though it holds no pronoun', async () => {

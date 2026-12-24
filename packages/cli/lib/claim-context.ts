@@ -135,8 +135,20 @@ export function mayBeFindingOf(paragraph: string, text: string): boolean {
   return FINDING.test(text) && !NAMED_STUDY.test(text) && NAMED_STUDY.test(paragraph);
 }
 
-/** True when a context value only repeats the claim and names nothing: "It", "The report", "I think". */
-export function repeatsClaim(value: string, claimText: string): boolean {
+/** Ordinary words a sentence may open with; their capital letter makes no name of them. */
+const OPENING_WORD = /^[\s"'\u201c]*(?:Most|Many|Some|All|Half|Few|Several|Only|Just|Nearly|Almost|About|Around|Over|Under|Roughly|Approximately|Overall|However|Today|Now|Later|Then|Still|Since|After|Before|During|While|When|Although|Because|If|Even|Each|Both|Every|None|One|Two|Three|Four|Five|Six|Seven|Eight|Nine|Ten|More|Less|Fewer|Another|Other|Others|No|Not|People|Experts|Researchers|Critics|Analysts|Users|Companies)(?![\p{L}])/u;
+
+/** True when a claim names something before its first reference word: "K2 is the second-highest mountain — it was first climbed in 1954." The word then most likely stands for that name. */
+export function namesItsReferent(text: string): boolean {
+  const plain = withoutUrls(text);
+  REFERENCE_PATTERN.lastIndex = 0;
+  const first = REFERENCE_PATTERN.exec(plain);
+  return first !== null && contentTokens(plain.slice(0, first.index).replace(OPENING_WORD, '')).some((t) => t.name);
+}
+
+/** True when a context value names nothing: it only points, with one common noun at most ("It", "That statue"), or only repeats the claim ("The report", "I think"). */
+export function namesNothing(value: string, claimText: string): boolean {
+  if (/^[\s"'\u201c]*(?:it|its|he|she|they|them|their|his|her|this|that|these|those)(?:\s+\p{Ll}[\p{L}'\u2019-]*)?[\s"'\u201d.,]*$/iu.test(value)) return true;
   if (!normaliseForMatch(claimText).toLowerCase().includes(normaliseForMatch(value).toLowerCase())) return false;
   return !/(?<!^[\s"'\u201c]*)(?<![\p{L}\p{N}])(?!I(?![\p{L}]))\p{Lu}/u.test(value) && /^[\s"'\u201c]*(?:it|its|he|she|they|their|his|her|this|that|these|those|the|i|we|our|my)(?![\p{L}])/iu.test(value);
 }
