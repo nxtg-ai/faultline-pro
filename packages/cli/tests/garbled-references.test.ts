@@ -131,15 +131,21 @@ describe('an in-text citation of a work that has its own claim', () => {
   const work = (title: string, authors: string, year = '2020') => claimOf({ title, authors, year });
   const merged = (cited: object, ...works: Array<ReturnType<typeof claimOf>>) => mergeInTextCitations([claimOf(cited), ...works]).length === works.length;
 
-  it.each([['Reyes et al.', 'Reyes, M., Lind, T., & Roe, J.'], ['Smith & Lee', 'Smith, A., & Lee, B.'], ['World Bank', 'World Bank.'], ['Alan Smith', 'Smith, A.'], ['Kim', 'Kim, J.'], ['LeCun et al.', 'LeCun, Yann, et al.']])(
+  it.each([['Reyes et al.', 'Reyes, M., Lind, T., & Roe, J.'], ['Smith & Lee', 'Smith, A., & Lee, B.'], ['World Bank', 'World Bank.'], ['Alan Smith', 'Smith, A.'], ['Kim', 'Kim, J.'], ['Kuhn', 'Kuhn, Thomas S.'], ['LeCun et al.', 'LeCun, Yann, et al.']])(
     '%s adds nothing to a work by %s', (cited, authors) => {
       expect(merged({ authors: cited, year: '2020' }, work('Slow harbours', authors))).toBe(true);
     });
 
-  it.each([['World Bank', 'World Health Organization'], ['Smith & Lee', 'Smith, A.'], ['Smith', 'Smith, A., & Lee, B.'], ['Reyes et al.', 'Reyes, M.'], ['Kim, S.', 'Kim, J.'], ['Li', 'Lindqvist, P.']])(
+  it.each([['World Bank', 'World Health Organization'], ['Smith & Lee', 'Smith, A.'], ['Smith', 'Smith, A., & Lee, B.'], ['Reyes et al.', 'Reyes, M.'], ['Kim, S.', 'Kim, J.'], ['Kuhn, R.', 'Kuhn, Thomas S.'], ['Smith', 'Smith, Jones, and Lee'], ['Li', 'Lindqvist, P.']])(
     '%s is kept beside a work by %s', (cited, authors) => {
       expect(merged({ authors: cited, year: '2020' }, work('Slow harbours', authors))).toBe(false);
     });
+
+  it('undated: merged with the undated work, not with a dated one', () => {
+    const cited = { authors: 'World Health Organization', year: 'n.d.' };
+    expect(merged(cited, work('AI triage in clinics', 'World Health Organization', 'n.d.'))).toBe(true);
+    expect(merged(cited, work('AI triage in clinics', 'World Health Organization'))).toBe(false);
+  });
 
   it('is kept when it fits two works, gives another year, or has a DOI of its own', () => {
     expect(merged({ authors: 'Kim', year: '2020' }, work('Tides of trade', 'Kim, J.'), work('Night cranes', 'Kim, S.'))).toBe(false);
@@ -233,4 +239,20 @@ describe('a reference with no title and no DOI', () => {
     expect(citation.properties.title.nullable).toBe(true);
     expect([...citation.propertyOrdering].sort()).toEqual(Object.keys(citation.properties).sort());
   });
+});
+
+it('a whole scan: the in-text citation goes, the work and every sentence stay', async () => {
+  const entry = 'Kuhn, Thomas S. (1962). The Structure of Scientific Revolutions. University of Chicago Press.';
+  sdk.extraction = JSON.stringify([
+    { id: 'c1', text: 'Science moves in jumps.', type: 'fact', importance: 4 },
+    { id: 'c2', text: 'x', type: 'fact', importance: 3, citation: { raw: '(Kuhn, 1962)', title: null, authors: 'Kuhn', year: '1962' } },
+    { id: 'c3', text: 'x', type: 'fact', importance: 3, citation: { raw: entry, title: 'The Structure of Scientific Revolutions', authors: 'Kuhn, Thomas S.', year: '1962' } },
+  ]);
+  const text = `Science moves in jumps (Kuhn, 1962). Funding doubled in 1970.\n\nReferences\n${entry}`;
+  const result = await scan(text, 'gemini', undefined, undefined, undefined, undefined, undefined, { grounding: 'parallel', doi: false } as never);
+  expect(result.claims.map((c) => c.text)).toEqual([
+    'Science moves in jumps.',
+    'The work "The Structure of Scientific Revolutions" by Kuhn, Thomas S. (1962) exists as cited.',
+    'Funding doubled in 1970.',
+  ]);
 });

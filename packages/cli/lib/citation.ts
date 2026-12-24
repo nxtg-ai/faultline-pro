@@ -500,7 +500,10 @@ function isReferenceLine(line: string, c: CitationRef): boolean {
 
 /** The authors field cut into its first author and the capitalised words of the others: "Smith, A., & Lee, B." is "smith", "a" and ["lee"]. */
 function authorParts(authors: string): { first: string; initial?: string; others: string[] } {
-  const flat = forLookup(authors).replace(ET_AL, '');
+  const flat = forLookup(authors).replace(ET_AL, '').trim();
+  // One person, last name first with the first name written out: "Kuhn, Thomas S."
+  const alone = /^(\p{Lu}[\p{L}-]*(?: \p{Lu}[\p{L}-]*)?), (\p{Lu})\p{Ll}[\p{L}-]*(?: \p{Lu}\.?)*[.,]?$/u.exec(flat);
+  if (alone) return { first: plainWords(alone[1]!), initial: alone[2]!.toLowerCase(), others: [] };
   const m = /^([^,&]+?)(?:, ((?:\p{Lu}\.?[ -]?)+))?(?=$|[,&]|\s+and\s)/u.exec(flat);
   const first = m?.[1] ?? flat;
   const rest = flat.slice(m?.[0].length ?? flat.length);
@@ -529,7 +532,7 @@ function sameAuthors(cited: string, listed: string): boolean {
 /**
  * `claims` without the in-text citations that add nothing: "(Okafor et al., 2019)"
  * comes back as a claim with no title, and when exactly one other claim is a titled
- * work by the same authors in the same year, that claim is the check. One with a DOI of
+ * work by the same authors in the same year (or both undated), that claim is the check. One with a DOI of
  * its own is kept, and so is one that fits two works ("Kim (2020)"). Only the model's own
  * claims are compared: code that read the reference list itself took a journal for a
  * title and a writer's sentence for an entry (2026-12-24).
@@ -538,7 +541,7 @@ export function mergeInTextCitations(claims: Claim[]): Claim[] {
   const titled = claims.filter((c) => isCitationClaim(c) && c.citation!.title !== undefined);
   return claims.filter((claim) => {
     const c = isCitationClaim(claim) ? claim.citation! : undefined;
-    if (c === undefined || c.title !== undefined || c.doi !== undefined || c.authors === undefined || c.year === undefined) return true;
+    if (c === undefined || c.title !== undefined || c.doi !== undefined || c.authors === undefined) return true;
     return titled.filter(({ citation: t }) => t!.year === c.year && t!.authors !== undefined && sameAuthors(c.authors!, t!.authors)).length !== 1;
   });
 }
