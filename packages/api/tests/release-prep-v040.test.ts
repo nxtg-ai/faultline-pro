@@ -8,7 +8,7 @@
  *   - package.json versions for cli and api are 0.4.0
  *   - Changelog API endpoint serves v0.4.0 block in JSON and Markdown
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { buildServer } from '../src/server.js';
@@ -196,13 +196,16 @@ describe('CHANGELOG.md file — v0.4.0 content validation', () => {
   let changelog: string;
   let server: FastifyInstance;
 
-  beforeEach(() => {
+  // One server for these tests: the route only reads, and the changelog is built from git once.
+  beforeAll(async () => {
     changelog = readFileSync(resolve(ROOT, 'CHANGELOG.md'), 'utf-8');
     resetChangelogCache();
     server = buildServer();
-  });
+    await server.inject({ method: 'GET', url: '/changelog.json' });
+    // Starts git, which reads the whole history from a disk that may be busy.
+  }, 30_000);
 
-  afterEach(async () => {
+  afterAll(async () => {
     await server.close();
   });
 

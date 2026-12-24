@@ -1,5 +1,6 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { parseConventionalCommit, toMarkdown } from '../src/lib/changelog.js';
+import { execFileSync } from 'node:child_process';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { buildChangelog, parseConventionalCommit, toMarkdown } from '../src/lib/changelog.js';
 import type { VersionBlock } from '../src/lib/changelog.js';
 import { buildServer } from '../src/server.js';
 import { resetChangelogCache } from '../src/routes/changelog.js';
@@ -115,20 +116,39 @@ describe('toMarkdown', () => {
   });
 });
 
+// ── buildChangelog ────────────────────────────────────────────────────────────
+
+describe('buildChangelog', () => {
+  it('a version holds what git log lists between its tag and the one before, merged branches included', () => {
+    // This range has merge commits, so it is not one straight line of history.
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: __dirname, encoding: 'utf8' }).trim();
+    const listed = git('log', '--no-merges', '--format=%h', 'v0.9.0..v0.9.1').split('\n');
+    expect(listed.length).toBeGreaterThan(0);
+
+    const block = buildChangelog(__dirname).find(b => b.version === 'v0.9.1')!;
+    const held = [...block.features, ...block.fixes, ...block.breaking, ...block.other].map(e => e.hash);
+    expect([...new Set(held)].sort()).toEqual(listed.sort());
+    // Starts git, which reads the whole history from a disk that may be busy.
+  }, 30_000);
+});
+
 // ── HTTP endpoints ────────────────────────────────────────────────────────────
 
-describe('GET /changelog', { timeout: 15000 }, () => {
-  let server: FastifyInstance;
+// One server for the file: these routes only read, and the changelog is built from git once.
+let server: FastifyInstance;
 
-  beforeEach(() => {
-    resetChangelogCache();
-    server = buildServer();
-  });
+beforeAll(async () => {
+  resetChangelogCache();
+  server = buildServer();
+  await server.inject({ method: 'GET', url: '/changelog.json' });
+  // Starts git, which reads the whole history from a disk that may be busy.
+}, 30_000);
 
-  afterEach(async () => {
-    await server.close();
-  });
+afterAll(async () => {
+  await server.close();
+});
 
+describe('GET /changelog', () => {
   it('returns 200 with text/html', async () => {
     const res = await server.inject({ method: 'GET', url: '/changelog' });
     expect(res.statusCode).toBe(200);
@@ -157,18 +177,7 @@ describe('GET /changelog', { timeout: 15000 }, () => {
   });
 });
 
-describe('GET /changelog.json', { timeout: 15000 }, () => {
-  let server: FastifyInstance;
-
-  beforeEach(() => {
-    resetChangelogCache();
-    server = buildServer();
-  });
-
-  afterEach(async () => {
-    await server.close();
-  });
-
+describe('GET /changelog.json', () => {
   it('returns 200 with application/json', async () => {
     const res = await server.inject({ method: 'GET', url: '/changelog.json' });
     expect(res.statusCode).toBe(200);
@@ -201,18 +210,7 @@ describe('GET /changelog.json', { timeout: 15000 }, () => {
   });
 });
 
-describe('GET /changelog.md', { timeout: 15000 }, () => {
-  let server: FastifyInstance;
-
-  beforeEach(() => {
-    resetChangelogCache();
-    server = buildServer();
-  });
-
-  afterEach(async () => {
-    await server.close();
-  });
-
+describe('GET /changelog.md', () => {
   it('returns 200 with text/markdown content-type', async () => {
     const res = await server.inject({ method: 'GET', url: '/changelog.md' });
     expect(res.statusCode).toBe(200);

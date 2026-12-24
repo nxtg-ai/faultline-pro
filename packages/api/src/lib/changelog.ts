@@ -53,34 +53,57 @@ export function parseConventionalCommit(hash: string, subject: string): ChangeEn
 
 function run(cmd: string, cwd: string): string {
   try {
-    return execSync(cmd, { cwd, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] }).trim();
+    return execSync(cmd, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['pipe', 'pipe', 'pipe'] }).trim();
   } catch {
     return '';
   }
 }
 
-function listTags(cwd: string): { tag: string; date: string; hash: string }[] {
-  // Single call: %(objectname:short) gives abbreviated hash; %09 is a tab literal
+function listTags(cwd: string): { tag: string; date: string; commit: string }[] {
+  // Single call: %(*objectname) is the commit an annotated tag points at; %09 is a tab literal
   const raw = run(
-    "git for-each-ref --sort=version:refname '--format=%(refname:short)%09%(creatordate:short)%09%(objectname:short)' refs/tags/",
+    "git for-each-ref --sort=version:refname '--format=%(refname:short)%09%(creatordate:short)%09%(objectname)%09%(*objectname)' refs/tags/",
     cwd,
   );
   if (!raw) return [];
   return raw.split('\n').filter(Boolean).map(line => {
     const parts = line.split('\t');
-    return { tag: parts[0] ?? '', date: (parts[1] ?? '').slice(0, 10), hash: parts[2] ?? '' };
+    return { tag: parts[0] ?? '', date: (parts[1] ?? '').slice(0, 10), commit: parts[3] || parts[2] || '' };
   });
 }
 
-function commitsInRange(range: string, cwd: string): { hash: string; subject: string }[] {
-  // Use %x09 (tab) as delimiter — safe from shell pipe parsing and rarely in subjects
-  const raw = run(`git log ${range} --pretty=format:"%h%x09%s" --no-merges`, cwd);
+interface Commit {
+  id:      string;
+  hash:    string;
+  parents: string[];
+  subject: string;
+}
+
+/**
+ * Every commit that HEAD or a tag can reach, newest first. One git call for the whole history: a
+ * call per tag made this start git once for every release ever cut.
+ */
+function readHistory(cwd: string): Commit[] {
+  // Use %x09 (tab) as delimiter: safe from shell parsing and rarely in subjects
+  const raw = run('git log HEAD --tags --pretty=format:"%H%x09%h%x09%P%x09%s"', cwd);
   if (!raw) return [];
   return raw.split('\n').filter(Boolean).map(line => {
-    const idx = line.indexOf('\t');
-    if (idx === -1) return { hash: line.trim(), subject: '' };
-    return { hash: line.slice(0, idx).trim(), subject: line.slice(idx + 1).trim() };
+    const [id = '', hash = '', parents = '', ...subject] = line.split('\t');
+    return { id, hash, parents: parents.split(' ').filter(Boolean), subject: subject.join('\t').trim() };
   });
+}
+
+/** The commits `from` can reach: itself and all its ancestors. */
+function reachable(from: string, history: Map<string, Commit>): Set<string> {
+  const seen = new Set<string>();
+  const queue = [from];
+  while (queue.length > 0) {
+    const id = queue.pop()!;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    queue.push(...(history.get(id)?.parents ?? []));
+  }
+  return seen;
 }
 
 // ── Changelog builder ─────────────────────────────────────────────────────────
@@ -89,11 +112,22 @@ export function buildChangelog(repoRoot: string): VersionBlock[] {
   const tags = listTags(repoRoot);
   if (tags.length === 0) return [];
 
+  const commits = readHistory(repoRoot);
+  const history = new Map(commits.map(c => [c.id, c]));
+  const head = run('git rev-parse HEAD', repoRoot);
+
+  // What `git log <from>..<to> --no-merges` lists: reachable from `to`, not from `from`.
+  const between = (from: string | null, to: string): Commit[] => {
+    const older = from === null ? new Set<string>() : reachable(from, history);
+    const newer = reachable(to, history);
+    return commits.filter(c => newer.has(c.id) && !older.has(c.id) && c.parents.length < 2);
+  };
+
   const blocks: VersionBlock[] = [];
 
   // Unreleased: HEAD → latest tag
   const latestTag = tags[tags.length - 1]!;
-  const unreleasedCommits = commitsInRange(`${latestTag.tag}..HEAD`, repoRoot);
+  const unreleasedCommits = between(latestTag.commit, head);
   if (unreleasedCommits.length > 0) {
     blocks.push(classify('Unreleased', 'HEAD', new Date().toISOString().slice(0, 10), unreleasedCommits));
   }
@@ -102,9 +136,7 @@ export function buildChangelog(repoRoot: string): VersionBlock[] {
   for (let i = tags.length - 1; i >= 0; i--) {
     const curr = tags[i]!;
     const prev = i > 0 ? tags[i - 1]! : null;
-    const range = prev ? `${prev.tag}..${curr.tag}` : curr.tag;
-    const commits = commitsInRange(range, repoRoot);
-    blocks.push(classify(curr.tag, curr.tag, curr.date, commits));
+    blocks.push(classify(curr.tag, curr.tag, curr.date, between(prev?.commit ?? null, curr.commit)));
   }
 
   return blocks;
