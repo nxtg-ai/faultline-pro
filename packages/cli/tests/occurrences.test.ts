@@ -1,0 +1,80 @@
+/** lib/occurrences.ts gives the answers of a comparison one by one, and the scan's matching stays quick with it. */
+// Validates: NEXUS N-234 follow-up, GoPMO 1.18.11.41
+import { describe, it, expect } from 'vitest';
+import * as fc from 'fast-check';
+import type { Claim } from '../types';
+import { distinct, occurrencesOf, wordIndex } from '../lib/occurrences';
+import { guaranteeClaimPerSentence, markSourceSentences, sentenceIndexesOfClaim, sentenceIndexesOfClaimWithFallback, splitSentences } from '../cli/scan';
+
+const short = fc.string({ unit: fc.constantFrom('a', 'b', ' ', 'é', '\u{1F600}'), maxLength: 8 });
+const claim = (id: string, text: string, type: Claim['type'] = 'fact', importance = 4): Claim => ({ id, text, type, importance });
+const byNumber = (list: number[]): number[] => [...list].sort((a, b) => a - b);
+
+describe('occurrencesOf', () => {
+  it('finds the patterns a text includes, each once', () => {
+    fc.assert(fc.property(fc.uniqueArray(short, { maxLength: 12 }), fc.array(fc.string({ unit: fc.constantFrom('a', 'b', ' ', 'é', '\u{1F600}'), maxLength: 30 }), { minLength: 1, maxLength: 4 }), (patterns, texts) => {
+      const find = occurrencesOf(patterns);
+      for (const text of texts) expect(byNumber(find(text))).toEqual(patterns.flatMap((p, i) => (text.includes(p) ? [i] : [])));
+    }), { numRuns: 500 });
+  });
+
+  it('finds a pattern inside another, and one at the end of another', () => {
+    const find = occurrencesOf(['', 'he', 'she', 'his', 'hers', 'ushers!']);
+    expect(byNumber(find('ushers'))).toEqual([0, 1, 2, 4]);
+    expect(find('x')).toEqual([0]);
+  });
+});
+
+describe('distinct and wordIndex', () => {
+  it('numbers values by first appearance and knows every place', () => {
+    expect(distinct(['b', 'a', 'b'])).toEqual({ values: ['b', 'a'], numberOf: [0, 1, 0], places: [[0, 2], [1]] });
+  });
+
+  it('counts the words each set shares, and starts again for the next claim', () => {
+    const { shared } = wordIndex([new Set(['port', 'crane']), new Set(['crane']), new Set(['ship'])]);
+    expect([...shared(['port', 'crane']).counts]).toEqual([2, 1, 0]);
+    expect([...shared(['ship']).counts]).toEqual([0, 0, 1]);
+  });
+});
+
+describe('claims matched to sentences', () => {
+  it('the opening of a claim or of a sentence relates the two, and so does a whole sentence with no more denials', () => {
+    const sentences = splitSentences('The harbour moved 5 cranes. It is true. Lind built the gate in 2019 and it stands.');
+    expect(sentenceIndexesOfClaim(sentences, 'The harbour moved 5 cranes')).toEqual([0]);
+    expect(sentenceIndexesOfClaim(sentences, 'Some say it is true')).toEqual([1]);
+    expect(sentenceIndexesOfClaim(sentences, 'Lind built the gate')).toEqual([2]);
+    expect(sentenceIndexesOfClaim(sentences, '...')).toEqual([]);
+  });
+
+  it('a claim looked up twice gives a list of its own each time', () => {
+    const sentences = splitSentences('The harbour moved 5 cranes. It fell in May.');
+    sentenceIndexesOfClaim(sentences, 'It fell in May.').push(99);
+    expect(sentenceIndexesOfClaim(sentences, 'It fell in May.')).toEqual([1]);
+  });
+
+  it('a reworded claim goes to the one sentence that holds most of its words, to none when two hold as many', () => {
+    const sentences = splitSentences('Old cranes lifted heavy granite blocks. Boats left early.');
+    expect(sentenceIndexesOfClaimWithFallback(sentences, 'Blocks of heavy granite: cranes lifted them')).toEqual([0]);
+    const twice = splitSentences('Old cranes lifted heavy granite blocks. New cranes lifted heavy granite blocks.');
+    expect(sentenceIndexesOfClaimWithFallback(twice, 'Blocks of heavy granite: cranes lifted them')).toEqual([]);
+  });
+
+  it('a re-check takes the importance of the first claim that begins like its sentence', () => {
+    const text = 'The harbour moved 5 cranes in May. The gate is old.';
+    const out = guaranteeClaimPerSentence(text, [claim('a', 'The gate', 'opinion', 5), claim('b', 'The harbour moved 5', 'fact', 1), claim('c', 'The harbour', 'fact', 5)]);
+    expect(out.slice(3).map((c) => [c.text, c.importance, c.coverageRecheck])).toEqual([['The harbour moved 5 cranes in May.', 2, true], ['The gate is old.', 5, true]]);
+  });
+
+  it('two claims make up a sentence only when both are facts', () => {
+    const text = 'Cranes rose in May and boats fell in June.';
+    const parts = (second: Claim['type']): Claim[] => [claim('a', 'Cranes rose in May.'), claim('b', 'Boats fell in June.', second)];
+    expect(guaranteeClaimPerSentence(text, parts('fact'))).toHaveLength(2);
+    expect(guaranteeClaimPerSentence(text, parts('opinion'))).toHaveLength(3);
+  });
+
+  it('claims with the same words share one list of source sentences', () => {
+    const [a, b] = markSourceSentences('It fell in May. It fell in May. Boats left.', [claim('a', 'It fell in May.'), claim('b', 'It fell in May.')]);
+    expect(a!.sourceSentences).toHaveLength(2);
+    expect(b!.sourceSentences).toBe(a!.sourceSentences);
+  });
+});

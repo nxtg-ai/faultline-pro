@@ -45,16 +45,27 @@ function sourceText(source: Source): string {
   return normaliseForCopy(parts.join(' \n '));
 }
 
+/** A probe as compared, read once: claims with the same wording share theirs, and each is compared with every source. */
+const probesRead = new WeakMap<SourceSentence, { sentence: string; neighbours: () => string[] }>();
+function readProbe(probe: SourceSentence): { sentence: string; neighbours: () => string[] } {
+  let read = probesRead.get(probe);
+  if (read === undefined) {
+    let neighbours: string[] | undefined;
+    read = { sentence: normaliseForCopy(probe.sentence), neighbours: () => (neighbours ??= (probe.neighbours ?? []).map(normaliseForCopy)) };
+    probesRead.set(probe, read);
+  }
+  return read;
+}
+
 /** True when `source` carries the source sentence AND at least one of its neighbours, verbatim. */
 export function isCopyOfInput(source: Source, probes: SourceSentence[] | undefined): boolean {
   if (!Array.isArray(probes) || probes.length === 0) return false;
   const text = sourceText(source);
   if (text === '') return false;
   return probes.some((p) => {
-    const s = normaliseForCopy(p.sentence);
+    const { sentence: s, neighbours } = readProbe(p);
     if (s.length < MIN_CHARS || !text.includes(s)) return false;
-    return (p.neighbours ?? []).some((n) => {
-      const nn = normaliseForCopy(n);
+    return neighbours().some((nn) => {
       return nn.length >= MIN_CHARS && text.includes(nn);
     });
   });

@@ -10,8 +10,9 @@ import { generateComplianceReport, type ComplianceReport } from '../compliance/r
 import { calculateRisk } from '../lib/overall-risk.js';
 import { citationSpans, mergeRepeatedCitations, isCitationClaim, isInsideReferences } from '../lib/citation.js';
 import { groundClaims } from '../lib/claim-grounding.js';
+import { distinct, occurrencesOf, wordIndex } from '../lib/occurrences.js';
 import { stripAiMarkup } from '../lib/ai-markup.js';
-import { CUT_MARK, checkContextFields, contentTokens, contentWords as contentWordsOnce, contextShapeOf, hasFirstPersonWord, hasReferenceWord, holdsOwnLink, isLeaningFinding, lastStudyNamed, linksOf, leansOnSentenceBefore, namesNothing, needsContext, normaliseForMatch, withoutAddresses, withoutLinks, withoutUrls } from '../lib/claim-context.js';
+import { CUT_MARK, contextFieldsIn, contentTokens, contentWords as contentWordsOnce, contextShapeOf, hasFirstPersonWord, hasReferenceWord, holdsOwnLink, isLeaningFinding, lastStudyNamed, linksOf, leansOnSentenceBefore, namesNothing, needsContext, normaliseForMatch, withoutAddresses, withoutLinks, withoutUrls } from '../lib/claim-context.js';
 import type { LLMProvider } from '../providers/base_provider.js';
 import { runAllRules, runRules, type Finding } from '../rules/index.js';
 import { ExtractionError, isExtractionError, type ExtractionErrorReason } from '../providers/extraction-error.js';
@@ -291,10 +292,12 @@ function sourceListOf(blocks: readonly Block[]): Block[] {
 }
 
 /** True for a claim that only repeats a line of a source list, its address kept or left out. */
-function isListedSource(listed: readonly string[], claimText: string): boolean {
+function isListedSource(listed: ReadonlySet<string>, claimText: string): boolean {
   const claim = plainLine(claimText);
-  return claim !== '' && listed.some((line) => line === claim || line.startsWith(`${claim} (`));
+  return claim !== '' && listed.has(claim);
 }
+/** What a claim may be to repeat one of `lines`: the line, or the part of it before a bracket. */
+const listedForms = (lines: readonly string[]): Set<string> => new Set(lines.flatMap((line) => [line, ...[...line.matchAll(/ (?=\()/g)].map((m) => line.slice(0, m.index))]));
 const plainLine = (line: string): string => normaliseForMatch(withoutLinks(line).replace(LIST_MARK, '').replace(/[*_`]/g, '')).replace(/\.$/, '').toLowerCase();
 
 /** A line that announces a list of sources: "**Sources**", "## References:". */
@@ -482,7 +485,7 @@ export function isSourceLabel(sentence: string): boolean {
 function isNamedSourceOnly(text: string, claim: Claim): boolean {
   const c = claim.citation;
   if (!isCitationClaim(claim) || !c?.title || c.authors || c.year || c.doi) return false;
-  const lines = text.split(/\r?\n/).filter((line) => line.includes(c.title!));
+  const lines = linesOf(text).filter((line) => line.includes(c.title!));
   return lines.length > 0 && lines.every((line) => isSourceLabel(line.replace(/^\s*(?:[-*+\u2022]|\d{1,3}[.)])\s+/, '').trim()));
 }
 
@@ -511,8 +514,8 @@ const wordRun = (text: string): string => ` ${(text.replace(/%[0-9a-f]{2}/giu, '
  */
 export function isReadFromAddress(text: string, claimText: string): boolean {
   const claim = wordRun(claimText);
-  return claim.trim() !== '' && claim === wordRun(withoutAddresses(claimText)) && wordRun(text).includes(claim)
-    && !wordRun(withoutAddresses(text.replace(/[|"]/g, ' '))).includes(claim);
+  return claim.trim() !== '' && claim === wordRun(withoutAddresses(claimText)) && wordsOf(text).includes(claim)
+    && !wordsOutsideAddresses(text).includes(claim);
 }
 
 /** The text's sentences in place of `count` facts read out of its addresses: that many are claims like any other, further ones free re-checks. */
@@ -533,7 +536,7 @@ function sentencesInstead(text: string, claims: Claim[], count: number): Claim[]
 export function isInventedLabel(text: string, claimText: string): boolean {
   const claim = claimText.trim();
   const label = SOURCE_LABEL.exec(claim);
-  if (label === null || normaliseForMatch(text).toLowerCase().includes(normaliseForMatch(claim).toLowerCase())) return false;
+  if (label === null || plainText(text).includes(normaliseForMatch(claim).toLowerCase())) return false;
   // Capitalised words name ("United Nations source 1"); only the others can be a verb.
   const plain = label[1]!.split(/\s+/).filter((w) => /^\p{Ll}/u.test(w)).join(' ');
   // A numbered one may hold plain words ("Harbour industry report source 1"); one without a number only names.
@@ -635,10 +638,23 @@ function oncePerText<T>(read: (text: string) => T): (text: string) => T {
     return value;
   };
 }
+/** As oncePerText, kept only as long as its owner. */
+function oncePerValue<T>(read: (text: string) => T): (text: string) => T {
+  const seen = new Map<string, T>();
+  return (text) => {
+    if (!seen.has(text)) seen.set(text, read(text));
+    return seen.get(text)!;
+  };
+}
 const forgetTexts = (): void => { for (const seen of readTexts) seen.clear(); };
 const normalizeSentence = oncePerText(normalizeSentenceOnce);
 const coverageForm = oncePerText(coverageFormOnce);
 const contentWords = oncePerText(contentWordsOnce);
+/** The whole text in the forms the checks below look claims up in. */
+const linesOf = oncePerText((text: string) => text.split(/\r?\n/));
+const wordsOf = oncePerText((text: string) => wordRun(text));
+const wordsOutsideAddresses = oncePerText((text: string) => wordRun(withoutAddresses(text.replace(/[|"]/g, ' '))));
+const plainText = oncePerText((text: string) => normaliseForMatch(text).toLowerCase());
 
 const NEGATION_WORDS: ReadonlySet<string> = new Set(['not', 'no', 'never', 'none', 'nor', 'neither', 'nothing', 'nobody', 'cannot', 'false', 'untrue']);
 
@@ -699,37 +715,22 @@ function coverageFormOnce(written: string): CoverageForm {
 }
 
 /**
- * True when `parts` (the forms of claims that are checked) together hold every word
- * of `sentence`, in its order, with nothing left over but an "and" between two of
+ * True when `parts` (the texts of claims that are checked, as in CoverageForm.padded, each
+ * of them in `words`) together hold every word of the sentence `words`, in its order, with
+ * nothing left over but an "and" between two of
  * them: "K2 is the second-highest mountain \u2014 it was first climbed in 1954." split in
  * two. Any other word left over ("if", "because", "or", "not") carries meaning no part
  * holds, so the sentence is not covered. Numbers count exactly, as in coverageText.
  */
-function heldInParts(sentence: CoverageForm, parts: readonly CoverageForm[]): boolean {
-  const words = sentence.padded;
-  if (words.trim() === '') return false;
-  const pieces = parts.filter((p) => p.padded.trim() !== '' && words.includes(p.padded));
-  if (pieces.length < 2) return false;
+function madeOfParts(words: string, parts: readonly string[]): boolean {
   // Places a part may start at: each is the space before a word.
   const reached = new Set([0]);
   for (const at of reached) {
     if (at === words.length - 1) return true;
     if (at > 0 && words.startsWith(' and ', at)) reached.add(at + 4);
-    for (const piece of pieces) if (words.startsWith(piece.padded, at)) reached.add(at + piece.padded.length - 1);
+    for (const part of parts) if (words.startsWith(part, at)) reached.add(at + part.length - 1);
   }
   return false;
-}
-
-/**
- * True when `claim` accounts for `sentence`: it holds the whole sentence, and it
- * is a claim that gets checked (type `fact`), unless the sentence carries no
- * checkable fact. A claim typed opinion or interpretation is never verified, so
- * it cannot stand in for a factual sentence ("Example Air carried 4.2 million
- * passengers in 2025." typed opinion), only for a sentence that is itself a
- * view ("I think the new cabin design is lovely.").
- */
-function accountsForSentence(claim: Claim, form: CoverageForm, sentence: CoverageForm, factual: boolean): boolean {
-  return (claim.type === 'fact' || !factual) && holdsWholeSentence(form, sentence);
 }
 
 /** Words that stand for something named elsewhere; "that bridge" stands for it with its noun. */
@@ -739,44 +740,83 @@ const POINTING: ReadonlySet<string> = new Set(['this', 'that', 'these', 'those']
 const NAMED_MAX_WORDS = 80;
 const NAMED_MAX_REFERENTS = 3;
 
+/** A sentence with words that stand for something named elsewhere, for finding the claims that name it. */
+interface NamedShape {
+  /** The pattern, as text: two sentences that differ only in which such word they use share it. */
+  source: string;
+  pattern: () => RegExp;
+  /** Its longest run of words that stay as they are, a space each side; '' when it has none. A claim that matches holds it. */
+  run: string;
+  /** Every word that stays as it is, or may. */
+  kept: ReadonlySet<string>;
+}
+
 /**
  * A pattern for a claim that is `sentence` with a name (one to six words) in place
  * of a word that stands for it, and every other word the same: "The Harbour Bridge
  * is located in Sydney" for "It is located in Sydney". Undefined for a sentence
  * without such a word, with more than NAMED_MAX_REFERENTS, or a very long one.
  */
-function withReferentsNamed(sentence: CoverageForm): RegExp | undefined {
+function withReferentsNamed(sentence: CoverageForm): NamedShape | undefined {
   const words = sentence.padded.trim().split(' ');
   if (words.length < 3 || words.length > NAMED_MAX_WORDS) return undefined;
   const name = '((?:[a-z0-9]+ ){0,5}[a-z0-9]+)';
   let count = 0;
   const parts: string[] = [];
+  const kept = new Set<string>();
+  let run: string[] = [];
+  let longest: string[] = [];
+  const named = (part: string): void => { count++; parts.push(part); run = []; };
   for (let i = 0; i < words.length; i++) {
     const word = words[i]!;
-    if (REFERENTS.has(word)) { count++; parts.push(name); } else if (POINTING.has(word) && i + 1 < words.length - 1) {
-      count++;
-      parts.push(`(?:${name} ${words[i + 1]}|${name})`);
+    if (REFERENTS.has(word)) named(name);
+    else if (POINTING.has(word) && i + 1 < words.length - 1) {
+      named(`(?:${name} ${words[i + 1]}|${name})`);
+      kept.add(words[i + 1]!);
       i++;
-    } else parts.push(word);
+    } else {
+      parts.push(word);
+      kept.add(word);
+      run.push(word);
+      if (run.length > longest.length) longest = [...run];
+    }
   }
-  return count === 0 || count > NAMED_MAX_REFERENTS ? undefined : new RegExp(`^${parts.join(' ')}$`);
+  if (count === 0 || count > NAMED_MAX_REFERENTS) return undefined;
+  const source = `^${parts.join(' ')}$`;
+  let pattern: RegExp | undefined;
+  return { source, pattern: () => (pattern ??= new RegExp(source)), run: longest.length === 0 ? '' : ` ${longest.join(' ')} `, kept };
 }
-
-const referentPattern = oncePerText((sentence: string) => withReferentsNamed(coverageForm(sentence)));
 
 /** How far before a sentence, in characters, the name its "it" stands for may be. */
 const REFERENT_CHARS = 600;
 
 /**
- * True when `claim` is `sentence` with a name in place of each word that stands for
+ * A test for a claim that is the sentence of `shape` with a name in place of each word that stands for
  * one, and that name is in the text just before the sentence (`before`). The claim
  * then says all the sentence says, and says it without needing its context.
  */
-function namesReferents(pattern: RegExp | undefined, sentenceNegations: number, claim: CoverageForm, before: string): boolean {
-  const m = pattern?.exec(claim.padded.trim());
-  if (!m || claim.negations !== sentenceNegations) return false;
-  const near = new Set(coverageText(before).split(' '));
-  return m.slice(1).every((name) => name === undefined || name.split(' ').every((word) => near.has(word) || word === 's' || REFERENTS.has(word) || POINTING.has(word)));
+function namesReferents(shape: NamedShape | undefined, sentenceNegations: number, before: string): (claim: CoverageForm) => boolean {
+  let near: Set<string> | undefined;
+  const given = (word: string): boolean => near!.has(word) || word === 's' || REFERENTS.has(word) || POINTING.has(word);
+  return (claim) => {
+    if (shape === undefined || claim.negations !== sentenceNegations || !claim.padded.includes(shape.run)) return false;
+    near ??= new Set(coverageText(before).split(' '));
+    // Each word of such a claim is the sentence's own or one of a name given before it.
+    for (const word of paddedWords(claim)) if (!shape.kept.has(word) && !given(word)) return false;
+    const m = shape.pattern().exec(claim.padded.trim());
+    return m !== null && m.slice(1).every((name) => name === undefined || name.split(' ').every(given));
+  };
+}
+
+/** The words of a claim's form, cut once: a claim is compared with many sentences. */
+const wordsOfForm = new WeakMap<CoverageForm, string[]>();
+function paddedWords(form: CoverageForm): string[] {
+  let words = wordsOfForm.get(form);
+  if (words === undefined) {
+    words = form.padded.trim().split(' ');
+    wordsOfForm.set(form, words);
+  }
+  return words;
 }
 
 /** Where each of `sentences` (trimmed slices of `text`, in order) starts; -1 when it cannot be found. */
@@ -831,24 +871,17 @@ export function guaranteeClaimPerSentence(text: string, claims: Claim[]): Claim[
   const references = citationSpans(text, claims);
   const works = citedWorks(claims);
   const starts = sentenceStarts(text, sentences);
-  // Each claim's text is normalised once, not once per sentence (the loop compares
-  // every sentence with every claim so far).
-  const forms = new Map<Claim, CoverageForm>();
-  const formOf = (c: Claim): CoverageForm => {
-    let form = forms.get(c);
-    if (form === undefined) {
-      form = coverageForm(c.text);
-      forms.set(c, form);
-    }
-    return form;
-  };
+  const written = sentences.map((sentence) => {
+    const form = coverageForm(withoutCitedWorks(sentence, works));
+    // The first 40 normalised chars: only sets a re-check's importance (below).
+    return { normal: normalizeSentence(sentence), fingerprint: normalizeSentence(sentence).slice(0, 40), form, shape: withReferentsNamed(form) };
+  });
+  const sofar = claimsSoFar(written, claims.map((c) => coverageForm(c.text)));
+  for (const claim of claims) sofar.add(coverageForm(claim.text), claim.type === 'fact');
 
   for (const [n, sentence] of sentences.entries()) {
-    const normSentence = normalizeSentence(sentence);
-    if (!normSentence) continue;
-
-    // The first 40 normalised chars: only sets a re-check's importance (below).
-    const fingerprint = normSentence.slice(0, 40);
+    const { normal, form } = written[n]!;
+    if (!normal) continue;
     if (isInsideReferences(sentence, references)) continue;
     // Covered only when a claim accounts for the whole sentence. A claim that
     // merely begins like it, rewords it, or was typed opinion may have changed or
@@ -857,26 +890,103 @@ export function guaranteeClaimPerSentence(text: string, claims: Claim[]): Claim[
     // ranked after every extracted claim under the verify cap. Never drop a
     // sentence from checking: a duplicate costs a little, a dropped sentence
     // hides an error.
-    const factual = carriesCheckableFact(sentence);
-    const sentenceForm = coverageForm(withoutCitedWorks(sentence, works));
-    if (result.some(c => accountsForSentence(c, formOf(c), sentenceForm, factual))) continue;
-    const facts = result.filter(c => c.type === 'fact').map(formOf);
-    if (heldInParts(sentenceForm, facts)) continue;
-    const pattern = withReferentsNamed(sentenceForm);
-    if (pattern && facts.some(f => namesReferents(pattern, sentenceForm.negations, f, text.slice(Math.max(0, starts[n]! - REFERENT_CHARS), Math.max(0, starts[n]!))))) continue;
+    if (sofar.holdWhole(n, carriesCheckableFact(sentence)) || sofar.holdInParts(n)) continue;
+    if (sofar.nameReferents(n, text.slice(Math.max(0, starts[n]! - REFERENT_CHARS), Math.max(0, starts[n]!)))) continue;
     // The re-check keeps the importance of a claim that begins like the sentence
     // (the 40-character fingerprint), at least 2 so it stays eligible; else 3.
-    const startsLike = result.find(c => {
-      const nc = formOf(c).normalized;
-      return nc.includes(fingerprint) || normSentence.includes(nc.slice(0, 40));
-    });
-    const importance = startsLike ? Math.max(2, startsLike.importance) : 3;
-    const recheck: Claim = { id: nextSyntheticId(), text: sentence, type: 'fact', importance, coverageRecheck: true };
-    forms.set(recheck, sentenceForm);
-    result.push(recheck);
+    const startsLike = sofar.firstLike(n);
+    const importance = startsLike === undefined ? 3 : Math.max(2, result[startsLike]!.importance);
+    result.push({ id: nextSyntheticId(), text: sentence, type: 'fact', importance, coverageRecheck: true });
+    sofar.add(form, true);
   }
 
   return result;
+}
+
+interface WrittenSentence { normal: string; fingerprint: string; form: CoverageForm; shape: NamedShape | undefined }
+
+/**
+ * The claims of a text as guaranteeClaimPerSentence adds them, and what they say of its
+ * sentences. Each question gets the answer a comparison of the sentence with every
+ * claim so far would give. `claimForms` are the claims that will be added besides the
+ * sentences themselves.
+ */
+function claimsSoFar(sentences: readonly WrittenSentence[], claimForms: readonly CoverageForm[]): {
+  add: (form: CoverageForm, isFact: boolean) => void;
+  /** True when a claim accounts for the sentence: it holds the whole of it (holdsWholeSentence),
+   *  and it is a claim that gets checked (type `fact`), unless the sentence carries no
+   *  checkable fact. A claim typed opinion or interpretation is never verified, so
+   *  it cannot stand in for a factual sentence ("Example Air carried 4.2 million
+   *  passengers in 2025." typed opinion), only for a sentence that is itself a
+   *  view ("I think the new cabin design is lovely."). */
+  holdWhole: (n: number, factual: boolean) => boolean;
+  /** True when two or more fact claims, each inside the sentence, make it up (madeOfParts). */
+  holdInParts: (n: number) => boolean;
+  /** True when a fact claim says the sentence with names for its "it" (namesReferents). */
+  nameReferents: (n: number, before: string) => boolean;
+  /** The first claim that begins like the sentence, or the sentence like it, by its place among those added. */
+  firstLike: (n: number) => number | undefined;
+} {
+  const whole = distinct(sentences.map((s) => s.form.padded));
+  const wholeIn = occurrencesOf(whole.values);
+  // The fewest negating words of a claim that holds the sentence: among fact claims, among all.
+  const ofFacts = whole.values.map(() => Infinity);
+  const ofAll = whole.values.map(() => Infinity);
+
+  const parts = distinct([...claimForms, ...sentences.map((s) => s.form)].map((form) => form.padded));
+  const partNumber = new Map(parts.values.map((value, n) => [value, n]));
+  const partsIn = occurrencesOf(parts.values);
+  const factsSaying = parts.values.map(() => 0);
+
+  const prints = distinct(sentences.map((s) => s.fingerprint));
+  const printsIn = occurrencesOf(prints.values);
+  const firstHolding: Array<number | undefined> = prints.values.map(() => undefined);
+  const openings = distinct([...claimForms, ...sentences.map((s) => s.form)].map((form) => form.normalized.slice(0, 40)));
+  const openingNumber = new Map(openings.values.map((value, n) => [value, n]));
+  const openingsIn = occurrencesOf(openings.values);
+  const firstOpening: Array<number | undefined> = openings.values.map(() => undefined);
+
+  const runs = distinct(sentences.flatMap((s) => (s.shape ? [s.shape.run] : [])));
+  const runNumber = new Map(runs.values.map((value, n) => [value, n]));
+  const runsIn = occurrencesOf(runs.values);
+  /** For each run of words, the fact claims that hold it, each wording once. */
+  const factsWith: CoverageForm[][] = runs.values.map(() => []);
+  const factsRead = new Set<string>();
+
+  let added = 0;
+  return {
+    add: (form, isFact) => {
+      for (const n of wholeIn(form.padded)) {
+        ofAll[n] = Math.min(ofAll[n]!, form.negations);
+        if (isFact) ofFacts[n] = Math.min(ofFacts[n]!, form.negations);
+      }
+      for (const n of printsIn(form.normalized)) firstHolding[n] ??= added;
+      firstOpening[openingNumber.get(form.normalized.slice(0, 40))!] ??= added;
+      added++;
+      if (!isFact) return;
+      factsSaying[partNumber.get(form.padded)!]!++;
+      const wording = `${form.negations}${form.padded}`;
+      if (factsRead.has(wording)) return;
+      factsRead.add(wording);
+      for (const n of runsIn(form.padded)) factsWith[n]!.push(form);
+    },
+    holdWhole: (n, factual) => (factual ? ofFacts : ofAll)[whole.numberOf[n]!]! <= sentences[n]!.form.negations,
+    holdInParts: (n) => {
+      const words = sentences[n]!.form.padded;
+      if (words.trim() === '') return false;
+      const inside = partsIn(words).filter((part) => factsSaying[part]! > 0 && parts.values[part]!.trim() !== '');
+      return inside.reduce((sum, part) => sum + factsSaying[part]!, 0) >= 2 && madeOfParts(words, inside.map((part) => parts.values[part]!));
+    },
+    nameReferents: (n, before) => {
+      const { shape, form } = sentences[n]!;
+      return shape !== undefined && factsWith[runNumber.get(shape.run)!]!.some(namesReferents(shape, form.negations, before));
+    },
+    firstLike: (n) => {
+      const { normal } = sentences[n]!;
+      const places = [firstHolding[prints.numberOf[n]!], ...openingsIn(normal).map((o) => firstOpening[o])].filter((place) => place !== undefined);
+      return places.length === 0 ? undefined : places.reduce((a, b) => Math.min(a, b));
+    },
+  };
 }
 
 /**
@@ -887,30 +997,91 @@ export function guaranteeClaimPerSentence(text: string, claims: Claim[]): Claim[
  * referent, say) may relate to no sentence; the result is then empty.
  */
 export function sentenceIndexesOfClaim(sentences: readonly string[], claimText: string): number[] {
-  const nc = normalizeSentence(claimText);
-  const claimForm = coverageForm(claimText);
-  // One difference from guaranteeClaimPerSentence: a claim whose normalised text is
-  // empty (no a-z or 0-9 at all) relates to no sentence here, where an empty prefix
-  // would "begin like" every sentence.
-  const out: number[] = [];
-  const start = nc.slice(0, 40);
-  formsOf(sentences).forEach((s, i) => {
-    if (s.normal === '') return;
-    if (holdsWholeSentence(claimForm, s.form) || nc.includes(s.start) || (nc !== '' && s.normal.includes(start))) out.push(i);
-  });
-  return out;
+  return [...relatedIn(sentences).places(claimText)];
 }
 
-interface SentenceForms { normal: string; start: string; form: CoverageForm }
-/** The forms of a list of sentences, read once per list: every claim is compared with every sentence. */
-const sentenceForms = new WeakMap<readonly string[], SentenceForms[]>();
-function formsOf(sentences: readonly string[]): SentenceForms[] {
-  let forms = sentenceForms.get(sentences);
-  if (forms === undefined) {
-    forms = sentences.map((s) => { const normal = normalizeSentence(s); return { normal, start: normal.slice(0, 40), form: coverageForm(s) }; });
-    sentenceForms.set(sentences, forms);
+/** The places of claims in one list of sentences (sentenceIndexesOfClaim), each claim text looked up once. */
+interface Related {
+  /** Look these claims up together, which is quicker than one by one. */
+  read: (claimTexts: readonly string[]) => void;
+  /** The same list for the same claim text: not to be changed. */
+  places: (claimText: string) => readonly number[];
+  /** As sentenceIndexesOfClaimWithFallback. */
+  placesOrBest: (claimText: string) => readonly number[];
+}
+
+/** Read once per list of sentences: every claim is compared with every sentence. */
+const related = new WeakMap<readonly string[], Related>();
+function relatedIn(sentences: readonly string[]): Related {
+  let found = related.get(sentences);
+  if (found === undefined) {
+    found = relatedOnce(sentences);
+    related.set(sentences, found);
   }
-  return forms;
+  return found;
+}
+
+function relatedOnce(sentences: readonly string[]): Related {
+  // One difference from guaranteeClaimPerSentence: a claim whose normalised text is
+  // empty (no a-z or 0-9 at all) relates to no sentence here, where an empty prefix
+  // would "begin like" every sentence. Nor does such a sentence.
+  const normals = distinct(sentences.map((s) => normalizeSentence(s)));
+  const starts = distinct(normals.values.map((normal) => normal.slice(0, 40)));
+  const startsIn = occurrencesOf(starts.values);
+  const forms = sentences.map((s) => coverageForm(s));
+  const wholes = distinct(forms.map((form) => form.padded));
+  const wholesIn = occurrencesOf(wholes.values);
+  const seen = new Map<string, readonly number[]>();
+  const marks = new Uint8Array(sentences.length);
+
+  /** The places of a claim, given the numbers in `normals` of those that hold its first characters. */
+  const placesOf = (claimText: string, holdingStart: readonly number[]): number[] => {
+    const normal = normalizeSentence(claimText);
+    const form = coverageForm(claimText);
+    marks.fill(0);
+    const markNormal = (n: number): void => { if (normals.values[n] !== '') for (const i of normals.places[n]!) marks[i] = 1; };
+    for (const n of wholesIn(form.padded)) for (const i of wholes.places[n]!) if (form.negations <= forms[i]!.negations && normals.values[normals.numberOf[i]!] !== '') marks[i] = 1;
+    for (const start of startsIn(normal)) starts.places[start]!.forEach(markNormal);
+    if (normal !== '') holdingStart.forEach(markNormal);
+    const out: number[] = [];
+    for (let i = 0; i < marks.length; i++) if (marks[i] === 1) out.push(i);
+    return out;
+  };
+  const opening = (claimText: string): string => normalizeSentence(claimText).slice(0, 40);
+  const places = (claimText: string): readonly number[] => {
+    let at = seen.get(claimText);
+    if (at === undefined) {
+      const start = opening(claimText);
+      at = placesOf(claimText, normals.values.flatMap((normal, n) => (normal.includes(start) ? [n] : [])));
+      seen.set(claimText, at);
+    }
+    return at;
+  };
+
+  const best = new Map<string, readonly number[]>();
+  let fallback: ((claimText: string) => number[]) | undefined;
+  return {
+    read: (claimTexts) => {
+      const open = distinct(claimTexts.filter((text) => !seen.has(text))).values;
+      const openings = distinct(open.map(opening));
+      const openingsIn = occurrencesOf(openings.values);
+      const holding: number[][] = openings.values.map(() => []);
+      normals.values.forEach((normal, n) => { for (const o of openingsIn(normal)) holding[o]!.push(n); });
+      open.forEach((text, i) => seen.set(text, placesOf(text, holding[openings.numberOf[i]!]!)));
+    },
+    places,
+    placesOrBest: (claimText) => {
+      const direct = places(claimText);
+      if (direct.length > 0) return direct;
+      let at = best.get(claimText);
+      if (at === undefined) {
+        fallback ??= bestSentence(sentences);
+        at = fallback(claimText);
+        best.set(claimText, at);
+      }
+      return at;
+    },
+  };
 }
 
 export { contentWordsOnce as contentWords };
@@ -934,37 +1105,41 @@ export const CONTENT_SHARED_MIN = 3;
  * Used by markFirstPersonSources and markSourceSentences only.
  */
 export function sentenceIndexesOfClaimWithFallback(sentences: readonly string[], claimText: string): number[] {
-  const direct = sentenceIndexesOfClaim(sentences, claimText);
-  if (direct.length > 0) return direct;
-  // The sentence with a name where it says "it" (the claim that stands for it, namesReferents).
-  const said = coverageForm(claimText).padded.trim();
-  const named = sentences.flatMap((s, i) => (referentPattern(s)?.test(said) ? [i] : []));
-  if (named.length === 1) return named;
-  const claimWords = contentWords(claimText);
-  if (claimWords.size === 0) return [];
-  let best = -1;
-  let bestOverlap = -1;
-  let bestShared = 0;
-  let tied = false;
-  sentences.forEach((sentence, i) => {
-    const words = contentWords(sentence);
-    let shared = 0;
-    for (const w of claimWords) if (words.has(w)) shared++;
-    const overlap = shared / claimWords.size;
-    if (overlap > bestOverlap) {
-      best = i;
-      bestOverlap = overlap;
-      bestShared = shared;
-      tied = false;
-    } else if (overlap === bestOverlap) {
-      tied = true;
-    }
+  return [...relatedIn(sentences).placesOrBest(claimText)];
+}
+
+/** The fallback of sentenceIndexesOfClaimWithFallback, for a claim that no sentence is found for directly. */
+function bestSentence(sentences: readonly string[]): (claimText: string) => number[] {
+  // The sentences that stand for something named elsewhere, by pattern, and the patterns by their run of words.
+  const bySource = new Map<string, { shape: NamedShape; places: number[] }>();
+  sentences.forEach((s, i) => {
+    const shape = withReferentsNamed(coverageForm(s));
+    if (shape === undefined) return;
+    const same = bySource.get(shape.source);
+    if (same) same.places.push(i); else bySource.set(shape.source, { shape, places: [i] });
   });
-  if (best < 0 || tied || bestOverlap < CONTENT_OVERLAP_MIN || bestShared < CONTENT_SHARED_MIN) return [];
-  // A name in the claim the sentence does not hold means the claim is about someone else.
-  const bestWords = contentWords(sentences[best]);
-  if (contentTokens(claimText).some((t) => t.name && !bestWords.has(t.word))) return [];
-  return [best];
+  const shapes = [...bySource.values()];
+  const runs = distinct(shapes.map((s) => s.shape.run));
+  const runsIn = occurrencesOf(runs.values);
+  const words = sentences.map((s) => contentWords(s));
+  const index = wordIndex(words);
+  return (claimText) => {
+    // The sentence with a name where it says "it" (the claim that stands for it, namesReferents).
+    const form = coverageForm(claimText);
+    const said = form.padded.trim();
+    const named = runsIn(form.padded).flatMap((run) => runs.places[run]!).filter((n) => shapes[n]!.shape.pattern().test(said)).flatMap((n) => shapes[n]!.places);
+    if (named.length === 1) return named;
+    const claimWords = contentWords(claimText);
+    if (claimWords.size === 0) return [];
+    const { counts, touched } = index.shared(claimWords);
+    const most = touched.reduce((max, i) => Math.max(max, counts[i]!), 0);
+    const bestOnes = touched.filter((i) => counts[i] === most);
+    if (bestOnes.length !== 1 || most / claimWords.size < CONTENT_OVERLAP_MIN || most < CONTENT_SHARED_MIN) return [];
+    const best = bestOnes[0]!;
+    // A name in the claim the sentence does not hold means the claim is about someone else.
+    if (contentTokens(claimText).some((t) => t.name && !words[best]!.has(t.word))) return [];
+    return [best];
+  };
 }
 
 /** The share of a sentence's content words a claim must hold to be a rewording of all of it, not a part of it (inWritersWords). */
@@ -986,12 +1161,14 @@ function paragraphSpans(text: string): Array<{ start: number; end: number; text:
   }
   push(start, text.length);
   // A list belongs to the paragraph that opens it, also with a blank line between them.
-  return spans.reduce<typeof spans>((joined, span) => {
+  const joined: typeof spans = [];
+  spans.forEach((span, i) => {
     const last = joined.at(-1);
-    if (last === undefined || !LIST_START.test(span.text) || /^\s*#/.test(last.text.trim().split('\n').at(-1)!)) return [...joined, span];
-    joined[joined.length - 1] = { start: last.start, end: span.end, text: text.slice(last.start, span.end) };
-    return joined;
-  }, []);
+    // The last line of what is joined so far is that of the span before.
+    if (last === undefined || !LIST_START.test(span.text) || /^\s*#/.test(spans[i - 1]!.text.trim().split('\n').at(-1)!)) joined.push({ ...span });
+    else last.end = span.end;
+  });
+  return joined.map(({ start: from, end }) => ({ start: from, end, text: text.slice(from, end) }));
 }
 
 const LIST_START = /^\s*(?:[-*+\u2022]|\d{1,3}[.)])\s/;
@@ -1001,8 +1178,30 @@ const layoutOf = oncePerText((text: string) => {
   const paragraphs = paragraphSpans(text);
   const sentences = splitSentences(text);
   const starts = sentenceStarts(text, sentences);
-  const paragraphOfSentence = sentences.map((sentence, i) => (starts[i]! < 0 ? -1 : paragraphs.findIndex((p) => starts[i]! >= p.start && starts[i]! + sentence.length <= p.end)));
-  return { paragraphs, sentences, paragraphOfSentence };
+  // Both stand in the order of the text: the first paragraph that ends after a sentence starts is the only one that can hold it.
+  let p = 0;
+  const paragraphOfSentence = sentences.map((sentence, i) => {
+    const at = starts[i]!;
+    if (at < 0) return -1;
+    while (p < paragraphs.length && paragraphs[p]!.end <= at) p++;
+    return p < paragraphs.length && at >= paragraphs[p]!.start && at + sentence.length <= paragraphs[p]!.end ? p : -1;
+  });
+  let byWords: ((claimText: string) => string | undefined) | undefined;
+  const paragraphOf = new Map<string, string | undefined>();
+  return {
+    paragraphs,
+    sentences,
+    /** claimParagraph, each claim text looked up once. */
+    paragraphOfClaim: (claimText: string): string | undefined => {
+      if (paragraphs.length === 0) return undefined;
+      if (!paragraphOf.has(claimText)) {
+        const found = new Set(relatedIn(sentences).places(claimText).map((i) => paragraphOfSentence[i]!));
+        if (found.size === 0) byWords ??= paragraphByWords(paragraphs.map((paragraph) => paragraph.text));
+        paragraphOf.set(claimText, found.size === 0 ? byWords!(claimText) : found.size !== 1 || found.has(-1) ? undefined : paragraphs[[...found][0]!]!.text);
+      }
+      return paragraphOf.get(claimText);
+    },
+  };
 });
 
 /**
@@ -1014,12 +1213,7 @@ const layoutOf = oncePerText((text: string) => {
  * blank line, has no paragraph, even when the input is a single paragraph.
  */
 export function claimParagraph(text: string, claimText: string): string | undefined {
-  const { paragraphs, sentences, paragraphOfSentence } = layoutOf(text);
-  if (paragraphs.length === 0) return undefined;
-  const found = new Set(sentenceIndexesOfClaim(sentences, claimText).map((i) => paragraphOfSentence[i]));
-  if (found.size === 0) return paragraphByWords(paragraphs.map((p) => p.text), claimText);
-  if (found.size !== 1 || found.has(-1)) return undefined;
-  return paragraphs[[...found][0]].text;
+  return layoutOf(text).paragraphOfClaim(claimText);
 }
 
 /**
@@ -1027,19 +1221,19 @@ export function claimParagraph(text: string, claimText: string): string | undefi
  * the one that holds the most of its content words, at least CONTENT_OVERLAP_MIN of
  * them and CONTENT_SHARED_MIN, every name included. Two that hold as many: none.
  */
-function paragraphByWords(paragraphs: string[], claimText: string): string | undefined {
-  const words = contentWords(claimText);
-  const names = contentTokens(claimText).filter((t) => t.name).map((t) => t.word);
-  let best: string | undefined;
-  let most = 0;
-  let tied = false;
-  for (const paragraph of paragraphs) {
-    const held = contentWords(paragraph);
-    if (names.some((n) => !held.has(n))) continue;
-    const shared = [...words].filter((w) => held.has(w)).length;
-    if (shared > most) { best = paragraph; most = shared; tied = false; } else if (shared === most) tied = true;
-  }
-  return !tied && most >= CONTENT_SHARED_MIN && most / words.size >= CONTENT_OVERLAP_MIN ? best : undefined;
+function paragraphByWords(paragraphs: readonly string[]): (claimText: string) => string | undefined {
+  const index = wordIndex(paragraphs.map((p) => contentWords(p)));
+  return (claimText) => {
+    const names = new Set(contentTokens(claimText).filter((t) => t.name).map((t) => t.word));
+    const named = index.shared(names);
+    const holdsNames = names.size === 0 ? undefined : new Set(named.touched.filter((i) => named.counts[i] === names.size));
+    const words = contentWords(claimText);
+    const { counts, touched } = index.shared(words);
+    const open = holdsNames === undefined ? touched : touched.filter((i) => holdsNames.has(i));
+    const most = open.reduce((max, i) => Math.max(max, counts[i]!), 0);
+    const best = open.filter((i) => counts[i] === most);
+    return best.length === 1 && most >= CONTENT_SHARED_MIN && most / words.size >= CONTENT_OVERLAP_MIN ? paragraphs[best[0]!] : undefined;
+  };
 }
 
 /** The opening of a sentence that says whose statement follows: "As Lind (2011) argues, ", "According to the agency, ", "In a 2023 study by Lind, ". */
@@ -1062,22 +1256,26 @@ function inWritersWords(text: string, claims: Claim[]): Claim[] {
   const works = citedWorks(claims);
   const forms = sentences.map((s) => coverageForm(withoutCitedWorks(s, works)));
   const starts = sentenceStarts(text, sentences);
+  const places = relatedIn(sentences);
+  places.read(claims.flatMap((c) => (c.type !== 'fact' || isCitationClaim(c) ? [] : [c.text])));
   const own = claims.map((c) => {
     if (c.type !== 'fact' || isCitationClaim(c)) return -1;
     const form = coverageForm(c.text);
-    const at = sentenceIndexesOfClaimWithFallback(sentences, c.text);
+    const at = places.placesOrBest(c.text);
     if (at.length !== 1) return -1;
     return holdsWholeSentence(form, forms[at[0]!]!) ? -2 - at[0]! : at[0]!;
   });
   const references = citationSpans(text, claims);
+  const claimsFrom = sentences.map(() => 0);
+  // -2 - n: a claim that already holds sentence n in full; it counts as one from that sentence.
+  for (const o of own) if (o !== -1) claimsFrom[o >= 0 ? o : -2 - o]!++;
   return claims.map((claim, i) => {
     const at = own[i]!;
-    // -2 - n: a claim that already holds sentence n in full; it counts as one from that sentence.
-    if (at < 0 || own.filter((o) => o === at || o === -2 - at).length !== 1) return claim;
+    if (at < 0 || claimsFrom[at] !== 1) return claim;
     const sentence = sentences[at]!;
     if (!carriesCheckableFact(sentence) || isInsideReferences(sentence, references)) return claim;
     // The sentence with a name where it says "it" is clearer than the sentence: it stays.
-    if (namesReferents(withReferentsNamed(forms[at]!), forms[at]!.negations, coverageForm(claim.text), text.slice(Math.max(0, starts[at]! - REFERENT_CHARS), Math.max(0, starts[at]!)))) return claim;
+    if (namesReferents(withReferentsNamed(forms[at]!), forms[at]!.negations, text.slice(Math.max(0, starts[at]! - REFERENT_CHARS), Math.max(0, starts[at]!)))(coverageForm(claim.text))) return claim;
     // "As Lind argues, X" with the claim "X": who said it is part of what is said.
     if (coverageForm(sentence.replace(ATTRIBUTION, '')).padded === coverageForm(claim.text).padded) return { ...claim, text: sentence };
     const words = contentWords(sentence);
@@ -1097,13 +1295,19 @@ function inWritersWords(text: string, claims: Claim[]): Claim[] {
  * Claim text, ids and order are unchanged.
  */
 export function checkExtractedContext(text: string, claims: Claim[]): Claim[] {
-  return claims.map((claim) => {
+  return claims.map(contextCheckedIn(text));
+}
+
+/** checkExtractedContext for one claim at a time, the text read once. */
+function contextCheckedIn(text: string): (claim: Claim) => Claim {
+  const fieldsIn = contextFieldsIn(text);
+  return (claim) => {
     if (claim.context === undefined) return claim;
     const { context, ...rest } = claim;
-    const entries = Object.entries(checkContextFields(context, text) ?? {}).filter(([field, value]) => (field === 'time' ? !otherYear(value, claim.text) : (field !== 'subject' && field !== 'scope') || !namesNothing(value, claim.text)));
+    const entries = Object.entries(fieldsIn(context) ?? {}).filter(([field, value]) => (field === 'time' ? !otherYear(value, claim.text) : (field !== 'subject' && field !== 'scope') || !namesNothing(value, claim.text)));
     const kept = entries.length > 0 ? (Object.fromEntries(entries) as Claim['context']) : undefined;
     return kept ? { ...rest, context: kept } : rest;
-  });
+  };
 }
 
 const YEAR = /(?<!\d)(?:1[5-9]|20)\d\d(?!\d)/g;
@@ -1146,7 +1350,7 @@ function contextCalls(text: string, claims: Claim[], indexes: number[]): Context
   let last = 0;
   // A claim matched to no sentence stands with the claim before it.
   const placed = indexes.map((i) => {
-    const at = sentenceIndexesOfClaimWithFallback(sentences, claims[i]!.text)[0];
+    const at = relatedIn(sentences).placesOrBest(claims[i]!.text)[0];
     if (at !== undefined && starts[at]! >= 0) last = starts[at]!;
     return { i, at: last, end: last + (at === undefined ? 0 : sentences[at]!.length) };
   });
@@ -1199,11 +1403,14 @@ export async function addClaimContext(
   if (typeof provider.extractContext !== 'function') return clean;
   const { sentences } = layoutOf(text);
   // The same sentence at two places ("It fell 10%." under two companies): nobody can tell which one a claim means.
-  const saidTwice = (claim: Claim): boolean => {
-    const own = sentenceIndexesOfClaim(sentences, claim.text).map((n) => sentences[n]!.replace(/[*_`#]/g, '').trim());
-    return new Set(own).size < own.length;
-  };
-  const indexes = clean.map((_, i) => i).filter((i) => (!isCitationClaim(clean[i]!) || needsContext(clean[i]!.text)) && !saidTwice(clean[i]!));
+  const wording = distinct(sentences.map((s) => s.replace(/[*_`#]/g, '').trim())).numberOf;
+  const places = relatedIn(sentences);
+  places.read(clean.map((claim) => claim.text));
+  const saidTwice = oncePerValue((claimText: string): boolean => {
+    const own = places.places(claimText);
+    return new Set(own.map((n) => wording[n])).size < own.length;
+  });
+  const indexes = clean.map((_, i) => i).filter((i) => (!isCitationClaim(clean[i]!) || needsContext(clean[i]!.text)) && !saidTwice(clean[i]!.text));
   if (indexes.length === 0) return clean;
 
   const withContext = [...clean];
@@ -1215,12 +1422,13 @@ export async function addClaimContext(
       return false;
     }
     if (!Array.isArray(reply)) return false;
+    const checked = contextCheckedIn(call.text);
     for (const i of call.indexes) {
       // An id the reply gives twice, or two claims sharing an id, is ambiguous: no context.
       if (call.indexes.filter((j) => clean[j]!.id === clean[i]!.id).length !== 1) continue;
       const entries = reply.filter((e) => e && typeof e === 'object' && (e as { id?: unknown }).id === clean[i]!.id);
       const shaped = entries.length === 1 ? contextShapeOf(entries[0]) : undefined;
-      if (shaped) withContext[i] = checkExtractedContext(call.text, [{ ...clean[i]!, context: shaped }])[0]!;
+      if (shaped) withContext[i] = checked({ ...clean[i]!, context: shaped });
     }
     const answered = call.indexes.filter((i) => withContext[i]!.context !== undefined).length;
     return call.indexes.length < THIN_REPLY.claims || answered >= call.indexes.length * THIN_REPLY.share;
@@ -1260,10 +1468,13 @@ function addSentenceBefore(text: string, claims: Claim[]): Claim[] {
     && (c.context?.subject === undefined || (isLeaningFinding(c.text) && POINTS_TO_FIGURE.test(c.text))));
   if (!open.includes(true)) return claims;
   const { sentences } = layoutOf(text);
-  const places = claims.map((c) => sentenceIndexesOfClaim(sentences, c.text));
+  relatedIn(sentences).read(claims.map((c) => c.text));
+  const places = claims.map((c) => relatedIn(sentences).places(c.text));
   /** The scope found so far for each sentence, in the order of the text, so it carries from one sentence to the next. */
   const scopes = new Map<number, string>();
   const subjects = new Map<number, string>();
+  const scoped = new Set<readonly number[]>();
+  const named = new Set<readonly number[]>();
   const out = [...claims];
   const order = claims.map((_, i) => i).sort((a, b) => (places[a]![0] ?? -1) - (places[b]![0] ?? -1));
   for (const i of order) {
@@ -1284,8 +1495,15 @@ function addSentenceBefore(text: string, claims: Claim[]): Claim[] {
       }
     }
     const { scope, subject } = out[i]!.context ?? {};
-    if (scope !== undefined) for (const n of at) if (!scopes.has(n)) scopes.set(n, scope);
-    if (subject !== undefined && POINTS.test(claim.text)) for (const n of at) if (!subjects.has(n)) subjects.set(n, subject);
+    // Claims with the same wording share one list of places: the first that gives a scope gives it for all of them.
+    if (scope !== undefined && !scoped.has(at)) {
+      scoped.add(at);
+      for (const n of at) if (!scopes.has(n)) scopes.set(n, scope);
+    }
+    if (subject !== undefined && !named.has(at) && POINTS.test(claim.text)) {
+      named.add(at);
+      for (const n of at) if (!subjects.has(n)) subjects.set(n, subject);
+    }
   }
   return out;
 }
@@ -1301,8 +1519,10 @@ export function markOwnLinks(text: string, claims: Claim[]): Claim[] {
   const { sentences } = layoutOf(text);
   const linked = sentences.map(holdsOwnLink);
   if (!linked.some(Boolean)) return claims;
-  const readable = sentences.map(withoutLinks);
-  return claims.map((claim) => (sentenceIndexesOfClaim(readable, claim.text).some((i) => linked[i]) ? { ...claim, ownLink: true } : claim));
+  const places = relatedIn(sentences.map(withoutLinks));
+  places.read(claims.map((claim) => claim.text));
+  const own = oncePerValue((claimText: string) => places.places(claimText).some((i) => linked[i]));
+  return claims.map((claim) => (own(claim.text) ? { ...claim, ownLink: true } : claim));
 }
 
 /**
@@ -1320,7 +1540,10 @@ export function markFirstPersonSources(text: string, claims: Claim[]): Claim[] {
   const { sentences } = layoutOf(text);
   const firstPerson = sentences.map((s) => hasFirstPersonWord(s));
   if (!firstPerson.some(Boolean)) return claims;
-  return claims.map((claim) => (sentenceIndexesOfClaimWithFallback(sentences, claim.text).some((i) => firstPerson[i]) ? { ...claim, firstPersonSource: true } : claim));
+  const places = relatedIn(sentences);
+  places.read(claims.map((claim) => claim.text));
+  const spoken = oncePerValue((claimText: string) => places.placesOrBest(claimText).some((i) => firstPerson[i]));
+  return claims.map((claim) => (spoken(claim.text) ? { ...claim, firstPersonSource: true } : claim));
 }
 
 /**
@@ -1335,7 +1558,7 @@ async function claimsOfText(input: string, provider: Pick<LLMProvider, 'extractC
   try {
     // AI-tool leftovers (citation codes, invisible characters) are not the writer's words: no model and no sentence sees them.
     const text = stripAiMarkup(input);
-    const listed = sourceListOf(blocksOf(text)).map((block) => plainLine(block.text));
+    const listed = listedForms(sourceListOf(blocksOf(text)).map((block) => plainLine(block.text)));
     const extracted = (await provider.extractClaims(text)).filter((c) => isCitationClaim(c) || !(isBareLink(c.text) || isInventedLabel(text, c.text) || isListedSource(listed, c.text)));
     const stated = extracted.filter((c) => isCitationClaim(c) || !isReadFromAddress(text, c.text));
     const facts = (list: Claim[]): number => list.filter((c) => c.type === 'fact').length;
@@ -1367,14 +1590,17 @@ export function publicClaims(claims: Claim[]): Claim[] {
 
 export function markSourceSentences(text: string, claims: Claim[]): Claim[] {
   const { sentences } = layoutOf(text);
+  const places = relatedIn(sentences);
+  places.read(claims.map((claim) => claim.text));
+  // One object for each sentence and one list for each wording, shared by the claims.
+  const probes = sentences.map((sentence, i) => ({
+    sentence,
+    neighbours: [sentences[i - 1], sentences[i + 1]].filter((x): x is string => typeof x === 'string' && x.trim() !== ''),
+  }));
+  const probesOf = oncePerValue((claimText: string) => places.placesOrBest(claimText).map((i) => probes[i]!));
   return claims.map((claim) => {
-    const idx = sentenceIndexesOfClaimWithFallback(sentences, claim.text);
-    if (idx.length === 0) return claim;
-    const sourceSentences = idx.map((i) => ({
-      sentence: sentences[i],
-      neighbours: [sentences[i - 1], sentences[i + 1]].filter((x): x is string => typeof x === 'string' && x.trim() !== ''),
-    }));
-    return { ...claim, sourceSentences };
+    const sourceSentences = probesOf(claim.text);
+    return sourceSentences.length === 0 ? claim : { ...claim, sourceSentences };
   });
 }
 

@@ -572,13 +572,24 @@ export const CUT_MARK = '[...]';
  * with its whitespace collapsed.
  */
 export function checkContextFields(context: unknown, paragraph: string): ClaimContext | undefined {
-  if (typeof context !== 'object' || context === null || Array.isArray(context)) return undefined;
-  if (typeof paragraph !== 'string') return undefined;
-  const haystack = withoutMarks(paragraph);
-  if (haystack === '') return undefined;
+  return contextFieldsIn(paragraph)(context);
+}
+
+/** checkContextFields for many contexts of one paragraph, which is read once. */
+export function contextFieldsIn(paragraph: string): (context: unknown) => ClaimContext | undefined {
+  let haystack: string | undefined;
+  return (context) => {
+    if (typeof context !== 'object' || context === null || Array.isArray(context)) return undefined;
+    if (typeof paragraph !== 'string') return undefined;
+    haystack ??= withoutMarks(paragraph);
+    return haystack === '' ? undefined : fieldsHeld(context as Record<string, unknown>, haystack);
+  };
+}
+
+function fieldsHeld(context: Record<string, unknown>, haystack: string): ClaimContext | undefined {
   const out: ClaimContext = {};
   for (const field of CONTEXT_FIELDS) {
-    const value = (context as Record<string, unknown>)[field];
+    const value = context[field];
     if (typeof value !== 'string') continue;
     const needle = withoutMarks(value);
     if (needle === '' || value.includes(CUT_MARK) || !haystack.includes(needle)) continue;

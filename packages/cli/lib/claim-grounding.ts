@@ -12,7 +12,7 @@
  */
 import type { Claim } from '../types.js';
 import { addressesIn, withoutAddresses } from './claim-context.js';
-import { citationClaimText, groundCitation, isCitationClaim } from './citation.js';
+import { citationClaimText, citationsIn, isCitationClaim } from './citation.js';
 
 const UNITS: readonly string[] = [
   'zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve', 'thirteen',
@@ -65,7 +65,8 @@ interface InputForms {
   pairs: Set<string>;
   /** The short size words written right after a figure ("4.2M", "$5 bn"). */
   sizes: Set<string>;
-  notLatin: string[];
+  /** The words in other scripts, by their first characters (sharesStem needs STEM of them alike). */
+  notLatin: ReadonlyMap<string, readonly string[]>;
 }
 
 const singular = (word: string): string => word.replace(/s$/, '');
@@ -90,21 +91,34 @@ function inputForms(text: string): InputForms {
     if (pair !== undefined) words.add(pair);
     if (single !== undefined) words.add(single);
   });
-  return { words, names, pairs, sizes, notLatin: [...words].filter((w) => NOT_LATIN.test(w)) };
+  return { words, names, pairs, sizes, notLatin: byStem(words) };
 }
 
 /** How much of a word's end may change with its case in a language that inflects names ("Москва", "Москве"). */
 const MAX_ENDING = 3;
+/** The fewest first characters two forms of one name share. */
+const STEM = 3;
+
+/** The words of other scripts than the Latin one among `words`, by their first STEM characters. */
+function byStem(words: Iterable<string>): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  for (const w of words) {
+    if (w.length < STEM || !NOT_LATIN.test(w)) continue;
+    const list = out.get(w.slice(0, STEM));
+    if (list) list.push(w); else out.set(w.slice(0, STEM), [w]);
+  }
+  return out;
+}
 
 function sharesStem(a: string, b: string): boolean {
   let n = 0;
   while (n < a.length && n < b.length && a[n] === b[n]) n++;
-  return n >= 3 && a.length - n <= MAX_ENDING && b.length - n <= MAX_ENDING;
+  return n >= STEM && a.length - n <= MAX_ENDING && b.length - n <= MAX_ENDING;
 }
 
 function holdsWord(held: InputForms, word: string): boolean {
   if (held.words.has(word) || held.words.has(singular(word))) return true;
-  return NOT_LATIN.test(word) && held.notLatin.some((w) => sharesStem(w, word));
+  return NOT_LATIN.test(word) && (held.notLatin.get(word.slice(0, STEM)) ?? []).some((w) => sharesStem(w, word));
 }
 
 /**
@@ -165,11 +179,12 @@ export function inventedTokens(claim: string, input: string, held: InputForms = 
 /** Words that say nothing about which sentence a claim came from. */
 const COMMON: ReadonlySet<string> = new Set(['the', 'and', 'was', 'were', 'are', 'has', 'have', 'had', 'its', 'for', 'from', 'with', 'that', 'this', 'than', 'their', 'they', 'which', 'also', 'been', 'who', 'not', 'but']);
 
+const WORDS = new Intl.Segmenter(undefined, { granularity: 'word' });
 /** The telling words of `text` in any script (a script without spaces is split by the platform's word rules). */
 function tellingWords(text: string): Set<string> {
   const flat = asciiDigits(withoutAddresses(text, true)).normalize('NFKD').replace(/\p{M}/gu, '').replace(/(\d),(?=\d{3}(?!\d))/g, '$1').toLowerCase();
   const out = new Set<string>();
-  for (const { segment, isWordLike } of new Intl.Segmenter(undefined, { granularity: 'word' }).segment(flat)) {
+  for (const { segment, isWordLike } of WORDS.segment(flat)) {
     if (!isWordLike || COMMON.has(segment)) continue;
     if (/^\d/.test(segment)) out.add(trimZeros(segment));
     else if (segment.length >= 3 || NOT_LATIN.test(segment)) out.add(segment.length > 3 ? segment.replace(/s$/, '') : segment);
@@ -177,16 +192,36 @@ function tellingWords(text: string): Set<string> {
   return out;
 }
 
-/** The sentence of `sentences` that shares the most telling words with `claim`: at least two, or half of the claim's; else -1. */
-function sentenceOf(claim: Set<string>, sentences: ReadonlyArray<Set<string>>): number {
-  let best = -1;
-  let most = 0;
+/** For a claim's telling words, the sentence of `sentences` that shares the most of them, the first of several: at least two, or half of the claim's; else -1. */
+function sentenceOf(sentences: ReadonlyArray<ReadonlySet<string>>): (claim: ReadonlySet<string>) => number {
+  const holders = new Map<string, number[]>();
   sentences.forEach((words, i) => {
-    let shared = 0;
-    for (const w of claim) if (words.has(w) || (NOT_LATIN.test(w) && [...words].some((x) => NOT_LATIN.test(x) && sharesStem(x, w)))) shared++;
-    if (shared > most) { best = i; most = shared; }
+    for (const w of words) {
+      const list = holders.get(w);
+      if (list) list.push(i); else holders.set(w, [i]);
+    }
   });
-  return most >= 2 || (most === 1 && claim.size <= 2) ? best : -1;
+  const stems = byStem(holders.keys());
+  const holding = new Map<string, Iterable<number>>();
+  /** The sentences that hold `w`, or in another script a form of it. */
+  const holdersOf = (w: string): Iterable<number> => {
+    let found = holding.get(w);
+    if (found === undefined) {
+      const forms = NOT_LATIN.test(w) ? (stems.get(w.slice(0, STEM)) ?? []).filter((x) => x !== w && sharesStem(x, w)) : [];
+      found = forms.length === 0 ? holders.get(w) ?? [] : new Set([w, ...forms].flatMap((x) => holders.get(x) ?? []));
+      holding.set(w, found);
+    }
+    return found;
+  };
+  const shared = new Int32Array(sentences.length);
+  return (claim) => {
+    shared.fill(0);
+    for (const w of claim) for (const i of holdersOf(w)) shared[i]!++;
+    let best = -1;
+    let most = 0;
+    for (let i = 0; i < shared.length; i++) if (shared[i]! > most) { best = i; most = shared[i]!; }
+    return most >= 2 || (most === 1 && claim.size <= 2) ? best : -1;
+  };
 }
 
 /** The sentences of `text` by the platform's own rules, for scripts the scan's splitter does not read. */
@@ -209,9 +244,10 @@ function segmentsOf(text: string): string[] {
  */
 export function groundClaims(input: string, claims: Claim[], sentences: readonly string[]): Claim[] {
   const held = inputForms(input);
+  const grounded = citationsIn(input);
   const checked = claims.map((claim): Claim | 'invented' | undefined => {
     if (isCitationClaim(claim)) {
-      const citation = groundCitation(claim.citation!, input);
+      const citation = grounded(claim.citation!);
       return citation ? { ...claim, citation, text: citationClaimText(citation) } : undefined;
     }
     return inventedTokens(claim.text, input, held).length === 0 ? claim : 'invented';
@@ -219,22 +255,22 @@ export function groundClaims(input: string, claims: Claim[], sentences: readonly
   if (!checked.includes('invented')) return checked.filter((c): c is Claim => c !== undefined && c !== 'invented');
 
   const readable = [...sentences];
-  const words = readable.map(tellingWords);
+  const closest = sentenceOf(readable.map(tellingWords));
   const taken = new Set<number>();
   for (const c of checked) {
-    if (c && c !== 'invented' && c.type === 'fact' && !isCitationClaim(c)) taken.add(sentenceOf(tellingWords(c.text), words));
+    if (c && c !== 'invented' && c.type === 'fact' && !isCitationClaim(c)) taken.add(closest(tellingWords(c.text)));
   }
-  let others: { text: string[]; words: Array<Set<string>> } | undefined;
+  let others: { text: string[]; closest: (claim: ReadonlySet<string>) => number } | undefined;
   /** The sentence a claim is replaced by, or undefined when a kept claim already comes from it or none fits. */
   const replacement = (claim: Claim): string | undefined => {
     const own = tellingWords(claim.text);
-    const at = sentenceOf(own, words);
+    const at = closest(own);
     if (at >= 0) return taken.has(at) ? undefined : readable[at];
     if (others === undefined) {
       const segments = segmentsOf(input).filter((segment) => !/\p{Script=Latin}{3}/u.test(segment));
-      others = { text: segments, words: segments.map(tellingWords) };
+      others = { text: segments, closest: sentenceOf(segments.map(tellingWords)) };
     }
-    const found = sentenceOf(own, others.words);
+    const found = others.closest(own);
     return found >= 0 ? others.text[found] : undefined;
   };
   // Facts choose first: an opinion or interpretation from the same sentence never takes the place of the fact that gets checked.

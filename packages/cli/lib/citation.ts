@@ -240,6 +240,58 @@ const OPENERS = 'As|In|On|At|By|For|From|To|With|When|While|Where|Since|After|Be
 /** A word that makes a name an organisation's, not a person's. */
 const ORGANISATION = /\b(?:organi[sz]ation|institute?|university|college|school|agency|association|foundation|group|society|council|commission|committee|department|ministry|office|bureau|cent(?:er|re)|company|corporation|inc|ltd|bank|fund|press|times|post|journal|news|review|union|board|trust|authority|service|network|project|team)\b/i;
 
+/** The input in the forms citations are looked up in, each read once for all of them. */
+interface InputText {
+  input: string;
+  /** forLookup, addresses left out. */
+  text: string;
+  /** Where a needle stands in plainWords of `text`. */
+  places: (needle: string) => Places;
+  /** nameWords of `text`, a space each side. */
+  names: string;
+  /** The letters that stand alone in `text`. */
+  initials: ReadonlySet<string>;
+  etAl: boolean;
+  /** Where a year stands in plainWords of `text` with only the years written as a reference's (withReferenceYears). */
+  yearPlaces: (year: string) => Places;
+  near: (a: Places, b: Places) => boolean;
+  /** The input in lower case, as written and with its % codes read. */
+  lower: string;
+  decoded: string;
+  undated: boolean;
+}
+
+/** One reading of `make`, when it is first asked for. */
+function once<T>(make: () => T): () => T {
+  let made: { value: T } | undefined;
+  return () => (made ??= { value: make() }).value;
+}
+
+function readInput(input: string): InputText {
+  const text = once(() => forLookup(withoutAddresses(input)));
+  const inWords = once(() => placesIn(plainWords(text())));
+  const names = once(() => ` ${nameWords(text())} `);
+  const initials = once(() => new Set(text().match(INITIAL) ?? []));
+  const etAl = once(() => ET_AL.test(text()));
+  const inYears = once(() => placesIn(plainWords(withReferenceYears(text()))));
+  const lower = once(() => input.toLowerCase());
+  const decoded = once(() => decodePercent(input).toLowerCase());
+  const undated = once(() => UNDATED.test(input));
+  return {
+    input,
+    get text() { return text(); },
+    places: (needle) => inWords()(needle),
+    get names() { return names(); },
+    get initials() { return initials(); },
+    get etAl() { return etAl(); },
+    yearPlaces: (year) => inYears()(year),
+    near: nearby(),
+    get lower() { return lower(); },
+    get decoded() { return decoded(); },
+    get undated() { return undated(); },
+  };
+}
+
 /**
  * `authors` with only the names and initials the text gives, or undefined when it
  * gives none. Each name must be in the text as written: its words next to each
@@ -250,9 +302,7 @@ const ORGANISATION = /\b(?:organi[sz]ation|institute?|university|college|school|
  * "et al." stays only when the text says it. When every part is in the text the
  * string is returned as it is. `forms` are the names as the text writes them.
  */
-function groundedAuthors(authors: string, text: string): { authors: string; forms: string[] } | undefined {
-  const held = ` ${nameWords(text)} `;
-  const initials = new Set(text.match(INITIAL) ?? []);
+function groundedAuthors(authors: string, { text, names: held, initials, etAl: givesEtAl }: InputText): { authors: string; forms: string[] } | undefined {
   /** `name` as the text writes it (first or last name first, any of it in capitals), or undefined. */
   const formOf = (name: string): string | undefined => {
     const parts = name.split(' ');
@@ -268,7 +318,6 @@ function groundedAuthors(authors: string, text: string): { authors: string; form
     return alone.test(text) ? last : undefined;
   };
   const line = authors.replace(/\s+/g, ' ').trim();
-  const givesEtAl = ET_AL.test(text);
   const saysEtAl = ET_AL.test(line);
   let whole = !saysEtAl || givesEtAl;
   const kept: string[] = [];
@@ -342,18 +391,53 @@ function yearFollowsName(text: string, names: readonly string[], year: string): 
   });
 }
 
-/** Every place `needle` stands in ` ${words} ` as whole words: [start, end]. */
-function places(words: string, needle: string): Array<[number, number]> {
-  const out: Array<[number, number]> = [];
-  if (needle === '') return out;
+/** Every place one needle stands at: where each starts, in order, and how long the needle is. */
+interface Places { starts: readonly number[]; length: number }
+
+/** Every place a needle stands in ` ${words} ` as whole words, each needle looked up once. */
+function placesIn(words: string): (needle: string) => Places {
   const text = ` ${words} `;
-  for (let at = text.indexOf(` ${needle} `); at >= 0; at = text.indexOf(` ${needle} `, at + 1)) out.push([at, at + needle.length]);
-  return out;
+  const seen = new Map<string, Places>();
+  return (needle) => {
+    let found = seen.get(needle);
+    if (found === undefined) {
+      const starts: number[] = [];
+      const whole = ` ${needle} `;
+      if (needle !== '') for (let at = text.indexOf(whole); at >= 0; at = text.indexOf(whole, at + 1)) starts.push(at);
+      found = { starts, length: needle.length };
+      seen.set(needle, found);
+    }
+    return found;
+  };
 }
 
-/** True when some place of `a` and some place of `b` are within SAME_REFERENCE_CHARS. */
-function together(a: Array<[number, number]>, b: Array<[number, number]>): boolean {
-  return a.some(([s1, e1]) => b.some(([s2, e2]) => Math.max(s1 - e2, s2 - e1) <= SAME_REFERENCE_CHARS));
+const stands = (places: Places): boolean => places.starts.length > 0;
+
+/** True when some place of `a` and some place of `b` are within SAME_REFERENCE_CHARS; each pair of needles is compared once. */
+function nearby(): (a: Places, b: Places) => boolean {
+  const seen = new Map<Places, Map<Places, boolean>>();
+  return (a, b) => {
+    let of = seen.get(a);
+    if (of === undefined) seen.set(a, (of = new Map()));
+    let near = of.get(b);
+    if (near === undefined) of.set(b, (near = a.starts.length <= b.starts.length ? someNear(a, b) : someNear(b, a)));
+    return near;
+  };
+}
+
+/** For each place of `few`, the first of `many` that does not end too far before it must not start too far after it. */
+function someNear(few: Places, many: Places): boolean {
+  for (const start of few.starts) {
+    const earliest = start - SAME_REFERENCE_CHARS - many.length;
+    let low = 0;
+    let high = many.starts.length;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if (many.starts[middle]! < earliest) low = middle + 1; else high = middle;
+    }
+    if (low < many.starts.length && many.starts[low]! - (start + few.length) <= SAME_REFERENCE_CHARS) return true;
+  }
+  return false;
 }
 
 /** True when `text` marks `title` as a title: in quotation marks or emphasis, or as a whole link text that reads as a name. */
@@ -384,32 +468,41 @@ function isMarkedTitle(title: string, text: string): boolean {
  * cited no such work (2026-12-15, scan-161adf29).
  */
 export function groundCitation(citation: CitationRef, input: string): CitationRef | undefined {
-  const text = forLookup(withoutAddresses(input));
-  const words = plainWords(text);
-  const at = (value: string): Array<[number, number]> => places(words, plainWords(forLookup(value)));
+  return citationsIn(input)(citation);
+}
+
+/** groundCitation for many citations of one input, which is read once. */
+export function citationsIn(input: string): (citation: CitationRef) => CitationRef | undefined {
+  const read = readInput(input);
+  return (citation) => groundedIn(citation, read);
+}
+
+function groundedIn(citation: CitationRef, read: InputText): CitationRef | undefined {
+  const at = (value: string): Places => read.places(plainWords(forLookup(value)));
+  const together = (a: readonly Places[], b: readonly Places[]): boolean => a.some((x) => b.some((y) => read.near(x, y)));
   const out: CitationRef = { ...citation };
-  const titleAt = out.title === undefined ? [] : at(out.title);
+  const titleAt = out.title === undefined ? [] : [at(out.title)].filter(stands);
   if (titleAt.length === 0) delete out.title;
 
-  const authors = out.authors === undefined ? undefined : groundedAuthors(out.authors, text);
-  const authorsAt = (authors?.forms ?? []).flatMap((name) => { const whole = at(name); return whole.length > 0 ? whole : at(name.split(' ').at(-1)!); });
+  const authors = out.authors === undefined ? undefined : groundedAuthors(out.authors, read);
+  const authorsAt = (authors?.forms ?? []).map((name) => { const whole = at(name); return stands(whole) ? whole : at(name.split(' ').at(-1)!); });
   if (authors === undefined || (titleAt.length > 0 && !together(titleAt, authorsAt))) delete out.authors;
   else out.authors = authors.authors;
 
   if (out.year !== undefined) {
     const year = out.year.trim();
     const anchors = [...titleAt, ...(out.authors ? authorsAt : [])];
-    const nearName = out.authors !== undefined && yearFollowsName(text, authors!.forms, year);
-    if (!/^\d{4}[a-z]?$/i.test(year) || !(nearName || together(places(plainWords(withReferenceYears(text)), plainWords(year)), anchors))) delete out.year;
+    const nearName = (): boolean => out.authors !== undefined && yearFollowsName(read.text, authors!.forms, year);
+    if (!/^\d{4}[a-z]?$/i.test(year) || !(together([read.yearPlaces(plainWords(year))], anchors) || nearName())) delete out.year;
   }
-  if (out.venue !== undefined && at(out.venue).length === 0) delete out.venue;
-  if (out.doi !== undefined && !input.toLowerCase().includes(out.doi) && !decodePercent(input).toLowerCase().includes(out.doi)) delete out.doi;
+  if (out.venue !== undefined && !stands(at(out.venue))) delete out.venue;
+  if (out.doi !== undefined && !read.lower.includes(out.doi) && !read.decoded.includes(out.doi)) delete out.doi;
   // raw decides which sentences count as parts of the reference (citationSpans), so an invented one is dropped too.
-  if (out.raw !== undefined && at(withoutAddresses(out.raw)).length === 0) delete out.raw;
+  if (out.raw !== undefined && !stands(at(withoutAddresses(out.raw)))) delete out.raw;
   // A year the model gave and the input does not is an invented one; a reference may also say it has none.
-  const undated = citation.year === undefined && UNDATED.test(input);
+  const undated = citation.year === undefined && read.undated;
   if (out.doi || (out.authors && (out.year || undated))) return out;
-  return out.title && (out.authors || out.year || isMarkedTitle(out.title, input)) ? out : undefined;
+  return out.title && (out.authors || out.year || isMarkedTitle(out.title, read.input)) ? out : undefined;
 }
 
 /**
@@ -489,13 +582,18 @@ const UNDATED = /\bn\.\s?d\b|\bno date\b|\bin press\b|\bforthcoming\b/i;
  * AND at least one author surname. A body sentence that only mentions the
  * title is not a reference entry.
  */
-function isReferenceLine(line: string, c: CitationRef): boolean {
-  const lower = line.toLowerCase();
+function isReferenceLine({ line, lower, words }: ReadLine, c: CitationRef): boolean {
   const title = c.title && c.title.split(/\s+/).length >= 3 ? c.title.toLowerCase() : undefined;
   const namesWork = (c.doi !== undefined && lower.includes(c.doi)) || (title !== undefined && lower.includes(title));
   if (!namesWork || !(c.year ? lower.includes(c.year.toLowerCase()) : UNDATED.test(line))) return false;
-  const words = new Set(lower.match(/\p{L}[\p{L}'\u2019-]+/gu) ?? []);
-  return authorSurnames(c.authors).some((surname) => words.has(surname));
+  return authorSurnames(c.authors).some((surname) => words().has(surname));
+}
+
+/** A line of the text, read once for all citations. */
+interface ReadLine { line: string; lower: string; words: () => ReadonlySet<string> }
+function readLine(line: string): ReadLine {
+  const lower = line.toLowerCase();
+  return { line, lower, words: once(() => new Set(lower.match(/\p{L}[\p{L}'\u2019-]+/gu) ?? [])) };
 }
 
 /** The authors field cut into its first author and the capitalised words of the others: "Smith, A., & Lee, B." is "smith", "a" and ["lee"]. */
@@ -524,15 +622,31 @@ const sameGiven = (a: string | undefined, b: string | undefined): boolean =>
  * both sides or on neither. "World Bank" is not "World Health Organization", "Smith &
  * Lee" is not "Smith, A.", "Reyes et al." is not "Reyes, M.", "Jane Kim" is not "Kim, John".
  */
-function sameAuthors(cited: string, listed: string): boolean {
-  if (plainWords(forLookup(cited)) === plainWords(forLookup(listed))) return true;
-  const c = authorParts(cited);
-  const l = listedPerson(listed) ?? authorParts(listed);
+type SameAuthors = (cited: string, listed: string) => boolean;
+/** The comparison, each authors string read once. */
+function authorsCompared(): SameAuthors {
+  const seen = new Map<string, ReadAuthors>();
+  const read = (authors: string): ReadAuthors => {
+    let found = seen.get(authors);
+    if (found === undefined) {
+      const parts = authorParts(authors);
+      found = { plain: plainWords(forLookup(authors)), parts, listed: listedPerson(authors) ?? parts, etAl: ET_AL.test(authors) };
+      seen.set(authors, found);
+    }
+    return found;
+  };
+  return (cited, listed) => sameAuthors(read(cited), read(listed));
+}
+interface ReadAuthors { plain: string; parts: ReturnType<typeof authorParts>; listed: ReturnType<typeof authorParts>; etAl: boolean }
+function sameAuthors(cited: ReadAuthors, listed: ReadAuthors): boolean {
+  if (cited.plain === listed.plain) return true;
+  const c = cited.parts;
+  const l = listed.listed;
   if (c.first === '') return false;
-  const more = (authors: string, others: string[]): boolean => others.length > 0 || ET_AL.test(authors);
+  const more = ({ etAl }: ReadAuthors, others: string[]): boolean => others.length > 0 || etAl;
   if (more(cited, c.others) !== more(listed, l.others) || !c.others.every((o) => l.others.includes(o))) return false;
   // Without "et al." every author is named: "Smith & Lee" is not "Smith, Lee, & Kim".
-  if (!ET_AL.test(cited) && !ET_AL.test(listed) && c.others.length !== l.others.length) return false;
+  if (!cited.etAl && !listed.etAl && c.others.length !== l.others.length) return false;
   if (c.first === l.first) return sameGiven(c.given, l.given);
   // "Alan Smith" cites "Smith, A.": first name first.
   const [given, ...surname] = c.first.split(' ');
@@ -563,14 +677,27 @@ export function mergeRepeatedCitations(claims: Claim[]): Claim[] {
   // Symbols count: "C++ How to Program" is not "C How to Program".
   const titleOf = (c: CitationRef): string => c.title!.toLowerCase().replace(/\s+/g, ' ').replace(/[."'\u201c\u201d]+$/, '').trim();
   const sameText = (a: CitationRef, b: CitationRef): boolean => isNamesOnly(a) || isNamesOnly(b) || (a.raw !== undefined && a.raw === b.raw);
+  const sameAuthors = authorsCompared();
   const kept: Claim[] = [];
+  /** Where the kept works with one title and year are in `kept`, in order. */
+  const byTitle = new Map<string, number[]>();
+  const authorsOf = (k: CitationRef, c: CitationRef): boolean => k.authors !== undefined && c.authors !== undefined && (sameAuthors(c.authors, k.authors) || sameAuthors(k.authors, c.authors));
   for (const work of works) {
     const c = work.citation!;
-    const at = kept.findIndex(({ citation: k }) => titleOf(k!) === titleOf(c) && k!.year === c.year && sameText(k!, c)
-      && (k!.doi === undefined || c.doi === undefined || k!.doi === c.doi)
-      && k!.authors !== undefined && c.authors !== undefined && (sameAuthors(c.authors, k!.authors) || sameAuthors(k!.authors, c.authors)));
-    if (at < 0) kept.push(work);
+    const name = JSON.stringify([titleOf(c), c.year]);
+    const alike = byTitle.get(name) ?? [];
+    byTitle.set(name, alike);
+    const at = alike.find((n) => {
+      const k = kept[n]!.citation!;
+      return sameText(k, c) && (k.doi === undefined || c.doi === undefined || k.doi === c.doi) && authorsOf(k, c);
+    });
+    if (at === undefined) alike.push(kept.push(work) - 1);
     else if (size(c) > size(kept[at]!.citation!)) kept[at] = work;
+  }
+  const byYear = new Map<string | undefined, CitationRef[]>();
+  for (const { citation: k } of kept) {
+    const same = byYear.get(k!.year);
+    if (same) same.push(k!); else byYear.set(k!.year, [k!]);
   }
   const stays = new Set(kept);
   return claims.filter((claim) => {
@@ -578,7 +705,7 @@ export function mergeRepeatedCitations(claims: Claim[]): Claim[] {
     const c = claim.citation!;
     if (c.title !== undefined) return stays.has(claim);
     if (c.doi !== undefined || c.authors === undefined || c.year === undefined || (c.raw !== undefined && !isNamesOnly(c))) return true;
-    return kept.filter(({ citation: k }) => k!.year === c.year && k!.authors !== undefined && sameAuthors(c.authors!, k!.authors)).length !== 1;
+    return (byYear.get(c.year) ?? []).filter((k) => k.authors !== undefined && sameAuthors(c.authors!, k.authors)).length !== 1;
   });
 }
 
@@ -592,7 +719,7 @@ export function mergeRepeatedCitations(claims: Claim[]): Claim[] {
  * title is never suppressed (N-237).
  */
 export function citationSpans(text: string, claims: Claim[]): string[] {
-  const lines = text.split(/\r?\n/);
+  const lines = once(() => text.split(/\r?\n/).map(readLine));
   const spans: string[] = [];
   for (const claim of claims) {
     const c = claim.citation;
@@ -601,11 +728,24 @@ export function citationSpans(text: string, claims: Claim[]): string[] {
       spans.push(normalizeForCoverage(c.raw));
       continue;
     }
-    for (const line of lines) {
-      if (isReferenceLine(line, c)) spans.push(normalizeForCoverage(line));
+    // Neither a DOI nor a title of three words: no line is its entry (isReferenceLine).
+    if (c.doi === undefined && !(c.title && c.title.split(/\s+/).length >= 3)) continue;
+    for (const line of lines()) {
+      if (isReferenceLine(line, c)) spans.push(normalizeForCoverage(line.line));
     }
   }
   return spans.filter((s) => s.length > 0);
+}
+
+/** The spans in one string, each with a space each side and a line break between two, which no normalized line holds. */
+const joined = new WeakMap<readonly string[], string>();
+function joinedSpans(spans: readonly string[]): string {
+  let all = joined.get(spans);
+  if (all === undefined) {
+    all = spans.map((span) => ` ${span} `).join('\n');
+    joined.set(spans, all);
+  }
+  return all;
 }
 
 /**
@@ -623,6 +763,6 @@ export function isInsideReferences(sentence: string, spans: string[]): boolean {
   if (spans.length === 0) return false;
   const lines = sentence.split(/\r?\n/).map(normalizeForCoverage).filter((l) => l.length > 0);
   // Whole words: padded, so "ice rose" is not inside "why the price rose".
-  const inSpan = (line: string): boolean => spans.some((span) => ` ${span} `.includes(` ${line} `));
+  const inSpan = (line: string): boolean => joinedSpans(spans).includes(` ${line} `);
   return lines.some(inSpan) && lines.every((line) => inSpan(line) || line.split(' ').length < 3);
 }
