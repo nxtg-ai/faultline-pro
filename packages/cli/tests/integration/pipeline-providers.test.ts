@@ -16,6 +16,7 @@ vi.mock('@google/genai', () => ({
 const mockFetch = vi.fn();
 vi.stubGlobal('fetch', mockFetch);
 
+import { ONE_SOURCE, queueVerify, requestKind } from '../gemini-search-judge';
 import { getProvider, registerProvider, listProviders } from '../../providers/registry';
 import { createOpenAIProvider } from '../../providers/openai_provider';
 import { generateComplianceReport } from '../../compliance/report_generator';
@@ -87,6 +88,9 @@ describe('Integration: Multi-Provider Pipeline', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    // Clearing keeps queued replies: one a test never used would answer the next test.
+    mockGenerateContent.mockReset();
+    mockFetch.mockReset();
     process.env = { ...originalEnv };
   });
 
@@ -101,12 +105,12 @@ describe('Integration: Multi-Provider Pipeline', () => {
       // Extraction
       mockGenerateContent.mockResolvedValueOnce({ text: JSON.stringify(SAMPLE_CLAIMS) });
       // c1 → supported
-      mockGenerateContent.mockResolvedValueOnce({
+      queueVerify(mockGenerateContent, {
         text: JSON.stringify({ status: 'supported', explanation: 'Confirmed.' }),
         candidates: [{ groundingMetadata: { groundingChunks: [{ web: { title: 'Source', uri: 'https://source.example/a' } }] } }],
       });
       // c2 → contradicted
-      mockGenerateContent.mockResolvedValueOnce({
+      queueVerify(mockGenerateContent, {
         text: JSON.stringify({ status: 'contradicted', explanation: 'Actually 99.97C.' }),
         candidates: [{ groundingMetadata: { groundingChunks: [{ web: { title: 'Refuting source', uri: 'https://refute.example/a' } }] } }],
       });
@@ -118,6 +122,8 @@ describe('Integration: Multi-Provider Pipeline', () => {
       expect(toVerify).toHaveLength(2); // c3 is opinion
       expect(verifications['c1'].status).toBe('supported');
       expect(verifications['c2'].status).toBe('contradicted');
+      expect(mockGenerateContent.mock.calls.map(([req]) => requestKind(req)))
+        .toEqual(['extract', 'search', 'judge', 'search', 'judge']);
       expect(risk).toBe('high');
       expect(report.euRiskSummary.highestTier).toBe('high'); // c1 matches employment/hiring domain
       expect(report.claimMappings).toHaveLength(2);
@@ -180,13 +186,13 @@ describe('Integration: Multi-Provider Pipeline', () => {
     it('same input produces valid reports regardless of provider', async () => {
       // Gemini
       mockGenerateContent.mockResolvedValueOnce({ text: JSON.stringify(SAMPLE_CLAIMS) });
-      mockGenerateContent.mockResolvedValueOnce({
+      queueVerify(mockGenerateContent, {
         text: JSON.stringify({ status: 'supported', explanation: 'OK.' }),
-        candidates: [{ groundingMetadata: { groundingChunks: [] } }],
+        candidates: ONE_SOURCE,
       });
-      mockGenerateContent.mockResolvedValueOnce({
+      queueVerify(mockGenerateContent, {
         text: JSON.stringify({ status: 'supported', explanation: 'OK.' }),
-        candidates: [{ groundingMetadata: { groundingChunks: [] } }],
+        candidates: ONE_SOURCE,
       });
 
       // Claude
@@ -211,6 +217,7 @@ describe('Integration: Multi-Provider Pipeline', () => {
       for (const name of ['gemini', 'claude', 'openai']) {
         const provider = getProvider('key', name);
         const result = await runFullPipeline(provider);
+        expect(Object.values(result.verifications).map((v) => v.status)).toEqual(['supported', 'supported']);
         reports.push(result.report);
       }
 
@@ -323,7 +330,7 @@ describe('Integration: Multi-Provider Pipeline', () => {
     it('partial verification failure → report includes both verified and unverified', async () => {
       mockGenerateContent.mockResolvedValueOnce({ text: JSON.stringify(SAMPLE_CLAIMS) });
       // c1 succeeds
-      mockGenerateContent.mockResolvedValueOnce({
+      queueVerify(mockGenerateContent, {
         text: JSON.stringify({ status: 'contradicted', explanation: 'Wrong.' }),
         candidates: [{ groundingMetadata: { groundingChunks: [{ web: { title: 'Refuting source', uri: 'https://refute.example/a' } }] } }],
       });
