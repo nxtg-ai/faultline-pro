@@ -1,0 +1,52 @@
+name: Full suite with coverage
+
+# Every test, with the coverage limits in vitest.config.ts, every night and on demand:
+#   gh workflow run full-suite.yml
+#
+# A push runs only the tests its change can break (scripts/test-changed.mjs) and ci.yml runs every
+# test on each pull request without coverage, so this is where the coverage limits are checked.
+# docs/testing.md has the whole picture.
+
+on:
+  schedule:
+    - cron: '20 7 * * *'  # 07:20 UTC daily
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: full-suite
+  cancel-in-progress: true
+
+jobs:
+  full-suite:
+    name: Typecheck and every test, with coverage limits
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0  # the changelog tests read the tags and the history
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npx tsc --noEmit
+
+      - name: Every test, with coverage limits
+        run: npm run test:coverage
+
+      - name: Create issue on failure
+        uses: jayqi/failed-build-issue-action@940568ce50eeef3f31a920614cefcc6102d2f930 # v1
+        if: failure()
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
