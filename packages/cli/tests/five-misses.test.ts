@@ -104,6 +104,14 @@ describe('2b. a link is not a statement, and a sentence is not checked twice', (
     expect(ownLinkJudgeLine({ text: 'Sales rose 4%.' }, '')).toBe('');
   });
 
+  it('a line that only names its source is not a cited work; a work named in a sentence is', async () => {
+    const work = (title: string) => fact('c2', 'x', { citation: { title } });
+    extracted = [fact('c1', 'Northwind shipped 40 vessels in 2025.'), work('Northwind Newsroom')];
+    expect((await scan('Northwind shipped 40 vessels in 2025.\n\nSource: [Northwind Newsroom](https://example.com/n)', NAME)).claims.map((c) => c.text)).toEqual(['Northwind shipped 40 vessels in 2025.']);
+    extracted = [work('The Slow Quay')];
+    expect((await scan('In [The Slow Quay](https://example.com/q) the harbour is called the busiest in Europe.', NAME)).claims.map((c) => c.text)).toContain('The work "The Slow Quay" exists as cited.');
+  });
+
   it('a linked statement the model returns stays a claim', async () => {
     const linked = '[Revenue grew 40% in 2025](https://example.com/r).';
     expect(await texts(linked, [linked])).toEqual([linked]);
@@ -563,6 +571,7 @@ describe('1f. a finding keeps the survey or report it belongs to', () => {
   it('a subject is named by a source that holds all its words, in any order', () => {
     const named = (subject: string, snippet: string) => dispositionOf({ ...fact('c1', 'It rose 10%.'), context: { subject } }, { claimId: 'c1', status: 'supported', explanation: '', sources: [{ title: 't', uri: 'https://e.org', snippet }] })!.map((d) => d.kind);
     expect(named("Lind's Cost of Waiting Report 2024", 'The 2024 Cost of Waiting Report by Lind found ...')).toEqual(['independent_source']);
+    expect(named('Brazil is the largest producer of coffee, followed by Vietnam', 'Brazil and Vietnam grow 53%.')).toEqual(['independent_source']);
     expect(named('Dana Reed', 'A page about someone called Reed.')).toEqual(['subject_not_named_in_sources', 'independent_source']);
   });
 

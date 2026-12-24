@@ -436,6 +436,18 @@ export function isSourceLabel(sentence: string): boolean {
   });
 }
 
+/**
+ * True for a citation with a title and nothing else, when every line of the text
+ * that holds the title only names a source ("Source: [IBM Newsroom](https://...)"):
+ * the writer says where something comes from and cites no work by that name.
+ */
+function isNamedSourceOnly(text: string, claim: Claim): boolean {
+  const c = claim.citation;
+  if (!isCitationClaim(claim) || !c?.title || c.authors || c.year || c.doi) return false;
+  const lines = text.split(/\r?\n/).filter((line) => line.includes(c.title!));
+  return lines.length > 0 && lines.every((line) => isSourceLabel(line.replace(/^\s*(?:[-*+\u2022]|\d{1,3}[.)])\s+/, '').trim()));
+}
+
 /** True when a claim's text is only an address or a source's linked name: nothing a source could confirm. */
 function isBareLink(claimText: string): boolean {
   return addressesOnly(claimText) || isSourceLabel(claimText);
@@ -1115,7 +1127,7 @@ async function claimsOfText(input: string, provider: Pick<LLMProvider, 'extractC
     // AI-tool leftovers (citation codes, invisible characters) are not the writer's words: no model and no sentence sees them.
     const text = stripAiMarkup(input);
     const extracted = (await provider.extractClaims(text)).filter((c) => isCitationClaim(c) || !isBareLink(c.text));
-    const grounded = groundClaims(text, extracted, sentencesOf(text).map((s) => s.text));
+    const grounded = groundClaims(text, extracted, sentencesOf(text).map((s) => s.text)).filter((c) => !isNamedSourceOnly(text, c));
     const covered = guaranteeFactCoverage(text, inWritersWords(text, completeReferences(text, grounded)));
     return markSourceSentences(text, markFirstPersonSources(text, markOwnLinks(text, await addClaimContext(text, covered, provider))));
   } finally {
