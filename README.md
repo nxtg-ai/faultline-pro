@@ -135,7 +135,7 @@ Switch providers with `--provider <name>`. No code changes required. With no pro
 
 **Step 1:** Get a Gemini key: [aistudio.google.com/apikey](https://aistudio.google.com/apikey). Turn on billing for it: Google's web search is not part of the free tier, and without a search no claim gets a verdict.
 
-Each claim takes one search request and one judge request: about 0.03 USD a claim in a run of 183 checks (2026-12-24, `gemini-3.5-flash-lite`), nearly all of it Google's price for searches past the 5,000 free ones a month.
+Each claim takes one search request, a second one when the first finds no page, and one judge request: about 0.03 USD a claim in a run of 183 checks (2026-12-24, `gemini-3.5-flash-lite`), nearly all of it Google's price for searches past the 5,000 free ones a month.
 
 **Step 2:**
 

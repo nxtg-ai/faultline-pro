@@ -198,15 +198,15 @@ export interface VerdictProvenance {
   /** When the provider call that produced this verdict returned (ISO 8601). */
   verifiedAt: string;
   /**
-   * What retrieved the evidence: 'gemini-grounding' for a Gemini grounded call
-   * (Google Search runs inside the same request), 'parallel-search' for the
+   * What retrieved the evidence: 'gemini-grounding' for a Gemini search with
+   * the googleSearch tool, 'parallel-search' for the
    * parallel grounding mode (retrieve, then judge), or the consensus rig's
    * retriever name. Absent when no retrieval ran.
    */
   retriever?: string;
   /**
-   * When the evidence was retrieved (ISO 8601). A Gemini grounded call searches
-   * and judges in one request, so it equals `verifiedAt`; consensus records when
+   * When the evidence was retrieved (ISO 8601). On a scan with Gemini's own search it
+   * is the time the whole check returned, as `verifiedAt`; consensus records when
    * its shared retrieval returned. Absent when no retrieval ran.
    */
   retrievedAt?: string;

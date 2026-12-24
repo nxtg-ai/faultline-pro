@@ -1,7 +1,8 @@
 /**
  * Which search grounds the default (non-consensus) Gemini verify.
  *
- *   google    Gemini with the googleSearch tool: one call searches and judges
+ *   google    Gemini with the googleSearch tool: one call searches (a second
+ *             wording once when it finds no page), another judges what it found
  *             (services/geminiService.ts verifyClaim). The default.
  *   parallel  retrieve, then judge: Parallel's Search API finds the sources
  *             (providers/parallel_search_retriever.ts), then Gemini judges the

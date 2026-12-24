@@ -239,9 +239,9 @@ interface ClaimRun {
   verdict: Partial<VerificationResult>;
 }
 
-/** The model the engine logged for this call, else the provider's configured model. */
+/** The model of the last request the engine logged for this call (a verify may search first, then judge), else the provider's configured model. */
 function modelOf(legs: UsageLeg[], provider: LLMProvider): string | null {
-  const logged = legs.find((leg) => typeof leg.model === 'string' && leg.model !== '')?.model;
+  const logged = legs.filter((leg) => typeof leg.model === 'string' && leg.model !== '').at(-1)?.model;
   return logged ?? provider.modelId ?? null;
 }
 

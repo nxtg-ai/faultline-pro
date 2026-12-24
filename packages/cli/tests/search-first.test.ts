@@ -125,7 +125,62 @@ describe('the search', () => {
   });
 });
 
+describe('a search Google blocked or stopped', () => {
+  const NOT_CHECKED = { status: 'unverified', apiError: true, apiErrorReason: 'provider_error', sources: [] };
+  const noCandidate = { text: '', candidates: [], usageMetadata: {} };
+  const blockedPrompt = { text: '', promptFeedback: { blockReason: 'SAFETY' }, candidates: [], usageMetadata: {} };
+
+  it.each<[string, () => Record<string, unknown>]>([
+    ['stopped for recitation, with a page and part of the text', () => search(FOUND, [PAGE], 100, [], 'RECITATION')],
+    ['stopped by a safety filter, empty', () => search('', [], 100, [], 'SAFETY')],
+    ['a page and no findings', () => search('  ', [PAGE], 100)],
+    ['no candidate', () => noCandidate],
+    ['a blocked prompt', () => blockedPrompt],
+  ])('%s, twice: no judge, and the claim is not checked, never "no source found"', async (_name, reply) => {
+    sdk.searches = [reply(), reply()];
+    const { result } = await run();
+    expect(kinds()).toEqual(['search', 'search']);
+    expect(result).toMatchObject(NOT_CHECKED);
+    expect('noSourceAbstain' in result).toBe(false);
+    expect(isBillableVerdict(result)).toBe(false);
+  });
+
+  it('a stopped first search is asked again, and only the second one is judged', async () => {
+    sdk.searches = [search('half of it', [{ title: 'Other', uri: 'https://other.example/' }], 100, [], 'RECITATION'), search(FOUND, [PAGE], 200)];
+    const { result } = await run();
+    expect(requests()[2].contents).not.toContain('half of it');
+    expect(result).toMatchObject({ status: 'supported', sources: [PAGE] });
+  });
+
+  it('one search that ran and found nothing is a real "no source found"', async () => {
+    sdk.searches = [search('from memory', [], 100), search('', [], 200, [], 'SAFETY')];
+    expect((await run()).result).toMatchObject({ status: 'unverified', noSourceAbstain: true });
+  });
+});
+
+describe('the pages shown', () => {
+  it('are the three most of the findings rest on, not the first three listed', async () => {
+    const pages = ['a', 'b', 'c', 'd', 'e'].map((n) => ({ title: n, uri: `https://${n}.example/` }));
+    const reply = search(FOUND, pages, 100);
+    (reply.candidates[0].groundingMetadata as Record<string, unknown>).groundingSupports = [
+      { groundingChunkIndices: [4, 2] }, { groundingChunkIndices: [4] }, { groundingChunkIndices: [99] }, {}, null,
+    ];
+    sdk.searches = [reply];
+    expect((await run()).result.sources.map((s) => s.title)).toEqual(['e', 'c', 'a']);
+  });
+});
+
 describe('the judge', () => {
+  it('must say whether the findings address the claim, and "no" makes it not checkable', async () => {
+    sdk.searches = [search(FOUND, [PAGE], 100)];
+    sdk.judge = judge('{"status":"contradicted","sourcesAddressClaim":false,"explanation":"About another office."}');
+    const { result } = await run();
+    expect(requests()[1].config!.responseSchema.required).toContain('sourcesAddressClaim');
+    expect(requests()[1].config!.responseSchema.properties).toHaveProperty('sourcesAddressClaim');
+    expect(result).toMatchObject({ status: 'unverified', notCheckable: true });
+    expect(isBillableVerdict(result)).toBe(false);
+  });
+
   it('has no search tool, is held to one JSON object, and holds the claim and the findings', async () => {
     sdk.searches = [search(FOUND, [PAGE], 100)];
     await run();
