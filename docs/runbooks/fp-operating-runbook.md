@@ -14,6 +14,14 @@ Last verified: 2026-10-02 (v0.11.1 release).
 
 faultline-web calls the engine's `POST /scan/stream` and `POST /critique` with the server key `FAULTLINE_API_KEY` (keyId `admin`) plus `x-user-tier`. The engine trusts `x-user-tier` only from that key.
 
+## The lock on main
+
+- **What it asks.** GitHub merges nothing into `main` unless the job `Typecheck, Test & Build` (`.github/workflows/ci.yml`: type check, the whole test suite, build) is green on that commit. It binds administrators too. The job starts on every PR, documents included, so no PR waits for a check that never comes. Keep it that way: no `paths-ignore` on that workflow.
+- **Read the other checks yourself.** The lock covers that one job. Before a merge read the list of checks that are not green (`gh pr checks <n>`). On a release PR `Deployed == npm-latest == repo` is red until npm has the new version; nothing else may be.
+- **The way out,** for one case only: GitHub or its runners are down and a live fault or a security repair must go out. vectus or emma-soul says yes in one post on `/alignment` that names the commit and the full run that was green on it on our own machine. The lock comes off for that one merge and goes back on at once, and the post says so. Nobody lifts it for their own merge.
+  - Off: `gh api -X DELETE repos/nxtg-ai/faultline-pro/branches/main/protection/enforce_admins`, then merge with `--admin`.
+  - On again: `gh api -X POST repos/nxtg-ai/faultline-pro/branches/main/protection/enforce_admins`, then read it back: `gh api repos/nxtg-ai/faultline-pro/branches/main/protection -q '.enforce_admins.enabled, .required_status_checks.contexts'`.
+
 ## Release (atomic, all steps or no version bump)
 
 npm publishing runs in GitHub Actions with OIDC trusted publishing (npm retired 2FA-token publishing). **Never `npm login` / `npm publish` locally.** `npm whoami` returning E401 on NXTG-AI is normal.
