@@ -131,31 +131,25 @@ describe('a reference entry read by code', () => {
     expect(completeReferences(`Poor sleep cuts sales. ${RAW}`, [])).toEqual([]);
   });
 
-  it('an entry the model left out, or gave without its DOI, carries the DOI', () => {
-    const text = `References\n\n${RAW}`;
-    const [added] = completeReferences(text, []);
-    expect(added).toMatchObject({ coverageRecheck: true, citation: { doi: '10.5555/fl.2021.99887766' } });
-    const [given] = completeReferences(text, [claimOf({ authors: AUTHORS, year: '2021' })]);
-    expect(given!.citation!.doi).toBe('10.5555/fl.2021.99887766');
-    expect(given!.text).toBe(WHOLE);
+  it('a citation is never given a field of its entry, its DOI included', () => {
+    const [given] = completeReferences(`References\n\n${RAW}`, [claimOf({ authors: AUTHORS, year: '2021' })]);
+    expect(given!.citation).toEqual({ authors: AUTHORS, year: '2021', raw: RAW });
+    expect(given!.text).toBe('A work by Hartwell, J. and Osei, P. (2021) exists as cited.');
+  });
+
+  it('a work by one author does not fit the entry of another whose title holds its words', () => {
+    const text = 'References\nWorld Health Organization. (n.d.). Clinical triage. Geneva Press.\nSmith, J. (2019). Clinical triage in small towns. Quay Press. https://doi.org/10.5555/smith.1';
+    const who = claimOf({ title: 'Clinical triage', authors: 'World Health Organization', year: 'n.d.' });
+    const smith = claimOf({ title: 'Clinical triage in small towns', authors: 'Smith, J.', year: '2019', doi: '10.5555/smith.1' });
+    expect(completeReferences(text, [who, smith]).map((c) => c.text)).toEqual([who.text, smith.text]);
+    expect(completeReferences(text, [who]).map((c) => c.text)).toEqual([who.text, 'A work by Smith, J. (2019) exists as cited.']);
   });
 
   it.each([
-    'Abbott, B. P., et al. (2016). Physical Review Letters, 116(6), 061102. https://doi.org/10.1103/PhysRevLett.116.061102',
-    'Abbott, B. P., et al. (2016). Phys. Rev. Lett. 116, 061102.',
-    'Abbott, B. P., et al. (2016). Rev. Mod. Phys. 88, 1.',
-    'Abbott, B. P., et al. (2016). Nature. 521, 436.',
-    'Abbott, B. P., et al. (2016). New England Journal of Medicine 380:12. Boston.',
-    'Abbott, B. P., et al. (2016). Physical Review Letters. https://doi.org/10.1103/PhysRevLett.116.061102',
-  ])('an entry that prints no title is given none: %s', (entry) => {
-    const [claim] = completeReferences(`References\n\n${entry}`, []);
-    expect(claim!.citation!.title).toBeUndefined();
-    expect(claim!.text).toMatch(/^A work by Abbott, B\. P\., et al\. \(2016\)/);
-  });
-
-  it('a line that holds two references gives neither the DOI of the other', () => {
-    const two = `Roe, J. (2020). Tides and trade. Quay Press. ${RAW}`;
-    for (const c of completeReferences(two, [])) expect(c.citation!.doi).toBeUndefined();
+    'This study extends Okafor and Lind (2019). Weather data come from ports. Results were mixed.',
+    'We relied on one work. Hartwell, J. (2021). Sleep debt. Quay Press.',
+  ])('a sentence under a heading that names sources is no entry: %s', (line) => {
+    expect(completeReferences(`Sources\n${line}`, [])).toEqual([]);
   });
 });
 
