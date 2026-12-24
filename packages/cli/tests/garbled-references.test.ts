@@ -136,7 +136,7 @@ describe('an in-text citation of a work that has its own claim', () => {
       expect(merged({ authors: cited, year: '2020' }, work('Slow harbours', authors))).toBe(true);
     });
 
-  it.each([['World Bank', 'World Health Organization'], ['Smith & Lee', 'Smith, A.'], ['Smith', 'Smith, A., & Lee, B.'], ['Reyes et al.', 'Reyes, M.'], ['Kim, S.', 'Kim, J.'], ['Kuhn, R.', 'Kuhn, Thomas S.'], ['Jane Kim', 'Kim, John.'], ['Smith', 'Smith, Jones, and Lee'], ['Li', 'Lindqvist, P.']])(
+  it.each([['World Bank', 'World Health Organization'], ['Smith & Lee', 'Smith, A.'], ['Smith', 'Smith, A., & Lee, B.'], ['Reyes et al.', 'Reyes, M.'], ['Kim, S.', 'Kim, J.'], ['Kuhn, R.', 'Kuhn, Thomas S.'], ['Jane Kim', 'Kim, John.'], ['Smith', 'Smith, Jones, and Lee'], ['Smith & Lee', 'Smith, A., Lee, B., & Kim, C.'], ['Li', 'Lindqvist, P.']])(
     '%s is kept beside a work by %s', (cited, authors) => {
       expect(merged({ authors: cited, year: '2020' }, work('Slow harbours', authors))).toBe(false);
     });
@@ -150,11 +150,22 @@ describe('an in-text citation of a work that has its own claim', () => {
   });
 
   it('a work returned twice is checked once, with its DOI', () => {
-    const twice = [work('Thinking, Fast and Slow', 'Kahneman', '2011'), claimOf({ title: 'Thinking, fast and slow.', authors: 'Kahneman, D.', year: '2011', doi: '10.5555/tfs.1' })];
-    for (const claims of [twice, [...twice].reverse()]) expect(mergeRepeatedCitations(claims).map((c) => c.citation!.doi)).toEqual(['10.5555/tfs.1']);
-    for (const other of [work('Thinking, Fast and Slow', 'Kahneman, D.', '2012'), work('Noise', 'Kahneman, D.', '2011'), work('Thinking, Fast and Slow', 'Kahn, D.', '2011'), claimOf({ title: 'Thinking, Fast and Slow', authors: 'Kahneman', year: '2011', doi: '10.5555/other' })]) {
-      expect(mergeRepeatedCitations([twice[1]!, other])).toHaveLength(2);
+    const entry = { raw: 'Kahneman, D. (2011). Thinking, fast and slow. https://doi.org/10.5555/tfs.1', title: 'Thinking, fast and slow.', authors: 'Kahneman, D.', year: '2011' };
+    const short = { raw: 'Kahneman (2011)', title: 'Thinking, Fast and Slow', authors: 'Kahneman', year: '2011' };
+    for (const claims of [[entry, short], [short, entry], [entry, entry]]) expect(mergeRepeatedCitations(claims.map(claimOf)).map((c) => c.citation!.doi)).toEqual(['10.5555/tfs.1']);
+    for (const other of [{ ...short, year: '2012', raw: 'Kahneman (2012)' }, { ...short, title: 'Noise' }, { ...short, authors: 'Kahn', raw: 'Kahn (2011)' }, { ...short, doi: '10.5555/other' }]) {
+      expect(mergeRepeatedCitations([entry, other].map(claimOf))).toHaveLength(2);
     }
+  });
+
+  it.each([
+    ['C How to Program', 'Deitel, P. (2015). C How to Program. Pearson.', 'C++ How to Program', 'Deitel (2015)'],
+    ['World economic outlook', 'IMF. (2015, April). World economic outlook.', 'World economic outlook', 'IMF. (2015, October). World economic outlook.'],
+    ['World economic outlook', 'IMF. (2015, April). World economic outlook.', 'World economic outlook', '(IMF, 2015, October)'],
+  ])('two works that only look alike are both checked: %s, %s and %s, %s', (t1, r1, t2, r2) => {
+    const authors = r1.startsWith('IMF') ? ['IMF', 'IMF'] : ['Deitel, P.', 'Deitel'];
+    expect(mergeRepeatedCitations([claimOf({ raw: r1, title: t1, authors: authors[0], year: '2015' }), claimOf({ raw: r2, title: t2, authors: authors[1], year: '2015' })])).toHaveLength(2);
+    expect(mergeRepeatedCitations([claimOf({ raw: r1, title: t1, authors: authors[0], year: '2015' }), claimOf({ raw: '(IMF, 2015, October)', title: null, authors: 'IMF', year: '2015' })])).toHaveLength(2);
   });
 
   it('is kept when it fits two works, gives another year, or has a DOI of its own', () => {

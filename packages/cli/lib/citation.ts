@@ -531,19 +531,28 @@ function sameAuthors(cited: string, listed: string): boolean {
   if (c.first === '') return false;
   const more = (authors: string, others: string[]): boolean => others.length > 0 || ET_AL.test(authors);
   if (more(cited, c.others) !== more(listed, l.others) || !c.others.every((o) => l.others.includes(o))) return false;
+  // Without "et al." every author is named: "Smith & Lee" is not "Smith, Lee, & Kim".
+  if (!ET_AL.test(cited) && !ET_AL.test(listed) && c.others.length !== l.others.length) return false;
   if (c.first === l.first) return sameGiven(c.given, l.given);
   // "Alan Smith" cites "Smith, A.": first name first.
   const [given, ...surname] = c.first.split(' ');
   return l.given !== undefined && surname.join(' ') === l.first && sameGiven(given, l.given);
 }
 
+/** True when the reference as written gives the authors and a year and nothing else. */
+function isNamesOnly(c: CitationRef): boolean {
+  return c.year !== undefined && c.raw !== undefined && nameWordsOf(c.raw) === nameWordsOf(c.authors);
+}
+
 /**
  * `claims` with each cited work once. Two things are left out, only when it is certain
  * that nothing goes unchecked:
- * - a work with the same title, authors, year and DOI as another, as when the model
- *   returns it for the sentence and again for the reference list; the fuller one stays;
- * - an in-text citation, "(Okafor et al., 2019)", with no title and no DOI, when exactly
- *   one work here is by the same authors in the same year. One that fits two works
+ * - a work with the same title, authors and year as another and no other DOI, as when
+ *   the model returns it for the sentence and again for the reference list; the fuller
+ *   one stays. Its reference as written must be the same, or names and a year only:
+ *   "(2020, April)" and "(2020, October)" are two reports;
+ * - an in-text citation, "(Okafor et al., 2019)", names and a year only, when exactly one
+ *   work here is by the same authors in the same year. One that fits two works
  *   ("Kim (2020)") or gives no year is kept.
  * Only the model's own claims are compared: code that read the reference list itself
  * took a journal for a title and a writer's sentence for an entry (2026-12-24).
@@ -551,10 +560,13 @@ function sameAuthors(cited: string, listed: string): boolean {
 export function mergeRepeatedCitations(claims: Claim[]): Claim[] {
   const works = claims.filter((c) => isCitationClaim(c) && c.citation!.title !== undefined);
   const size = (c: CitationRef): number => (c.doi === undefined ? 0 : 1e6) + (c.raw?.length ?? 0) + (c.authors?.length ?? 0);
+  // Symbols count: "C++ How to Program" is not "C How to Program".
+  const titleOf = (c: CitationRef): string => c.title!.toLowerCase().replace(/\s+/g, ' ').replace(/[."'\u201c\u201d]+$/, '').trim();
+  const sameText = (a: CitationRef, b: CitationRef): boolean => isNamesOnly(a) || isNamesOnly(b) || (a.raw !== undefined && a.raw === b.raw);
   const kept: Claim[] = [];
   for (const work of works) {
     const c = work.citation!;
-    const at = kept.findIndex(({ citation: k }) => plainWords(k!.title!) === plainWords(c.title!) && k!.year === c.year
+    const at = kept.findIndex(({ citation: k }) => titleOf(k!) === titleOf(c) && k!.year === c.year && sameText(k!, c)
       && (k!.doi === undefined || c.doi === undefined || k!.doi === c.doi)
       && k!.authors !== undefined && c.authors !== undefined && (sameAuthors(c.authors, k!.authors) || sameAuthors(k!.authors, c.authors)));
     if (at < 0) kept.push(work);
@@ -565,7 +577,7 @@ export function mergeRepeatedCitations(claims: Claim[]): Claim[] {
     if (!isCitationClaim(claim)) return true;
     const c = claim.citation!;
     if (c.title !== undefined) return stays.has(claim);
-    if (c.doi !== undefined || c.authors === undefined || c.year === undefined) return true;
+    if (c.doi !== undefined || c.authors === undefined || c.year === undefined || (c.raw !== undefined && !isNamesOnly(c))) return true;
     return kept.filter(({ citation: k }) => k!.year === c.year && k!.authors !== undefined && sameAuthors(c.authors!, k!.authors)).length !== 1;
   });
 }
