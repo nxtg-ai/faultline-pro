@@ -594,6 +594,8 @@ An empty `sources` list means the second retriever found nothing. OpenAI's terms
 
 This applies to a Gemini verify in both grounding modes (`google` and `parallel`). It also applies to a world claim whose sources do not address it. It does not apply to a citation claim (one with a `citation` object): for a claim that a work exists, a search that finds nothing about the work is the finding. Such a claim is returned as `unverified` with `referenceNotFound: true`, `sources: []` and the explanation "No record of this reference was found in the sources searched, so it may not exist as cited. Check it before relying on it." It counts toward `overallRisk` like any unverified claim, reads `UNSUPPORTED` on `faultline guard` and the MCP tool, and is not billed. It is not `contradicted`, because a real but little-indexed work can also go unfound. A claim the sources do address keeps its verdict. Consensus votes are unchanged. Only a JSON `true` or `false` is read; a reply without the key keeps its verdict.
 
+**A reference with no title and no DOI.** "A work by World Health Organization (2024) exists as cited." is true whatever was cited, so when the judge supports such a claim it is returned as not checkable, with an explanation that asks for the title or DOI. A search that finds nothing by those authors still returns `referenceNotFound: true`.
+
 ### ScanResult
 
 ```typescript

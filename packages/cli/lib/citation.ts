@@ -14,7 +14,8 @@ import type { CitationRef, Claim } from '../types.js';
 /** Longest value kept for one citation field; `raw` gets more room for a whole reference. */
 const MAX_FIELD_CHARS = 500;
 const MAX_RAW_CHARS = 2000;
-const MAX_YEAR_CHARS = 16;
+/** How far into a `year` field a year is looked for: past "published in September " and no further. */
+const YEAR_WITHIN_CHARS = 32;
 
 /**
  * The extraction rule every provider's prompt includes, so all four extract
@@ -22,17 +23,30 @@ const MAX_YEAR_CHARS = 16;
  */
 export const CITATION_EXTRACTION_RULE = `CITATIONS RULE: A bibliography or reference-list entry, or an inline citation, is ONE claim, never one claim per field. For each cited work return a single claim with type "fact" and a "citation" object with the keys "title", "authors", "year", "venue", "doi" and "raw" (omit any key the text does not give; "raw" is the reference exactly as it appears in the text). Do NOT also return separate claims for the title, authors, year, volume, pages, venue or DOI of that work. An inline citation such as "(Smith et al., 2021)" that matches a reference-list entry adds nothing beyond that entry's claim. An inline citation with no matching entry is one citation claim with the authors and year it gives. The sentence an inline citation supports is still its own claim, without the citation.`;
 
-/** The `citation` property for Gemini's responseSchema: structured output drops any property it does not declare. */
+/**
+ * The `citation` property for Gemini's responseSchema: structured output drops any
+ * property it does not declare. `raw` is written first: with it last, the model ran
+ * on inside `year` ("2021IndexError: ...") in 36 of 60 replies and left out the
+ * fields after it (the DOI in 27); with it first, in 0 of 60. `title` must be given,
+ * null when the reference prints none: left optional, 14 of 60 printed titles were
+ * left out; required, 0 of 90. Its description keeps the address of a plain link from
+ * being given as one: 0 of 48 with it, 9 made-up titles without it (2026-12-24, gemini-3.5-flash-lite, GoPMO 1.18.11.7.169).
+ */
 export const GEMINI_CITATION_SCHEMA = {
   type: 'OBJECT',
   properties: {
-    title: { type: 'STRING' },
+    title: {
+      type: 'STRING', nullable: true,
+      description: 'The title of the work exactly as printed, or null when the reference prints no title. A web address, a site name or an author with a year is not a title.',
+    },
     authors: { type: 'STRING' },
     year: { type: 'STRING' },
     venue: { type: 'STRING' },
     doi: { type: 'STRING' },
     raw: { type: 'STRING' },
   },
+  propertyOrdering: ['raw', 'title', 'authors', 'year', 'venue', 'doi'],
+  required: ['raw', 'title'],
 } as const;
 
 /** Longest DOI accepted; real DOIs are far shorter. */
@@ -124,10 +138,42 @@ function cleanAuthors(value: unknown): string | undefined {
 }
 
 /**
+ * The year a `year` field gives: four digits standing alone near its start, with an
+ * optional letter ("2021a") or a second year ("1998-2005"), or undefined. What follows them is cut, because a model
+ * can run on inside the field ("2021IndexError: ", "2017-01-01"); a value with no
+ * such digits ("2021000", "n.d.") is no year.
+ */
+function yearOf(value: unknown): string | undefined {
+  const text = cleanField(value, YEAR_WITHIN_CHARS + 6);
+  const m = text === undefined ? null : /(?<!\d)\d{4}(?!\d)(?:[a-z](?![\p{L}\p{N}])| ?[-\u2013/] ?\d{4}(?!\d))?/u.exec(text);
+  return m !== null && m.index <= YEAR_WITHIN_CHARS ? m[0] : undefined;
+}
+
+/** The words of a names-and-year string, without the year, "et al.", "and" and punctuation. */
+function nameWordsOf(value: string | undefined): string {
+  return (value ?? '').toLowerCase().replace(/\b(?:et al|and|\d{4}[a-z]?|n\.?d)\b/g, ' ').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
+
+/** True when `title` is the authors' names again, whatever else a reference adds to names ("Vaswani et al., 2017"). */
+function repeatsAuthors(title: string | undefined, authors: string | undefined): boolean {
+  const names = nameWordsOf(authors);
+  return names !== '' && nameWordsOf(title) === names;
+}
+
+/** The text of a title given as a markdown link ("[Deep learning](https://...)"). */
+const LINKED_TITLE = /^\[([^\]]*)\]\(\S*\)?$/;
+/** A web address or a site ("nature.com"): where a source is, not what it is called. */
+const ADDRESS = /^(?:https?:\S+|www\.\S+|[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|net|edu|gov|int|info|io|ai|eu|uk|us|ca|au|de|fr)(?:\/\S*)?)$/u;
+
+/** What an in-text citation has and a title does not: "et al.", or a year at its end. */
+const CITED_BY_NAME = /\bet al\b|\b(?:\d{4}[a-z]?|n\.d\.?)\)?$/i;
+
+/**
  * The citation object a model returned, reduced to known string fields of
- * bounded length, or undefined when it names neither a title nor authors and
- * a year (nothing to look up). A DOI that fails normalizeDoi is dropped; when
- * no `doi` is given, one written in `raw` is used.
+ * bounded length, or undefined when it names neither a title nor authors with a
+ * DOI or a date (nothing to look up). A DOI that fails normalizeDoi is dropped; when
+ * no `doi` is given, one written in `raw` is used. A `year` that is no year ("n.d.",
+ * "in press") is dropped and the reference kept (yearOf).
  */
 export function sanitizeCitation(value: unknown): CitationRef | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
@@ -136,12 +182,23 @@ export function sanitizeCitation(value: unknown): CitationRef | undefined {
   const citation: CitationRef = {
     title: cleanField(v.title, MAX_FIELD_CHARS),
     authors: cleanAuthors(v.authors),
-    year: cleanField(v.year, MAX_YEAR_CHARS),
+    year: yearOf(v.year),
     venue: cleanField(v.venue, MAX_FIELD_CHARS),
     doi: normalizeDoi(v.doi) ?? (raw ? findDoiInText(raw) : null) ?? undefined,
     raw,
   };
-  if (!citation.title && !(citation.authors && citation.year)) return undefined;
+  const title = citation.title?.replace(LINKED_TITLE, '$1').trim();
+  citation.title = title && !ADDRESS.test(title) ? title : undefined;
+  if (repeatsAuthors(citation.title, citation.authors)) {
+    // Asked for a title, the model gave "Vaswani et al., 2017" for that in-text citation in
+    // 2 of 16 replies (2026-12-24): no work is called that. Otherwise the work has no
+    // authors ("In re Gault", "Data Protection Act 2018") and its title was copied there.
+    const copied = citation.title === citation.authors && !/\bet al\b/i.test(citation.title!);
+    if (!copied && CITED_BY_NAME.test(citation.title!)) delete citation.title;
+    else delete citation.authors;
+  }
+  const dated = cleanField(v.year, 1) !== undefined;
+  if (!citation.title && !(citation.authors && (dated || citation.doi))) return undefined;
   for (const key of Object.keys(citation) as Array<keyof CitationRef>) {
     if (citation[key] === undefined) delete citation[key];
   }
@@ -169,6 +226,15 @@ export function citationClaimText(c: CitationRef): string {
   // 30), and a judge asked about them contradicted a real paper.
   const doi = c.doi ? `, DOI ${c.doi}` : '';
   return `${head}${by}${year}${doi} exists as cited.`;
+}
+
+/**
+ * True for a citation with no title and no DOI: "A work by Okafor (2019) exists as
+ * cited." is true of anyone who published that year, so a search that supports it
+ * has not found the work (lib/verdict-guard.ts unnamedReferenceVerdict).
+ */
+export function isUnnamedReference(citation: CitationRef | undefined): boolean {
+  return citation !== undefined && !citation.title && !citation.doi;
 }
 
 /** True for a claim extraction marked as a citation. */
@@ -206,9 +272,13 @@ export function authorSurnames(authors: string | undefined): string[] {
     .filter((w) => !NOT_SURNAMES.has(w));
 }
 
+/** How a reference says it has no year. */
+const UNDATED = /\bn\.\s?d\b|\bno date\b|\bin press\b|\bforthcoming\b/i;
+
 /**
  * True when `line` is itself the reference entry for `c`: it names the work
  * (its DOI, or its title of at least 3 words) AND carries the citation's year
+ * (or says it has none: "n.d.", "in press")
  * AND at least one author surname. A body sentence that only mentions the
  * title is not a reference entry.
  */
@@ -216,7 +286,7 @@ function isReferenceLine(line: string, c: CitationRef): boolean {
   const lower = line.toLowerCase();
   const title = c.title && c.title.split(/\s+/).length >= 3 ? c.title.toLowerCase() : undefined;
   const namesWork = (c.doi !== undefined && lower.includes(c.doi)) || (title !== undefined && lower.includes(title));
-  if (!namesWork || !c.year || !lower.includes(c.year.toLowerCase())) return false;
+  if (!namesWork || !(c.year ? lower.includes(c.year.toLowerCase()) : UNDATED.test(line))) return false;
   const words = new Set(lower.match(/\p{L}[\p{L}'\u2019-]+/gu) ?? []);
   return authorSurnames(c.authors).some((surname) => words.has(surname));
 }

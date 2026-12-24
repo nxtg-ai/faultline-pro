@@ -19,7 +19,8 @@ import type { GroundingMode } from './grounding.js';
 import { consensusVerify, type NamedProvider } from '../consensus/consensus_engine.js';
 import { classifyApiError } from '../providers/extraction-error.js';
 import { OUT_OF_CREDITS_VERIFY_MESSAGE } from '../services/verify-error.js';
-import { abstainWithoutSource, guardVerdict, isNotCheckable, referenceNotFoundVerdict } from '../lib/verdict-guard.js';
+import { abstainWithoutSource, guardVerdict, isNotCheckable, referenceNotFoundVerdict, unnamedReferenceVerdict } from '../lib/verdict-guard.js';
+import { isUnnamedReference } from '../lib/citation.js';
 import { attachEvidence, type EvidenceOptions } from '../evidence/passage.js';
 import { attachIndependentEvidence, type IndependentEvidenceOptions } from '../evidence/independent.js';
 import { checkCitationDoi, DOI_RETRIEVER, resolveDoiCheck, type DoiCheckOptions } from '../evidence/doi.js';
@@ -716,7 +717,10 @@ export async function runVerification(
           continue;
         }
       }
-      const checked = abstainWithoutSource(guardVerdict(await verifyOneClaim(claims[i], verifier, flagExhaustedRetries, doi), claims[i].id));
+      const guarded = abstainWithoutSource(guardVerdict(await verifyOneClaim(claims[i], verifier, flagExhaustedRetries, doi), claims[i].id));
+      // A reference with no title and no DOI: support for "a work by these authors
+      // exists" says nothing about the cited one.
+      const checked = guarded.status === 'supported' && isUnnamedReference(claims[i].citation) ? unnamedReferenceVerdict(guarded) : guarded;
       // A DOI verdict's sources are registry records, not pages: no passage fetch and no second search runs on it.
       const fromDoi = checked.provenance?.retriever === DOI_RETRIEVER;
       const withSources = options.evidence && !fromDoi ? await attachEvidence(checked, claims[i].text, options.evidence) : checked;
