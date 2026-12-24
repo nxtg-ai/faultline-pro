@@ -414,6 +414,15 @@ function sentencesOfBlock(text: string): string[] {
 /** Small words a title leaves in lower case. */
 const TITLE_SMALL_WORDS: ReadonlySet<string> = new Set(['a', 'an', 'the', 'of', 'and', 'or', 'in', 'on', 'at', 'to', 'for', 'by', 'from', 'with', 'via', 'vs']);
 
+/** "Harbour Museum: [The raising](https://...) (divers, salvage)": who published it, its linked title, perhaps a note. */
+const SOURCE_LIST_ENTRY = /^(?:[-*+\u2022]\s+|\d{1,3}[.)]\s+)?([^:.!?[\]()\n]{1,60}):\s*\[([^[\]\n]{1,200})\]\([^()\s]{1,2048}\)\s*(?:\([^()\n]{0,120}\))?\.?$/u;
+
+/** True for a line of a source list. A title that states something (a verb, money, a share) is still checked. */
+function isSourceListEntry(sentence: string): boolean {
+  const m = SOURCE_LIST_ENTRY.exec(sentence.trim());
+  return m !== null && m[1]!.trim().split(/\s+/).every((w) => /^[\p{Lu}\p{N}]/u.test(w) || TITLE_SMALL_WORDS.has(w)) && !/[$\u20ac\u00a3\u00a5%]/.test(m[2]!) && !HEADLINE_VERB.test(m[2]!);
+}
+
 /**
  * True when `sentence` is only the name of a source, not a statement: one or more
  * markdown links or addresses with nothing but punctuation or a "Source:" word
@@ -425,6 +434,7 @@ const TITLE_SMALL_WORDS: ReadonlySet<string> = new Set(['a', 'an', 'the', 'of', 
  */
 export function isSourceLabel(sentence: string): boolean {
   if (!holdsOwnLink(sentence)) return false;
+  if (isSourceListEntry(sentence)) return true;
   const { labels, around } = linksOf(sentence);
   // Taken out, then tested: one pattern for "only these words and punctuation" backtracks without end on a list of links.
   if (/[\p{L}\p{N}]/u.test(around.replace(/(?<![\p{L}\p{N}])(?:sources?|references?|links?|see|via|read\s+more|and)(?![\p{L}\p{N}])/giu, ' '))) return false;

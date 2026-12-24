@@ -69,6 +69,18 @@ describe('the request', () => {
     expect(body.objective).toMatch(/confirms it, and evidence that refutes/);
   });
 
+  it('leaves addresses out of the search and reads a link as its text; an address alone is searched as it stands', () => {
+    const body = (t: string) => new ParallelSearchRetriever('k').requestBody(t) as { objective: string; search_queries: string[] };
+    for (const [text, words] of [
+      ['The mill had 29 looms. [https://mill.example/report-2024.htm]', 'mill 29 looms'],
+      ['Sales [grew 40%](https://mill.example/a) in 2025.', 'Sales grew 40% 2025'],
+    ]) {
+      expect(body(text!).search_queries).toEqual([words]);
+      expect(body(text!).objective).not.toMatch(/https?:|\[/);
+    }
+    expect(body('https://mill.example/report').search_queries).toEqual(['https://mill.example/report']);
+  });
+
   it('looks up a question with the queries given, under the same ceiling, and fails like any search', async () => {
     mockFetch.mockResolvedValueOnce(json(RESULTS));
     const r = new ParallelSearchRetriever('pk-1');

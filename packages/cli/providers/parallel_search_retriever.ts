@@ -1,3 +1,4 @@
+import { withoutLinks } from '../lib/claim-context';
 import type { Source } from '../types';
 import type { RetrievalOutcome, StatusRetriever } from './base_provider';
 import { recordUsage } from '../lib/usage-sink';
@@ -92,7 +93,7 @@ function trimWord(word: string): string {
 }
 
 export function keywordQueries(claimText: string): string[] {
-  const words = claimText
+  const words = readableOf(claimText)
     .split(/\s+/)
     .map(trimWord)
     .filter((w) => w.length > 0);
@@ -106,13 +107,23 @@ export function keywordQueries(claimText: string): string[] {
 }
 
 /**
+ * The claim as searched: each link read as its text, bare addresses left out. An address among
+ * the search words brings nothing back, and a claim that cites its own source read "not
+ * checked" for it (2026-12-24, 7 of 7 such searches). Only an address: searched as it stands.
+ */
+function readableOf(claimText: string): string {
+  const readable = withoutLinks(claimText).replace(/[[(<]\s*$/, '').trim();
+  return /[\p{L}\p{N}]/u.test(readable) ? readable : claimText;
+}
+
+/**
  * The objective: the claim, and what would confirm or refute it. With context
  * terms (the claim's context fields its text lacks, lib/claim-context.ts), they
  * follow the quoted claim; without them the objective is exactly as before.
  */
 export function searchObjective(claimText: string, contextTerms = ''): string {
   const context = contextTerms.trim() === '' ? '' : ` (context from the text it was taken from: ${contextTerms.trim()})`;
-  return `Check this claim: "${claimText}"${context}. Find authoritative, primary sources that state whether it is true or false: `
+  return `Check this claim: "${readableOf(claimText)}"${context}. Find authoritative, primary sources that state whether it is true or false: `
     + 'evidence that confirms it, and evidence that refutes or contradicts it, including the dates and figures involved.';
 }
 

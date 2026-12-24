@@ -79,6 +79,14 @@ describe('2. citation codes an AI tool leaves behind are never checked', () => {
     expect(splitSentences('[Northwind shipped 40 vessels](https://example.com/f)')).toHaveLength(1);
     expect(isSourceLabel('Northwind Fleet Register')).toBe(false);
   });
+
+  it('a line of a source list names a source, with its publisher and a note; a linked statement is still checked', () => {
+    for (const line of ['Harbour Museum: [The raising](https://h.example/raising) (divers, salvage)', '- Harbour Herald/TT: [2025 museum visits](https://h.example/visits)', '2. Office for Harbours: [Homepage](https://h.example) (45 berths since 1961).']) expect(isSourceLabel(line)).toBe(true);
+    for (const line of ['Harbour Museum: [Visits rose in 2025](https://h.example/a)', 'Result: [a 40% share](https://h.example/a)', 'The museum says: [The raising](https://h.example/a)', 'Harbour Museum: [The raising](https://h.example/a) took four years.', 'Harbour Museum: The raising (divers, salvage)']) expect(isSourceLabel(line)).toBe(false);
+    const t = Date.now();
+    isSourceLabel(`A: [${'x '.repeat(3000)}](https://h.example/${'a'.repeat(3000)}`);
+    expect(Date.now() - t).toBeLessThan(500);
+  });
 });
 
 describe('2b. a link is not a statement, and a sentence is not checked twice', () => {
