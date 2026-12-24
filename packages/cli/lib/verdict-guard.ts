@@ -517,6 +517,9 @@ export function otherSubjectVerdict<T extends VerificationResult>(result: T, ans
   return { ...result, status: 'unverified', explanation: answer === 'no' ? OTHER_SUBJECT_EXPLANATION : SUBJECT_UNKNOWN_EXPLANATION };
 }
 
+/** The same when the second opinion rests on what the model knows and no page it found says so. */
+export const KNOWN_RIGHT_NOTE = 'A second check holds the statement to be right from what the model knows, but found no page that says so. It is not called wrong.';
+
 /** Added to the explanation when the evidence disagrees with a claim the second opinion holds to be right. */
 export const SECOND_OPINION_NOTE = 'A second search found the statement to be right, so it is not called wrong. Look at the sources.';
 

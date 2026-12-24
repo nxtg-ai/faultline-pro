@@ -80,11 +80,16 @@ describe('2. citation codes an AI tool leaves behind are never checked', () => {
     expect(isSourceLabel('Northwind Fleet Register')).toBe(false);
   });
 
-  it('a line of a source list names a source, with its publisher and a note; a linked statement is still checked', () => {
-    for (const line of ['Harbour Museum: [The raising](https://h.example/raising) (divers, salvage)', '- Harbour Herald/TT: [2025 museum visits](https://h.example/visits)', '2. Office for Harbours: [Homepage](https://h.example) (45 berths since 1961).']) expect(isSourceLabel(line)).toBe(true);
-    for (const line of ['Harbour Museum: [Visits rose in 2025](https://h.example/a)', 'Result: [a 40% share](https://h.example/a)', 'The museum says: [The raising](https://h.example/a)', 'Harbour Museum: [The raising](https://h.example/a) took four years.', 'Harbour Museum: The raising (divers, salvage)']) expect(isSourceLabel(line)).toBe(false);
+  it('under a heading for sources, a line of the list is no claim; the same form elsewhere is a fact', () => {
+    const list = ['- Harbour Museum: [The raising](https://h.example/raising) (divers, salvage)', '- Harbour Herald/TT: [2025 museum visits](https://h.example/visits)', '- Office for Harbours: [Homepage](https://h.example) (45 berths since 1961)'];
+    for (const heading of ['**Sources**', '**Sources:**', '## References', 'Sources:']) expect(splitSentences(`The ship sank in 1628.\n\n${heading}\n\n${list.join('\n')}`)).toEqual(['The ship sank in 1628.']);
+    const facts = ['- Population: [120 million](https://p.example)', '- Capital city: [Munich](https://c.example)', '- WHO: [Coffee causes cancer in adults](https://w.example)'];
+    expect(splitSentences(`The country in short.\n\n${facts.join('\n')}`).filter((s) => s.includes(']('))).toHaveLength(3);
+    // A linked statement and a line of prose after the list are still checked.
+    const mixed = splitSentences(`The ship sank in 1628.\n\n**Sources**\n\n${list[0]}\n- Harbour Museum: [Visits rose in 2025](https://h.example/a)\n\nThe museum opened in 1990.`);
+    expect(mixed).toHaveLength(3);
     const t = Date.now();
-    isSourceLabel(`A: [${'x '.repeat(3000)}](https://h.example/${'a'.repeat(3000)}`);
+    splitSentences(`Sources\n\n- A: [${'x '.repeat(3000)}](https://h.example/${'a'.repeat(3000)}`);
     expect(Date.now() - t).toBeLessThan(500);
   });
 });

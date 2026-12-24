@@ -269,8 +269,18 @@ export function splitSentences(text: string): string[] {
 /** Every sentence of the text in order, headings included and marked. */
 function sentencesOf(text: string): Array<{ text: string; heading: boolean }> {
   const blocks = blocksOf(text);
-  return blocks.flatMap((block, i) => sentencesOfBlock(block.text).map((s) => ({ text: s, heading: blocks.length > 1 && isHeading(s, block, blocks[i + 1]) })));
+  let listed = false;
+  return blocks.flatMap((block, i) => {
+    // Only under a heading that announces a source list: "Capital: [Munich](https://...)" elsewhere is a fact.
+    if (SOURCES_HEADING.test(block.text.trim())) listed = true;
+    else if (listed && isSourceListEntry(block.text)) return [];
+    else if (block.text.trim() !== '') listed = false;
+    return sentencesOfBlock(block.text).map((s) => ({ text: s, heading: blocks.length > 1 && isHeading(s, block, blocks[i + 1]) }));
+  });
 }
+
+/** A line that announces a list of sources: "**Sources**", "## References:". */
+const SOURCES_HEADING = /^#{0,6}\s*[*_]{0,3}(?:sources?|references?|bibliography|further reading|quellen)[*_]{0,3}:?[*_]{0,3}$/iu;
 
 /** A list item's mark at the start of a line: "- ", "* ", "• ", "1. ", "2) ". The digits are its number. */
 const LIST_MARK = /^[ \t]*(?:[-*+•‣◦▪–—]|(\d{1,3})[.)])[ \t]+/;
@@ -417,7 +427,7 @@ const TITLE_SMALL_WORDS: ReadonlySet<string> = new Set(['a', 'an', 'the', 'of', 
 /** "Harbour Museum: [The raising](https://...) (divers, salvage)": who published it, its linked title, perhaps a note. */
 const SOURCE_LIST_ENTRY = /^(?:[-*+\u2022]\s+|\d{1,3}[.)]\s+)?([^:.!?[\]()\n]{1,60}):\s*\[([^[\]\n]{1,200})\]\([^()\s]{1,2048}\)\s*(?:\([^()\n]{0,120}\))?\.?$/u;
 
-/** True for a line of a source list. A title that states something (a verb, money, a share) is still checked. */
+/** True for a line of a source list (sentencesOf asks only under a heading that announces one). A title that states something (a verb, money, a share) is still checked. */
 function isSourceListEntry(sentence: string): boolean {
   const m = SOURCE_LIST_ENTRY.exec(sentence.trim());
   return m !== null && m[1]!.trim().split(/\s+/).every((w) => /^[\p{Lu}\p{N}]/u.test(w) || TITLE_SMALL_WORDS.has(w)) && !/[$\u20ac\u00a3\u00a5%]/.test(m[2]!) && !HEADLINE_VERB.test(m[2]!);
@@ -434,7 +444,6 @@ function isSourceListEntry(sentence: string): boolean {
  */
 export function isSourceLabel(sentence: string): boolean {
   if (!holdsOwnLink(sentence)) return false;
-  if (isSourceListEntry(sentence)) return true;
   const { labels, around } = linksOf(sentence);
   // Taken out, then tested: one pattern for "only these words and punctuation" backtracks without end on a list of links.
   if (/[\p{L}\p{N}]/u.test(around.replace(/(?<![\p{L}\p{N}])(?:sources?|references?|links?|see|via|read\s+more|and)(?![\p{L}\p{N}])/giu, ' '))) return false;

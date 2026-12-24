@@ -22,7 +22,7 @@ import type { GroundingMode } from './grounding.js';
 import { consensusVerify, type NamedProvider } from '../consensus/consensus_engine.js';
 import { classifyApiError } from '../providers/extraction-error.js';
 import { OUT_OF_CREDITS_VERIFY_MESSAGE } from '../services/verify-error.js';
-import { abstainWithoutSource, firstPersonVerdict, guardVerdict, isNotCheckable, otherSubjectVerdict, referenceNotFoundVerdict, unnamedReferenceVerdict, SECOND_OPINION_NOTE } from '../lib/verdict-guard.js';
+import { abstainWithoutSource, firstPersonVerdict, guardVerdict, isNotCheckable, otherSubjectVerdict, referenceNotFoundVerdict, unnamedReferenceVerdict, KNOWN_RIGHT_NOTE, SECOND_OPINION_NOTE } from '../lib/verdict-guard.js';
 import { isCitationClaim, isUnnamedReference } from '../lib/citation.js';
 import { farOpenFigure, onlyRounded, OPEN_FIGURE_NOTE, ROUNDED_NOTE } from '../lib/open-figure.js';
 import { attachEvidence, type EvidenceOptions } from '../evidence/passage.js';
@@ -603,7 +603,8 @@ async function secondOpinionOn(claim: Claim, provider: LLMProvider, retriever: R
  * first evidence is about something else, a second opinion with a page to show decides, and
  * without one the claim reads unverified (otherSubjectVerdict). When it is about the same
  * thing and the second opinion holds the claim to be right, the claim reads mixed, never
- * contradicted. A source that only rounds the text's figure supports it (onlyRounded). A
+ * contradicted. A source that only rounds the text's figure supports it (onlyRounded) when the second
+ * opinion agrees. A
  * supported claim with an open figure far from one in the judge's explanation gets one
  * question too (askOpenFigure): is that figure a fair way to put it? If not, it is contradicted.
  */
@@ -665,20 +666,26 @@ export async function retrieveThenVerify(
   // unchanged, and only then. No answer to the first question: the claim is not checked.
   if (judged.status === 'contradicted' && !isCitationClaim(claim) && typeof provider.askSameSubject === 'function') {
     try {
-      const [answer, second] = await Promise.all([
+      // Both are waited for, also when the first fails: a call still running would miss the scan's cost record.
+      const [asked, opinion] = await Promise.allSettled([
         provider.askSameSubject(claim, judged.explanation ?? '', sources),
         secondOpinionOn(claim, provider, retriever),
       ]);
-      const bySecond = second && second.verdict !== 'unknown' && second.sources.length > 0;
+      if (asked.status === 'rejected') throw asked.reason;
+      const answer = asked.value;
+      const second = opinion.status === 'fulfilled' ? opinion.value : undefined;
+      // Only when it is clear what the claim is about: with 'cannot tell', a second search guesses too.
+      const bySecond = answer === 'no' && second && second.verdict !== 'unknown' && second.fact !== '' && second.sources.length > 0;
       if (answer !== 'yes') {
         if (bySecond) {
           judged = { ...judged, status: second.verdict as 'supported' | 'contradicted', explanation: second.fact };
           sources = second.sources;
         } else judged = otherSubjectVerdict(judged, answer);
-      } else if (onlyRounded(claim.text, judged.explanation ?? '')) {
+      } else if (second?.verdict === 'supported' && onlyRounded(claim.text, judged.explanation ?? '')) {
+        // The figures alone cannot tell "rose 10.3%" from "fell 10%"; the second opinion can.
         judged = { ...judged, status: 'supported', explanation: `${judged.explanation} ${ROUNDED_NOTE}` };
       } else if (second?.verdict === 'supported') {
-        judged = { ...judged, status: 'mixed', explanation: `${judged.explanation} ${SECOND_OPINION_NOTE}${second.fact ? ` It says: ${second.fact}` : ''}` };
+        judged = { ...judged, status: 'mixed', explanation: `${judged.explanation} ${second.sources.length > 0 ? SECOND_OPINION_NOTE : KNOWN_RIGHT_NOTE}${second.fact ? ` It says: ${second.fact}` : ''}` };
         const seen = new Set(second.sources.map((s) => s.uri));
         sources = [...second.sources, ...sources.filter((s) => !seen.has(s.uri))];
       }
