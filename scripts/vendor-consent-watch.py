@@ -183,17 +183,27 @@ def alert_lines(f):
             line + " fp answers in-thread from the address our mail came from.")
 
 
+def dx3_headers():
+    """The lane key for a Dx3 write, from the fleet's header helper. Without it the write is refused (401)."""
+    helper = os.path.expanduser(os.environ.get("FP_DX3_HEADERS_CMD", "~/ASIF/scripts/dx3-fleet-mcp-headers.sh"))
+    out = subprocess.run([helper, "--lane", "fp"], capture_output=True, text=True, timeout=15)
+    try:
+        return {"X-API-Key": json.loads(out.stdout)["X-API-Key"]}
+    except (ValueError, KeyError):
+        return {}
+
+
 def mint_handoff(f):
     """Typed Dx3 handoff per message, so it survives an idle pane. Returns the record_id, or None
     (logged, never fatal)."""
     body = handoff_body(f)
     try:
         req = urllib.request.Request(DX3 + "/api/cognitive/upsert_handoff", data=json.dumps(body).encode(),
-                                     headers={"Content-Type": "application/json"}, method="POST")
+                                     headers={"Content-Type": "application/json", **dx3_headers()}, method="POST")
         with urllib.request.urlopen(req, timeout=20) as r:
             return json.loads(r.read()).get("record_id")
     except Exception as e:
-        print(f"vendor-consent-watch: handoff mint failed for uid {f['uid']}: {type(e).__name__}")
+        print(f"vendor-consent-watch: handoff mint failed for uid {f['uid']}: {type(e).__name__} {getattr(e, 'code', '')}")
         return None
 
 
