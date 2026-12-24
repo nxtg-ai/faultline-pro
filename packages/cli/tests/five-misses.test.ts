@@ -10,6 +10,7 @@ import type { Claim, Source } from '../types';
 import { registerProvider } from '../providers/registry';
 import { scan, extractForFullScan, splitSentences, isSourceLabel } from '../cli/scan';
 import { groundCitation } from '../lib/citation';
+import { dispositionOf } from '../lib/disposition';
 import { stripAiMarkup } from '../lib/ai-markup';
 import { hasFirstPersonWord, needsContext, ownLinkJudgeLine, withoutAddresses } from '../lib/claim-context';
 
@@ -421,11 +422,11 @@ describe('1c. a sentence that opens with "that" or "it" is read with the sentenc
     expect(judged('c4')).toBeUndefined();
   });
 
-  it('a subject the model found is left alone', async () => {
+  it('a subject the model found is kept, and only the survey is added to it', async () => {
     extracted = claims();
     context = [{ id: 'c3', subject: 'cranes run by software' }];
     await scan(TEXT, NAME);
-    expect(judged('c3')).toEqual({ subject: 'cranes run by software' });
+    expect(judged('c3')).toEqual({ subject: 'cranes run by software', scope: "Harbour Institute's 2024 survey" });
   });
 
   it('a first-person sentence never gets one: the scope is not who is speaking', async () => {
@@ -530,6 +531,39 @@ describe('1f. a finding keeps the survey or report it belongs to', () => {
     const got = await judge(`${INTRO} ${claim}`, [INTRO, claim], [{ id: 'c2', scope: SURVEY }]);
     expect(seen.context).toEqual([claim]);
     expect(got.get(claim)).toEqual({ scope: SURVEY });
+  });
+
+  it('a figure that points back keeps the report named before it, also when the call gives only a subject', async () => {
+    const report = "Lind Research's Cost of Waiting Report 2024 put the average delay at 48 hours.";
+    const rise = 'That was a 10% rise over the year before.';
+    const got = await judge(`${report} ${rise}`, [report, rise], [{ id: 'c2', subject: 'the average delay' }]);
+    expect(got.get(rise)).toEqual({ subject: 'the average delay', scope: "Lind Research's Cost of Waiting Report 2024" });
+    // No report, or nothing found: the subject is enough, and the sentence before it is not pushed in.
+    const plain = await judge('The Harbour Bridge was dedicated in 1886. It stands 90 metres tall.', ['The Harbour Bridge was dedicated in 1886.', 'It stands 90 metres tall.'], [{ id: 'c2', subject: 'The Harbour Bridge' }]);
+    expect(plain.get('It stands 90 metres tall.')).toEqual({ subject: 'The Harbour Bridge' });
+    // A report named only after the sentence is not what it points back to.
+    const after = await judge(`Delays grew. That was a 10% rise. ${report}`, ['Delays grew.', 'That was a 10% rise.', report], [{ id: 'c2', subject: 'Delays' }]);
+    expect(after.get('That was a 10% rise.')).toEqual({ subject: 'Delays' });
+  });
+
+  it('a claim keeps who said it: "As Lind argues, ..." is not checked as a plain fact', async () => {
+    for (const [sentence, claim] of [
+      ['As Lind (2011) argues, ports rely on two kinds of trade.', 'Ports rely on two kinds of trade.'],
+      ['According to Okafor and Lind (2021), night work doubles mooring errors.', 'Night work doubles mooring errors.'],
+      ['In a 2023 study by Lind Research, night work doubled mooring errors.', 'Night work doubled mooring errors.'],
+    ] as const) {
+      extracted = [fact('c1', claim)];
+      expect((await scan(sentence, NAME)).claims.map((c) => c.text)).toEqual([sentence]);
+    }
+    // Not an attribution: the condition is said by no claim, so the sentence is checked beside it.
+    extracted = [fact('c1', 'Ports rely on trade.')];
+    expect((await scan('As demand falls, ports rely on trade.', NAME)).claims.map((c) => c.text)).toEqual(['Ports rely on trade.', 'As demand falls, ports rely on trade.']);
+  });
+
+  it('a subject is named by a source that holds all its words, in any order', () => {
+    const named = (subject: string, snippet: string) => dispositionOf({ ...fact('c1', 'It rose 10%.'), context: { subject } }, { claimId: 'c1', status: 'supported', explanation: '', sources: [{ title: 't', uri: 'https://e.org', snippet }] })!.map((d) => d.kind);
+    expect(named("Lind's Cost of Waiting Report 2024", 'The 2024 Cost of Waiting Report by Lind found ...')).toEqual(['independent_source']);
+    expect(named('Dana Reed', 'A page about someone called Reed.')).toEqual(['subject_not_named_in_sources', 'independent_source']);
   });
 
   it('a plain statement there, or a comparison in a paragraph that names no report, is not', async () => {

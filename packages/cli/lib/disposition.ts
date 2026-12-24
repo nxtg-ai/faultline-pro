@@ -9,7 +9,7 @@
  */
 import type { Claim, VerificationResult } from '../types.js';
 import { isFirstPersonClaim, isNotCheckable, sourceNames } from './verdict-guard.js';
-import { normaliseForMatch, selfIntroducedName } from './claim-context.js';
+import { contentWords, normaliseForMatch, selfIntroducedName } from './claim-context.js';
 
 /** The vocabulary, in the order labels are listed. */
 export const DISPOSITIONS = [
@@ -34,6 +34,15 @@ function hasPageText(source: { excerpts?: unknown; snippet?: unknown }): boolean
   return [source.snippet, ...(Array.isArray(source.excerpts) ? source.excerpts : [])].some((t) => typeof t === 'string' && t.trim() !== '');
 }
 
+/** True when `source` names `subject`: as written, or with all its words in another order ("IBM's Breach Report 2024", "the 2024 breach report by IBM"). A person's name counts only as written. */
+function names(source: { title?: unknown; snippet?: unknown; excerpts?: unknown }, subject: string): boolean {
+  if (sourceNames(source, subject)) return true;
+  const words = [...contentWords(subject)];
+  if (words.length < 3) return false;
+  const held = contentWords([source.title, source.snippet, ...(Array.isArray(source.excerpts) ? source.excerpts : [])].filter((t) => typeof t === 'string').join(' '));
+  return words.every((w) => held.has(w));
+}
+
 const DEFINITE: ReadonlySet<string> = new Set(['supported', 'contradicted', 'mixed']);
 
 /**
@@ -54,7 +63,7 @@ export function dispositionOf(claim: Claim, result: VerificationResult): Disposi
   if (firstPerson && !definite) out.push({ kind: 'speaker_own_account', ...(copies[0]?.uri ? { url: copies[0].uri } : {}) });
   for (const c of copies) out.push({ kind: 'copy_set_aside', ...(c.uri ? { url: c.uri } : {}) });
   if (independent.length === 0 && !isNotCheckable(result)) out.push({ kind: 'no_source_found' });
-  if (independent.length > 0 && subject !== '' && independent.every(hasPageText) && !independent.some((s) => sourceNames(s, subject))) out.push({ kind: 'subject_not_named_in_sources' });
+  if (independent.length > 0 && subject !== '' && independent.every(hasPageText) && !independent.some((s) => names(s, subject))) out.push({ kind: 'subject_not_named_in_sources' });
   if (definite && independent.length > 0) out.push({ kind: 'independent_source' });
   return out.length > 0 ? out : undefined;
 }

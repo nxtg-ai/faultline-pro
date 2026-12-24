@@ -11,7 +11,7 @@ import { calculateRisk } from '../lib/overall-risk.js';
 import { citationSpans, completeReferences, isCitationClaim, isInsideReferences } from '../lib/citation.js';
 import { groundClaims } from '../lib/claim-grounding.js';
 import { stripAiMarkup } from '../lib/ai-markup.js';
-import { checkContextFields, contentTokens, contentWords as contentWordsOnce, contextShapeOf, hasFirstPersonWord, hasReferenceWord, holdsOwnLink, linksOf, mayBeFindingOf, needsContext, repeatsClaim, withoutAddresses, withoutLinks, withoutUrls } from '../lib/claim-context.js';
+import { checkContextFields, contentTokens, contentWords as contentWordsOnce, contextShapeOf, hasFirstPersonWord, hasReferenceWord, holdsOwnLink, isLeaningFinding, lastStudyNamed, linksOf, mayBeFindingOf, needsContext, repeatsClaim, withoutAddresses, withoutLinks, withoutUrls } from '../lib/claim-context.js';
 import type { LLMProvider } from '../providers/base_provider.js';
 import { runAllRules, runRules, type Finding } from '../rules/index.js';
 import { ExtractionError, isExtractionError, type ExtractionErrorReason } from '../providers/extraction-error.js';
@@ -838,6 +838,9 @@ function paragraphByWords(paragraphs: string[], claimText: string): string | und
   return !tied && most >= CONTENT_SHARED_MIN && most / words.size >= CONTENT_OVERLAP_MIN ? best : undefined;
 }
 
+/** The opening of a sentence that says whose statement follows: "As Lind (2011) argues, ", "According to the agency, ", "In a 2023 study by Lind, ". */
+const ATTRIBUTION = /^(?:As\s[^,]{2,100}\s(?:argues?|argued|notes?|noted|says?|said|puts?\sit|writes?|wrote|shows?|showed|finds?|found|reports?|reported|explains?|explained|observes?|observed|points?\sout|pointed\sout|suggests?|suggested)|According\sto\s[^,]{2,100}|In\s[^,]{0,80}(?:survey|report|study|paper|poll|analysis)[^,]{0,60}),\s/iu;
+
 /** Words that stand for something named elsewhere; "that bridge" stands for it with its noun. */
 const REFERENTS: ReadonlySet<string> = new Set(['it', 'its', 'he', 'him', 'his', 'she', 'her', 'hers', 'they', 'them', 'their', 'theirs']);
 const POINTING: ReadonlySet<string> = new Set(['this', 'that', 'these', 'those']);
@@ -902,6 +905,8 @@ function inWritersWords(text: string, claims: Claim[]): Claim[] {
     const sentence = sentences[at]!;
     if (!carriesCheckableFact(sentence) || isInsideReferences(sentence, references)) return claim;
     if (named[at]?.test(coverageForm(claim.text).padded.trim())) return { ...claim, text: sentence };
+    // "As Lind argues, X" with the claim "X": who said it is part of what is said.
+    if (coverageForm(sentence.replace(ATTRIBUTION, '')).padded === coverageForm(claim.text).padded) return { ...claim, text: sentence };
     const words = contentWords(sentence);
     const held = contentWords(claim.text);
     const shared = [...words].filter((w) => held.has(w)).length;
@@ -1001,7 +1006,27 @@ export async function addClaimContext(
     const shaped = found.has(i) ? contextShapeOf(found.get(i)) : undefined;
     return shaped ? { ...claim, context: shaped } : claim;
   });
-  return addSentenceBefore(text, checkExtractedContext(text, withRaw));
+  return addSentenceBefore(text, addStudyBefore(text, checkExtractedContext(text, withRaw)));
+}
+
+/**
+ * A finding that leans on its paragraph ("That was a 10% rise over the year before.")
+ * and for which the context call gave a subject but no scope gets the survey or
+ * report last named before it in the paragraph: another year's edition gives another
+ * figure. With no subject either, addSentenceBefore says more.
+ */
+function addStudyBefore(text: string, claims: Claim[]): Claim[] {
+  if (lastStudyNamed(text) === undefined) return claims;
+  const sentences = splitSentences(text);
+  return claims.map((claim) => {
+    if (claim.context?.subject === undefined || claim.context.scope !== undefined || isCitationClaim(claim) || !isLeaningFinding(claim.text) || hasFirstPersonWord(claim.text)) return claim;
+    const at = sentenceIndexesOfClaim(sentences, claim.text);
+    const paragraph = claimParagraph(text, claim.text);
+    if (at.length !== 1 || paragraph === undefined) return claim;
+    const from = paragraph.indexOf(sentences[at[0]!]!);
+    const study = from > 0 ? lastStudyNamed(withoutUrls(paragraph.slice(0, from))) : undefined;
+    return study === undefined ? claim : { ...claim, context: { ...claim.context, scope: study.replace(/\s+/g, ' ') } };
+  });
 }
 
 /** A claim that opens by pointing back: "That was up from 70%". */

@@ -109,6 +109,19 @@ export function needsContext(text: string): boolean {
 
 /** A survey, study or report given with a name before it: "The Harbour Institute's 2024 survey", "Cost of a Data Breach Report 2024". */
 const NAMED_STUDY = /(?<![\p{L}\p{N}])\p{Lu}[\p{L}\p{N}'\u2019&.-]{1,40}(?:\s[\p{L}\p{N}'\u2019&.-]{1,40}){0,8}?\s(?:[Ss]urvey|[Rr]eport|[Ss]tudy|[Ii]ndex|[Pp]oll|[Bb]arometer|[Cc]ensus|[Bb]enchmark)(?![\p{L}\p{N}])/u;
+/** NAMED_STUDY with a year after it, starting at a name and not at a sentence's first small word. */
+const STUDY_NAME = new RegExp(`(?<![\\p{L}\\p{N}])(?!(?:The|A|An|In|This|That|These|Its|Our|Another|One|As|At|By|For|From|Of|On|According|Each|Every|Some|All|Both|And|But)(?![\\p{L}]))${NAMED_STUDY.source.replace(/^\(\?<!\[\\p\{L\}\\p\{N\}\]\)/, '')}(?:\\s(?:19|20)\\d\\d(?!\\d))?`, 'gu');
+
+/** The survey, study or report `text` names last, as written, or undefined. */
+export function lastStudyNamed(text: string): string | undefined {
+  return [...text.matchAll(STUDY_NAME)].at(-1)?.[0];
+}
+
+/** True when a claim leans on its paragraph and gives a figure or a comparison: "That was a 10% rise over the year before." */
+export function isLeaningFinding(text: string): boolean {
+  return needsContext(text) && FINDING.test(text) && !NAMED_STUDY.test(text);
+}
+
 /** A figure or a comparison: what a survey or report finds. */
 const FINDING = /\d|(?<![\p{L}])(?:percent|per\s+cent|half|most|least|more|less|fewer|average|median|(?!best\b|west|east|test|rest|forest|guest|interest|request|invest|protest|harvest|honest)\p{L}{2,20}est)(?![\p{L}])/iu;
 
