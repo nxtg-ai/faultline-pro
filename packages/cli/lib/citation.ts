@@ -182,8 +182,9 @@ export function sanitizeCitation(value: unknown): CitationRef | undefined {
   if (repeatsAuthors(citation.title, citation.authors)) {
     // Asked for a title, the model gave "Vaswani et al., 2017" for that in-text citation in
     // 2 of 16 replies (2026-12-24): no work is called that. Otherwise the work has no
-    // authors ("In re Gault", "Magna Carta") and its title was copied there.
-    if (CITED_BY_NAME.test(citation.title!)) delete citation.title;
+    // authors ("In re Gault", "Data Protection Act 2018") and its title was copied there.
+    const copied = citation.title === citation.authors && !/\bet al\b/i.test(citation.title!);
+    if (!copied && CITED_BY_NAME.test(citation.title!)) delete citation.title;
     else delete citation.authors;
   }
   const dated = cleanField(v.year, 1) !== undefined;

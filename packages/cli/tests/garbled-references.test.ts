@@ -73,6 +73,8 @@ describe('what the model leaves out is never guessed from the reference', () => 
     ['LeCun, Bengio and Hinton (2017)', 'LeCun, Bengio and Hinton', 'A work by LeCun, Bengio and Hinton (2017) exists as cited.'],
     ['Marlowe v. Trident Coastal Airways', 'Marlowe v. Trident Coastal Airways', 'The work "Marlowe v. Trident Coastal Airways" (2017) exists as cited.'],
     ['In re Gault', 'In re Gault', 'The work "In re Gault" (2017) exists as cited.'],
+    ['Data Protection Act 2018', 'Data Protection Act 2018', 'The work "Data Protection Act 2018" (2017) exists as cited.'],
+    ['Vaswani et al.', 'Vaswani et al.', 'A work by Vaswani et al. (2017) exists as cited.'],
     ['Magna Carta', 'Magna Carta', 'The work "Magna Carta" (2017) exists as cited.'],
     ['Obama', 'Barack Obama', 'The work "Obama" by Barack Obama (2017) exists as cited.'],
     ['1984', 'Orwell, G.', 'The work "1984" by Orwell, G. (2017) exists as cited.'],
