@@ -22,10 +22,10 @@ export GEMINI_API_KEY=your-key
 faultline scan --input report.txt
 ```
 
-Two things to know with your own Gemini key (0.12.4):
+Two things to know with your own Gemini key:
 
 - **Turn on billing for the key.** Google's web search is not part of the free tier.
-- **With a Gemini key alone, most claims read `unverified` for now.** The newer Gemini models often answer without searching, and Faultline gives no verdict without a source. The next release changes how it searches. Two ways give sources today: a hosted key (`FAULTLINE_API_KEY`), or `FAULTLINE_GROUNDING=parallel` with your own `PARALLEL_API_KEY` beside the Gemini key.
+- **What a check costs your key:** each claim takes one search request and one judge request. In a run of 183 checks (2026-12-24, `gemini-3.5-flash-lite`) that was about 0.03 USD a claim, nearly all of it Google's price for searches past the 5,000 free ones a month. A claim no search finds a source for reads `unverified`.
 
 With no provider key and no `FAULTLINE_API_KEY`, `scan` and `guard` say that nothing was checked and exit. They do not invent a verdict. `--provider mock` is the explicit, labelled-synthetic option for CI wiring.
 

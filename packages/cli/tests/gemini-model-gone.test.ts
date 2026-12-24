@@ -68,6 +68,13 @@ describe('the built-in Gemini model', () => {
     expect(warn.mock.calls.map((c) => String(c[0]))).toEqual([expect.stringMatching(/no longer offers gemini-3\.5-flash-lite.*Using gemini-flash-lite-latest instead/)]);
   });
 
+  it('refused as gone: the source search records the model that ran as its cost', async () => {
+    sdk.refuse.set('gemini-3.5-flash-lite', gone());
+    const { service, sink } = await load();
+    const { legs } = await sink.captureUsage(async () => { await service.retrieveSourcesWithStatus('The Eiffel Tower is in Paris.', 'key'); await service.retrieveSources('The Eiffel Tower is in Paris.', 'key').catch(() => []); });
+    expect(legs.map((l) => [l.callType, l.model])).toEqual([['grounded-retrieve:gemini', 'gemini-flash-lite-latest'], ['grounded-retrieve:gemini', 'gemini-flash-lite-latest']]);
+  });
+
   it('two calls refused at the same moment both go on, with one line on stderr', async () => {
     sdk.refuse.set('gemini-3.5-flash-lite', gone());
     const { service } = await load();
