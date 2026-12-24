@@ -4,6 +4,7 @@
 // accept only models the spend ledger prices at their own rate, and must refuse anything else
 // before flyctl runs. The step's own bash is run here with flyctl stubbed.
 import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
+import { searchThenJudge } from '../../cli/tests/gemini-search-judge.js';
 import { readFileSync, writeFileSync, mkdtempSync, chmodSync, rmSync, existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -12,7 +13,7 @@ import yaml from 'js-yaml';
 import { CONSENSUS_MODEL_RATES, summarizeScanUsage } from '../src/store/consensus-cost.js';
 
 // The Gemini SDK, mocked at the module boundary for the configured-vs-served test below: the
-// primary judge is rate-limited and the fallback answers a grounded reply whose modelVersion is the
+// primary is rate-limited and the fallback answers the search and the judge with replies whose modelVersion is the
 // served version Google names (a suffixed id), not the configured one.
 const SERVED_CARBON = 'gemini-4-carbon-001';
 vi.mock('@google/genai', () => ({
@@ -22,12 +23,12 @@ vi.mock('@google/genai', () => ({
         if (params.model === 'gemini-3.1-pro-preview') {
           throw new Error('got status: 429 Too Many Requests. {"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}');
         }
-        return {
+        return searchThenJudge({
           text: '{"status":"supported","sourcesAddressClaim":true,"explanation":"Grounded."}',
           modelVersion: params.model === 'gemini-4-carbon' ? 'gemini-4-carbon-001' : params.model,
           usageMetadata: { promptTokenCount: 90, candidatesTokenCount: 20 },
           candidates: [{ finishReason: 'STOP', groundingMetadata: { groundingChunks: [{ web: { title: 'G', uri: 'https://grounded.example/page' } }] } }],
-        };
+        })(params);
       },
     };
   },
@@ -187,7 +188,7 @@ describe('a carbon fallback verdict: configured id priced, served version in pro
     vi.resetModules();
   });
 
-  it('records gemini-4-carbon in the usage leg and the served version in provenance', async () => {
+  it('records gemini-4-carbon in both usage legs and the served version in provenance', async () => {
     process.env.FAULTLINE_GEMINI_MODEL = 'gemini-3.1-pro-preview';
     process.env.FAULTLINE_GEMINI_FALLBACK_MODEL = 'gemini-4-carbon';
     vi.resetModules();
@@ -201,19 +202,21 @@ describe('a carbon fallback verdict: configured id priced, served version in pro
     expect(result.status).toBe('supported');
     expect(result.provenance?.judgeFallback).toBe(true);
     expect(result.provenance?.model).toBe(SERVED_CARBON);
-    expect(legs).toHaveLength(1);
-    expect(legs[0].model).toBe('gemini-4-carbon');
+    // One leg for the search, one for the judge.
+    expect(legs.map((l) => [l.callType, l.model, l.isGrounding])).toEqual([
+      ['grounded-retrieve:gemini', 'gemini-4-carbon', true], ['grounded-verify:gemini', 'gemini-4-carbon', false]]);
 
     const usage = summarizeScanUsage(legs);
     expect(usage.unratedCalls).toBe(0);
     expect(usage.primaryModel).toBe('gemini-4-carbon');
-    // Tokens 90 x 4 + 20 x 20 = 760 per million, plus one grounding query at 0.014 (a grounded leg
-    // is charged max(1, searchQueries) queries).
-    expect(usage.costUsd).toBeCloseTo(760 / 1_000_000 + 0.014, 10);
+    // Two requests, each 90 x 4 + 20 x 20 = 760 per million, plus one grounding query at 0.014 for the
+    // search (a grounded leg is charged max(1, searchQueries) queries). The judge ran no search.
+    expect(usage.costUsd).toBeCloseTo((2 * 760) / 1_000_000 + 0.014, 10);
     // The served version has no row: a leg carrying it misses the carbon price.
     expect(CONSENSUS_MODEL_RATES[SERVED_CARBON]).toBeUndefined();
-    const served = summarizeScanUsage([{ ...legs[0], model: SERVED_CARBON }]);
+    const judgeLeg = legs[1];
+    const served = summarizeScanUsage([{ ...judgeLeg, model: SERVED_CARBON }]);
     expect(served.primaryModel).toBe('gemini-3.5-flash-lite');
-    expect(served.costUsd).not.toBeCloseTo(usage.costUsd, 6);
+    expect(served.costUsd).not.toBeCloseTo(summarizeScanUsage([judgeLeg]).costUsd, 6);
   });
 });

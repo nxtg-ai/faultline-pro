@@ -14,6 +14,7 @@
  * grounding. A Parallel failure is a not-checked claim, never a Google search.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { requestKind, searchThenJudge } from '../../cli/tests/gemini-search-judge.js';
 import { mkdtempSync, readFileSync, existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -27,14 +28,14 @@ vi.mock('@google/genai', () => ({
         sdk.configs.push(params.config);
         const prompt = String(params.contents ?? '');
         sdk.prompts.push(prompt);
-        const grounded = (params.config?.tools ?? []).some((t: Record<string, unknown>) => 'googleSearch' in t);
-        if (grounded) {
-          return {
+        // The google mode is two requests: a search, then a judge that reads its findings.
+        if (requestKind(params) === 'search' || prompt.includes('Search findings:')) {
+          return searchThenJudge({
             text: '{"status":"supported","explanation":"Google grounded."}',
             modelVersion: 'gemini-3.5-flash-lite',
             usageMetadata: { promptTokenCount: 90, candidatesTokenCount: 20 },
             candidates: [{ finishReason: 'STOP', groundingMetadata: { groundingChunks: [{ web: { title: 'G', uri: 'https://google-grounded.example/page' } }] } }],
-          };
+          })(params);
         }
         if (prompt.includes('Retrieved sources')) {
           return {
@@ -442,6 +443,7 @@ describe('FAULTLINE_GROUNDING=parallel: Parallel then Gemini, no googleSearch, o
       const g = await server.inject({ method: 'POST', url: '/admin/verify-claims', headers, payload: { claims, grounding: 'google' } });
       expect(g.statusCode).toBe(200);
       expect(g.json().grounding).toBe('google');
+      expect(g.json().results[0]).toMatchObject({ status: 'supported', apiError: false, sourcesCount: 1 });
       expect(g.json().results[0].usage).toMatchObject({ googleGroundingCalls: 1, groundingCalls: 1 });
       expect(googleSearchCalls()).toBe(1);
       expect(parallelBodies).toHaveLength(1);
@@ -456,8 +458,14 @@ describe('FAULTLINE_GROUNDING unset: Google grounding everywhere, as before', ()
       expect(res.statusCode).toBe(200);
       const verifications = Object.values(res.json().verifications as Record<string, any>);
       expect(verifications.length).toBeGreaterThan(0);
-      for (const v of verifications) expect(v.provenance).toMatchObject({ provider: 'gemini', retriever: 'gemini-grounding' });
+      for (const v of verifications) {
+        expect(v.status).toBe('supported');
+        expect(v.provenance).toMatchObject({ provider: 'gemini', retriever: 'gemini-grounding' });
+      }
+      // Two claims: one search each. Their judge requests carry no search tool and are not grounded prompts.
       expect(googleSearchCalls()).toBe(2);
+      expect(sdk.prompts.filter((p) => p.includes('Search findings:'))).toHaveLength(2);
+      expect(toolCalls()).toBe(2);
       expect(parallelBodies).toHaveLength(0);
       expect(fetchStub).not.toHaveBeenCalledWith(PARALLEL_URL, expect.anything());
       expect(groundedLedgerRows()).toBe(2);
