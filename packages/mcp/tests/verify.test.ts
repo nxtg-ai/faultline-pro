@@ -256,6 +256,18 @@ describe('grounding — verdicts without evidence must not read as evidence', ()
     expect((await scanWith(over)).grounded).toBe(true);
   });
 
+  it('one failed claim does not hide that the others rest on no search', async () => {
+    const memory = { status: 'supported' as const, explanation: 'known', sources: [] };
+    const run = (c2: Record<string, unknown>) => verifyClaims({ text: 'x', provider: 'openai' }, { scanFn: async () => scanResult({ provider: 'OpenAI', degraded: true, verifications: { c1: { claimId: 'c1', ...memory }, c2: { claimId: 'c2', ...c2 } } as never }) });
+    const partly = await run({ status: 'unverified', explanation: 'failed', sources: [], apiError: true });
+    expect(partly.summary).toMatch(/DEGRADED/);
+    expect(partly.summary).toMatch(/NOT GROUNDED/);
+    const all = await verifyClaims({ text: 'x', provider: 'openai' }, { scanFn: async () => scanResult({ provider: 'OpenAI', degraded: true, verifications: {
+      c1: { claimId: 'c1', status: 'unverified', explanation: 'failed', sources: [], apiError: true }, c2: { claimId: 'c2', status: 'unverified', explanation: 'failed', sources: [], apiError: true } } }) });
+    expect(all.summary).toMatch(/DEGRADED/);
+    expect(all.summary).not.toMatch(/NOT GROUNDED/);
+  });
+
   it('one DOI looked up in a register is no web search', async () => {
     const out = await scanWith({ sources: [{ title: 'S', uri: 'https://doi.org/10.1/x' }], provenance: { provider: 'gemini', model: 'm', verifiedAt: 't', retriever: 'doi-resolver' } });
     expect(out.grounded).toBe(false);

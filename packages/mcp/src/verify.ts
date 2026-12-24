@@ -147,8 +147,8 @@ function buildSummary(o: Omit<VerifyClaimsOutput, 'summary'>, synthetic = false)
     out =
       'SYNTHETIC: the "mock" provider checked nothing, so these verdicts are made up for testing. ' +
       out;
-  } else if (!o.grounded && (o.claims_total === 0 || o.degraded)) {
-    // Nothing to check, or the line above already says what failed.
+  } else if (!o.grounded && o.unchecked_count >= o.claims_total) {
+    // No claim was checked: nothing to warn of, or the line above already says what failed.
   } else if (!o.grounded && isGrounded(o.provider)) {
     out += ' · NOT GROUNDED: no web search ran for these claims, so nothing here rests on evidence. Run it again, or set FAULTLINE_API_KEY.';
   } else if (!o.grounded) {
