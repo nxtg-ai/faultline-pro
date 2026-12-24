@@ -27,13 +27,15 @@ export const CITATION_EXTRACTION_RULE = `CITATIONS RULE: A bibliography or refer
  * The `citation` property for Gemini's responseSchema: structured output drops any
  * property it does not declare. `raw` is written first: with it last, the model ran
  * on inside `year` ("2021IndexError: ...") in 36 of 60 replies and left out the
- * fields after it (the DOI in 27); with it first, in 0 of 60 (2026-12-24, GoPMO
- * 1.18.11.7.169).
+ * fields after it (the DOI in 27); with it first, in 0 of 60. `title` must be given,
+ * null when the reference prints none: left optional, 14 of 60 printed titles were
+ * left out; required, 0 of 90, and none was made up for 50 references without one
+ * (2026-12-24, gemini-3.5-flash-lite, GoPMO 1.18.11.7.169).
  */
 export const GEMINI_CITATION_SCHEMA = {
   type: 'OBJECT',
   properties: {
-    title: { type: 'STRING' },
+    title: { type: 'STRING', nullable: true },
     authors: { type: 'STRING' },
     year: { type: 'STRING' },
     venue: { type: 'STRING' },
@@ -41,6 +43,7 @@ export const GEMINI_CITATION_SCHEMA = {
     raw: { type: 'STRING' },
   },
   propertyOrdering: ['raw', 'title', 'authors', 'year', 'venue', 'doi'],
+  required: ['raw', 'title'],
 } as const;
 
 /** Longest DOI accepted; real DOIs are far shorter. */
@@ -131,56 +134,6 @@ function cleanAuthors(value: unknown): string | undefined {
   return cleanField(value, MAX_FIELD_CHARS);
 }
 
-/** An author written last name first with initials ("Okafor, N."). */
-const LISTED_AUTHOR = /\p{Lu}[\p{L}'\u2019-]+, (?:\p{Lu}\.[ -]?)+/u;
-
-/** The bullet or number a list puts before an entry. */
-const LIST_MARK = /^(?:[-*\u2022]|\[\d{1,3}\]|\d{1,3}[.)])\s+/;
-
-/** One entry of a reference list in the form "Authors (year). Title. Venue ...". `title` only when it is plain where it ends. */
-interface ReferenceEntry { authors: string; year: string; title?: string; raw: string }
-
-/** Short forms whose period does not end a title. */
-const TITLE_ABBREVIATION = /(?:^|[\s(])(?:St|Dr|Mr|Mrs|Ms|Jr|Sr|Capt|Col|Lt|Sgt|Rev|Hon|vs|v|Vol|Inc|Ltd|Co|Corp|Ed|Eds|Prof|Mt|Ft|Gen|Gov|Sen|Rep|etc|al|e\.g|i\.e|\p{L}(?:\.\p{L})+)$/u;
-
-/**
- * The title at the start of `rest` ("The St. Louis fair. Quay Press."), or undefined
- * when where it ends cannot be told: after a short word in capitals ("The state of
- * AI. Quay Press.") or a question mark that a venue or a second half may follow.
- */
-function titleOf(rest: string): string | undefined {
-  const text = rest.replace(/^["\u201c*_]{1,2}/, '');
-  for (const m of text.matchAll(/[.?!](?=["\u201d*_]{0,2}(?:\s|$))/g)) {
-    const head = text.slice(0, m.index);
-    if (head.length > 400) return undefined;
-    if (m[0] === '.') {
-      if (TITLE_ABBREVIATION.test(head) || (/(?:^|\s)No$/.test(head) && /^\.\s\d/.test(text.slice(m.index)))) continue;
-      return head.trim().length < 3 || /(?:^|\s)\p{Lu}{1,4}$/u.test(head) ? undefined : head.replace(/["\u201d*_]+$/, '').trim();
-    }
-    // "How long do ships wait? Port Studies, 4(2), 88-104.": a numbered venue follows, so the title ends here.
-    const after = text.slice(m.index + 1).replace(/^["\u201d*_]{0,2}\s*/, '');
-    if (after === '' || /^[^.?!]{2,120}, ?\d/.test(after)) return head.trim() + m[0];
-    // Two more parts ("Evidence from six trials. Quay Press."): the first of them belongs to the title.
-    if (!/[.?!]\s+\S/.test(after)) return undefined;
-  }
-  return undefined;
-}
-
-/**
- * `line` read as a reference entry, or undefined. "Okafor, N., & Lind, T. (2019).
- * Weather and Waiting at Sea. Harbour Press." A line of the text that only looks
- * like one ("Okafor (2019). The port closed in May.") is not: outside a reference
- * list (`listed`) the authors must be written last name first with initials.
- */
-function referenceEntry(line: string, listed: boolean): ReferenceEntry | undefined {
-  if (line.length > MAX_RAW_CHARS) return undefined;
-  const raw = line.trim().replace(LIST_MARK, '');
-  const m = /^(\p{Lu}[^()]{1,400}?),? \((\d{4}[a-z]?)(?:, [^()]{1,30})?\)[.,:]? (?=\S)/u.exec(raw);
-  if (!m || (!listed && !LISTED_AUTHOR.test(m[1]!))) return undefined;
-  const title = titleOf(raw.slice(m[0].length));
-  return { authors: m[1]!, year: m[2]!, ...(title === undefined ? {} : { title }), raw };
-}
-
 /**
  * The year a `year` field gives: four digits standing alone near its start, with an
  * optional letter ("2021a"), or undefined. What follows them is cut, because a model
@@ -193,49 +146,27 @@ function yearOf(value: unknown): string | undefined {
   return m !== null && m.index <= YEAR_WITHIN_CHARS ? m[0] : undefined;
 }
 
-/** `raw` read as a reference with a title ("Authors (year). Title. Venue."), or undefined. "Okafor (2019) found that ..." is a sentence, not one. */
-function entryOfRaw(raw: string | undefined): ReferenceEntry | undefined {
-  if (raw === undefined || !/\(\d{4}[a-z]?[^()]{0,40}\)[.:]/.test(raw)) return undefined;
-  return referenceEntry(raw, true);
-}
-
-/**
- * The title that stands right after the authors in `raw`, for the styles that put the
- * year later: "Hartwell J, Osei P. Sleep debt and sales. J Appl Focus. 2021", or
- * LeCun, Yann, et al. "Deep Learning." Nature, 2015. Undefined when `raw` does not open
- * with `authors`, gives no year, or goes on as a sentence ("Smith et al. found that").
- */
-function titleAfterAuthors(raw: string | undefined, authors: string | undefined): string | undefined {
-  const names = authors?.replace(/[\s.,;:]+$/, '');
-  if (raw === undefined || !names || !/(?<!\d)\d{4}(?!\d)/.test(raw)) return undefined;
-  const line = raw.replace(LIST_MARK, '');
-  if (!line.startsWith(names)) return undefined;
-  const gap = /^\s*[.,:]?\s*(?:(?<=[.:]\s*)(?=[\p{Lu}\p{N}])|(?=["\u201c]))/u.exec(line.slice(names.length));
-  return gap === null ? undefined : titleOf(line.slice(names.length + gap[0].length));
-}
-
 /**
  * The citation object a model returned, reduced to known string fields of
- * bounded length, or undefined when it names neither a title nor authors and
- * a year (nothing to look up). A DOI that fails normalizeDoi is dropped. A title,
- * authors, year or DOI the model left out is read from `raw`, the reference as
- * written, when it gives one; a `year` that is no year is dropped (yearOf).
+ * bounded length, or undefined when it names neither a title nor authors with a
+ * DOI or a date (nothing to look up). A DOI that fails normalizeDoi is dropped; when
+ * no `doi` is given, one written in `raw` is used. A `year` that is no year ("n.d.",
+ * "in press") is dropped and the reference kept (yearOf).
  */
 export function sanitizeCitation(value: unknown): CitationRef | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const v = value as Record<string, unknown>;
   const raw = cleanField(v.raw, MAX_RAW_CHARS);
-  const written = entryOfRaw(raw);
-  const authors = cleanAuthors(v.authors) ?? cleanField(written?.authors, MAX_FIELD_CHARS);
   const citation: CitationRef = {
-    title: cleanField(v.title, MAX_FIELD_CHARS) ?? cleanField(written?.title ?? titleAfterAuthors(raw, authors), MAX_FIELD_CHARS),
-    authors,
-    year: yearOf(v.year) ?? written?.year,
+    title: cleanField(v.title, MAX_FIELD_CHARS),
+    authors: cleanAuthors(v.authors),
+    year: yearOf(v.year),
     venue: cleanField(v.venue, MAX_FIELD_CHARS),
     doi: normalizeDoi(v.doi) ?? (raw ? findDoiInText(raw) : null) ?? undefined,
     raw,
   };
-  if (!citation.title && !(citation.authors && citation.year)) return undefined;
+  const dated = cleanField(v.year, 1) !== undefined;
+  if (!citation.title && !(citation.authors && (dated || citation.doi))) return undefined;
   for (const key of Object.keys(citation) as Array<keyof CitationRef>) {
     if (citation[key] === undefined) delete citation[key];
   }

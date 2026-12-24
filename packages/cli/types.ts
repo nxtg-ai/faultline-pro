@@ -279,7 +279,9 @@ export interface VerificationResult {
    * (`sourcesAddressClaim: false` in its reply, GoPMO 1.18.11.7.19): for
    * example a claim about the scanned text itself, whose sources are about
    * other things. Such a claim reads `unverified` with NOT_CHECKABLE_EXPLANATION
-   * and no sources, whatever status the judge gave (lib/verdict-guard.ts). It
+   * and no sources, whatever status the judge gave (lib/verdict-guard.ts). A
+   * supported reference with no title and no DOI has it too, with
+   * REFERENCE_UNNAMED_EXPLANATION. It
    * is not a failure and not a verdict: it adds no risk (calculateRisk leaves
    * it out), is never billed, and maps to UNCHECKED / not_verifiable on the
    * guard and MCP surfaces. Absent on every other result, so a claim the
