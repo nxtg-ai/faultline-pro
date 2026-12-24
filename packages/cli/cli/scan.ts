@@ -10,7 +10,7 @@ import { generateComplianceReport, type ComplianceReport } from '../compliance/r
 import { calculateRisk } from '../lib/overall-risk.js';
 import { citationSpans, mergeRepeatedCitations, isCitationClaim, isInsideReferences } from '../lib/citation.js';
 import { groundClaims } from '../lib/claim-grounding.js';
-import { distinct, highest, occurrencesOf, sharedWords } from '../lib/occurrences.js';
+import { distinct, highest, occurrencesOf, Places, sharedWords } from '../lib/occurrences.js';
 import { stripAiMarkup } from '../lib/ai-markup.js';
 import { CUT_MARK, contextFieldsIn, contentTokens, contentWords as contentWordsOnce, contextShapeOf, hasFirstPersonWord, hasReferenceWord, holdsOwnLink, isLeaningFinding, lastStudyNamed, linksOf, leansOnSentenceBefore, namesNothing, needsContext, normaliseForMatch, withoutAddresses, withoutLinks, withoutUrls } from '../lib/claim-context.js';
 import type { LLMProvider } from '../providers/base_provider.js';
@@ -1022,17 +1022,16 @@ function claimsSoFar(sentences: readonly WrittenSentence[], claimForms: readonly
  * referent, say) may relate to no sentence; the result is then empty.
  */
 export function sentenceIndexesOfClaim(sentences: readonly string[], claimText: string): number[] {
-  return [...relatedIn(sentences).places(claimText)];
+  return relatedIn(sentences).places(claimText).map((i) => i);
 }
 
 /** The places of claims in one list of sentences (sentenceIndexesOfClaim), each claim text looked up once. */
 interface Related {
   /** Look these claims up together, which is quicker than one by one. */
   read: (claimTexts: readonly string[]) => void;
-  /** The same list for the same claim text: not to be changed. */
-  places: (claimText: string) => readonly number[];
+  places: (claimText: string) => Places;
   /** As sentenceIndexesOfClaimWithFallback. */
-  placesOrBest: (claimText: string) => readonly number[];
+  placesOrBest: (claimText: string) => Places;
 }
 
 /** Read once per list of sentences: every claim is compared with every sentence. */
@@ -1057,32 +1056,24 @@ function relatedOnce(sentences: readonly string[]): Related {
   const wholes = distinct(forms.map((form) => form.padded));
   const wholesIn = occurrencesOf(wholes.values);
   const negations = Int32Array.from(forms, (form) => form.negations);
-  const seen = new Map<string, readonly number[]>();
-  const byForms = new Map<string, readonly number[]>();
+  const seen = new Map<string, Places>();
+  const byForms = new Map<string, Places>();
   const marks = new Uint8Array(sentences.length);
   const normalsMarked = new Uint8Array(normals.values.length);
-  /** Every list given so far, by a sum over its places: claims that relate to the same sentences share one. */
-  const lists = new Map<number, Array<readonly number[]>>();
-  const listOfMarks = (): readonly number[] => {
-    let length = 0;
-    let sum = 0;
-    for (let i = 0; i < marks.length; i++) if (marks[i] === 1) { length++; sum = (Math.imul(sum, 31) + i) | 0; }
-    const alike = lists.get(sum) ?? [];
-    if (alike.length === 0) lists.set(sum, alike);
-    for (const same of alike) {
-      if (same.length !== length) continue;
-      let n = 0;
-      while (n < length && marks[same[n]!] === 1) n++;
-      if (n === length) return same;
-    }
-    const list = new Array<number>(length);
-    for (let i = 0, n = 0; i < marks.length; i++) if (marks[i] === 1) list[n++] = i;
-    alike.push(list);
-    return list;
+  /** Every one given so far, by how many it holds and the first: claims that relate to the same sentences share one. */
+  const given = new Map<string, Places[]>();
+  const placesMarked = (): Places => {
+    const found = Places.marked(marks);
+    const sign = `${found.length} ${found.first} ${found.sum}`;
+    const alike = given.get(sign);
+    const same = alike?.find((places) => places.equals(found));
+    if (same !== undefined) return same;
+    if (alike) alike.push(found); else given.set(sign, [found]);
+    return found;
   };
 
   /** The places of a claim, given the numbers in `normals` of those that hold its first characters. */
-  const placesOf = (claimText: string, holdingStart: readonly number[]): readonly number[] => {
+  const placesOf = (claimText: string, holdingStart: readonly number[]): Places => {
     const normal = normalizeSentence(claimText);
     const form = coverageForm(claimText);
     // All that decides is in the two forms: claims that differ in anything else have the same places.
@@ -1103,13 +1094,13 @@ function relatedOnce(sentences: readonly string[]): Related {
         // One reading of coverageText, and so one count of negations, may still differ between sentences.
         for (const i of at) if (form.negations <= negations[i]! && normals.values[normals.numberOf[i]!] !== '') marks[i] = 1;
       }
-      list = listOfMarks();
+      list = placesMarked();
       byForms.set(same, list);
     }
     return list;
   };
   const opening = (claimText: string): string => normalizeSentence(claimText).slice(0, 40);
-  const places = (claimText: string): readonly number[] => {
+  const places = (claimText: string): Places => {
     let at = seen.get(claimText);
     if (at === undefined) {
       const start = opening(claimText);
@@ -1119,7 +1110,7 @@ function relatedOnce(sentences: readonly string[]): Related {
     return at;
   };
 
-  const best = new Map<string, readonly number[]>();
+  const best = new Map<string, Places>();
   let fallback: ((claimText: string) => number[]) | undefined;
   return {
     read: (claimTexts) => {
@@ -1137,7 +1128,7 @@ function relatedOnce(sentences: readonly string[]): Related {
       let at = best.get(claimText);
       if (at === undefined) {
         fallback ??= bestSentence(sentences);
-        at = fallback(claimText);
+        at = Places.of(fallback(claimText), sentences.length);
         best.set(claimText, at);
       }
       return at;
@@ -1166,7 +1157,7 @@ export const CONTENT_SHARED_MIN = 3;
  * Used by markFirstPersonSources and markSourceSentences only.
  */
 export function sentenceIndexesOfClaimWithFallback(sentences: readonly string[], claimText: string): number[] {
-  return [...relatedIn(sentences).placesOrBest(claimText)];
+  return relatedIn(sentences).placesOrBest(claimText).map((i) => i);
 }
 
 /** The fallback of sentenceIndexesOfClaimWithFallback, for a claim that no sentence is found for directly. */
@@ -1263,7 +1254,7 @@ const layoutOf = oncePerText((text: string) => {
       if (!paragraphOf.has(claimText)) {
         const at = relatedIn(sentences).places(claimText);
         if (at.length === 0) byWords ??= paragraphByWords(paragraphs.map((paragraph) => paragraph.text));
-        const first = at.length === 0 ? -1 : paragraphOfSentence[at[0]!]!;
+        const first = at.length === 0 ? -1 : paragraphOfSentence[at.first]!;
         paragraphOf.set(claimText, at.length === 0 ? byWords!(claimText) : first === -1 || at.some((i) => paragraphOfSentence[i] !== first) ? undefined : paragraphs[first]!.text);
       }
       return paragraphOf.get(claimText);
@@ -1326,7 +1317,7 @@ function inWritersWords(text: string, claims: Claim[]): Claim[] {
     const form = coverageForm(c.text);
     const at = places.placesOrBest(c.text);
     if (at.length !== 1) return -1;
-    return holdsWholeSentence(form, forms[at[0]!]!) ? -2 - at[0]! : at[0]!;
+    return holdsWholeSentence(form, forms[at.first]!) ? -2 - at.first : at.first;
   });
   const references = citationSpans(text, claims);
   const claimsFrom = sentences.map(() => 0);
@@ -1413,9 +1404,9 @@ function contextCalls(text: string, claims: Claim[], indexes: number[]): Context
   let last = 0;
   // A claim matched to no sentence stands with the claim before it.
   const placed = indexes.map((i) => {
-    const at = relatedIn(sentences).placesOrBest(claims[i]!.text)[0];
-    if (at !== undefined && starts[at]! >= 0) last = starts[at]!;
-    return { i, at: last, end: last + (at === undefined ? 0 : sentences[at]!.length) };
+    const at = relatedIn(sentences).placesOrBest(claims[i]!.text).first;
+    if (at >= 0 && starts[at]! >= 0) last = starts[at]!;
+    return { i, at: last, end: last + (at < 0 ? 0 : sentences[at]!.length) };
   });
   const whole = text.length <= CONTEXT_TEXT_CHARS;
   const groups: Array<typeof placed> = [];
@@ -1471,7 +1462,7 @@ export async function addClaimContext(
   places.read(clean.map((claim) => claim.text));
   const seenFor = new Int32Array(wording.length);
   let search = 0;
-  const saidTwice = oncePer((own: readonly number[]): boolean => {
+  const saidTwice = oncePer((own: Places): boolean => {
     search++;
     return own.some((n) => {
       const before = seenFor[wording[n]!] === search;
@@ -1543,23 +1534,23 @@ function addSentenceBefore(text: string, claims: Claim[]): Claim[] {
   /** The scope found so far for each sentence, in the order of the text, so it carries from one sentence to the next. */
   const scopes = new Array<string | undefined>(sentences.length).fill(undefined);
   const subjects = new Array<string | undefined>(sentences.length).fill(undefined);
-  const scoped = new Set<readonly number[]>();
-  const named = new Set<readonly number[]>();
+  const scoped = new Set<Places>();
+  const named = new Set<Places>();
   const out = [...claims];
-  const order = claims.map((_, i) => i).sort((a, b) => (places[a]![0] ?? -1) - (places[b]![0] ?? -1));
+  const order = claims.map((_, i) => i).sort((a, b) => places[a]!.first - places[b]!.first);
   for (const i of order) {
     const at = places[i]!;
     const claim = claims[i]!;
-    if (open[i] && at.length === 1 && at[0]! > 0) {
-      const before = sentences[at[0]! - 1]!;
+    if (open[i] && at.length === 1 && at.first > 0) {
+      const before = sentences[at.first - 1]!;
       const paragraph = claimParagraph(text, claim.text);
       if (paragraph !== undefined && paragraph === claimParagraph(text, before)) {
         const plain = withoutUrls(before).replace(/\s+/g, ' ').trim();
         if (claim.context?.subject !== undefined) {
-          const survey = lastStudyNamed(plain) ?? scopes[at[0]! - 1];
+          const survey = lastStudyNamed(plain) ?? scopes[at.first - 1];
           if (survey !== undefined) out[i] = { ...claim, context: { ...claim.context, scope: survey } };
         } else {
-          const both = [scopes[at[0]! - 1], subjects[at[0]! - 1], plain].filter((s) => s !== undefined).join('; ');
+          const both = [scopes[at.first - 1], subjects[at.first - 1], plain].filter((s) => s !== undefined).join('; ');
           out[i] = { ...claim, context: { ...claim.context, scope: both.length <= MAX_SCOPE_BEFORE ? both : plain } };
         }
       }
@@ -1568,11 +1559,11 @@ function addSentenceBefore(text: string, claims: Claim[]): Claim[] {
     // Claims that relate to the same sentences share one list of places: the first that gives a scope gives it for all of them.
     if (scope !== undefined && !scoped.has(at)) {
       scoped.add(at);
-      for (const n of at) scopes[n] ??= scope;
+      at.some((n) => { scopes[n] ??= scope; return false; });
     }
     if (subject !== undefined && !named.has(at) && POINTS.test(claim.text)) {
       named.add(at);
-      for (const n of at) subjects[n] ??= subject;
+      at.some((n) => { subjects[n] ??= subject; return false; });
     }
   }
   return out;
@@ -1591,7 +1582,7 @@ export function markOwnLinks(text: string, claims: Claim[]): Claim[] {
   if (!linked.some(Boolean)) return claims;
   const places = relatedIn(sentences.map(withoutLinks));
   places.read(claims.map((claim) => claim.text));
-  const own = oncePer((at: readonly number[]) => at.some((i) => linked[i]));
+  const own = oncePer((at: Places) => at.some((i) => linked[i]!));
   return claims.map((claim) => (own(places.places(claim.text)) ? { ...claim, ownLink: true } : claim));
 }
 
@@ -1612,7 +1603,7 @@ export function markFirstPersonSources(text: string, claims: Claim[]): Claim[] {
   if (!firstPerson.some(Boolean)) return claims;
   const places = relatedIn(sentences);
   places.read(claims.map((claim) => claim.text));
-  const spoken = oncePer((at: readonly number[]) => at.some((i) => firstPerson[i]));
+  const spoken = oncePer((at: Places) => at.some((i) => firstPerson[i]!));
   return claims.map((claim) => (spoken(places.placesOrBest(claim.text)) ? { ...claim, firstPersonSource: true } : claim));
 }
 
@@ -1654,8 +1645,8 @@ async function claimsOfText(input: string, provider: Pick<LLMProvider, 'extractC
 export function publicClaims(claims: Claim[]): Claim[] {
   return claims.map((c) => {
     if (!('sourceSentences' in c)) return c;
-    const { sourceSentences: _s, ...rest } = c;
-    return rest;
+    // Key by key, so that the sentences are not gathered to be left out.
+    return Object.fromEntries(Object.keys(c).filter((key) => key !== 'sourceSentences').map((key) => [key, c[key as keyof Claim]])) as unknown as Claim;
   });
 }
 
@@ -1663,15 +1654,15 @@ export function markSourceSentences(text: string, claims: Claim[]): Claim[] {
   const { sentences } = layoutOf(text);
   const places = relatedIn(sentences);
   places.read(claims.map((claim) => claim.text));
-  // One object for each sentence and one list for each list of places, shared by the claims.
   const probes = sentences.map((sentence, i) => ({
     sentence,
     neighbours: [sentences[i - 1], sentences[i + 1]].filter((x): x is string => typeof x === 'string' && x.trim() !== ''),
   }));
-  const probesOf = oncePer((at: readonly number[]) => at.map((i) => probes[i]!));
   return claims.map((claim) => {
-    const sourceSentences = probesOf(places.placesOrBest(claim.text));
-    return sourceSentences.length === 0 ? claim : { ...claim, sourceSentences };
+    const at = places.placesOrBest(claim.text);
+    if (at.length === 0) return claim;
+    // Gathered when asked for: an estimate holds its claims for a while, and few are ever asked.
+    return { ...claim, get sourceSentences() { return at.map((i) => probes[i]!); } };
   });
 }
 

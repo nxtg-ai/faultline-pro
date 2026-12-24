@@ -133,3 +133,49 @@ export function highest(counts: Int32Array, open?: (i: number) => boolean): { co
   }
   return { count, at, alone };
 }
+
+/** Numbers from 0 up to a fixed size, each once and in order, one bit for each: thousands of them stay small in memory. */
+export class Places {
+  private constructor(private readonly bits: Uint32Array, readonly length: number, /** The lowest, -1 when there is none. */ readonly first: number, /** A sum over them, the same for the same numbers. */ readonly sum: number) {}
+
+  /** The numbers whose mark is 1. */
+  static marked(marks: Uint8Array): Places {
+    const bits = new Uint32Array((marks.length + 31) >> 5);
+    let length = 0;
+    let first = -1;
+    let sum = 0;
+    for (let i = 0; i < marks.length; i++) {
+      if (marks[i] !== 1) continue;
+      sum = (Math.imul(sum, 31) + i) | 0;
+      bits[i >> 5]! |= 1 << (i & 31);
+      if (length++ === 0) first = i;
+    }
+    return new Places(bits, length, first, sum);
+  }
+
+  static of(numbers: readonly number[], size: number): Places {
+    const marks = new Uint8Array(size);
+    for (const n of numbers) marks[n] = 1;
+    return Places.marked(marks);
+  }
+
+  /** True as soon as `test` is true of one of them, in order. */
+  some(test: (n: number) => boolean): boolean {
+    for (let w = 0; w < this.bits.length; w++) {
+      for (let left = this.bits[w]!; left !== 0; left &= left - 1) if (test((w << 5) + 31 - Math.clz32(left & -left))) return true;
+    }
+    return false;
+  }
+
+  /** A list of what `read` makes of each, in order. */
+  map<T>(read: (n: number) => T): T[] {
+    const out = new Array<T>(this.length);
+    let at = 0;
+    this.some((n) => { out[at++] = read(n); return false; });
+    return out;
+  }
+
+  equals(other: Places): boolean {
+    return this.length === other.length && this.first === other.first && this.bits.every((word, w) => word === other.bits[w]);
+  }
+}

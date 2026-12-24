@@ -3,8 +3,8 @@
 import { describe, it, expect } from 'vitest';
 import * as fc from 'fast-check';
 import type { Claim } from '../types';
-import { distinct, highest, occurrencesOf, sharedWords } from '../lib/occurrences';
-import { guaranteeClaimPerSentence, markSourceSentences, sentenceIndexesOfClaim, sentenceIndexesOfClaimWithFallback, splitSentences } from '../cli/scan';
+import { distinct, highest, occurrencesOf, Places, sharedWords } from '../lib/occurrences';
+import { guaranteeClaimPerSentence, markSourceSentences, publicClaims, sentenceIndexesOfClaim, sentenceIndexesOfClaimWithFallback, splitSentences } from '../cli/scan';
 
 const short = fc.string({ unit: fc.constantFrom('a', 'b', ' ', 'é', '\u{1F600}'), maxLength: 8 });
 const claim = (id: string, text: string, type: Claim['type'] = 'fact', importance = 4): Claim => ({ id, text, type, importance });
@@ -43,6 +43,20 @@ describe('distinct, sharedWords and highest', () => {
   });
 });
 
+describe('Places', () => {
+  it('holds the marked numbers in order', () => {
+    fc.assert(fc.property(fc.uniqueArray(fc.nat(99)), (numbers) => {
+      const places = Places.of(numbers, 100);
+      expect(places.map((n) => n)).toEqual(byNumber(numbers));
+      expect(places.length).toBe(numbers.length);
+      expect(places.first).toBe(numbers.length === 0 ? -1 : Math.min(...numbers));
+      expect(places.some((n) => n === 31)).toBe(numbers.includes(31));
+      expect(places.equals(Places.of([...numbers].reverse(), 100))).toBe(true);
+    }));
+    expect(Places.of([1, 40], 100).equals(Places.of([1, 41], 100))).toBe(false);
+  });
+});
+
 describe('claims matched to sentences', () => {
   it('the opening of a claim or of a sentence relates the two, and so does a whole sentence with no more denials', () => {
     const sentences = splitSentences('The harbour moved 5 cranes. It is true. Lind built the gate in 2019 and it stands.');
@@ -78,9 +92,17 @@ describe('claims matched to sentences', () => {
     expect(guaranteeClaimPerSentence(text, parts('opinion'))).toHaveLength(3);
   });
 
-  it('claims with the same words share one list of source sentences', () => {
+  it('a claim gives its source sentences each time it is asked, and a change to them stays with the one who asked', () => {
     const [a, b] = markSourceSentences('It fell in May. It fell in May. Boats left.', [claim('a', 'It fell in May.'), claim('b', 'It fell in May.')]);
-    expect(a!.sourceSentences).toHaveLength(2);
-    expect(b!.sourceSentences).toBe(a!.sourceSentences);
+    const both = [{ sentence: 'It fell in May.', neighbours: ['It fell in May.'] }, { sentence: 'It fell in May.', neighbours: ['It fell in May.', 'Boats left.'] }];
+    a!.sourceSentences!.pop();
+    expect(a!.sourceSentences).toEqual(both);
+    expect({ ...b! }.sourceSentences).toEqual(both);
+    expect(JSON.parse(JSON.stringify(b))).toEqual({ ...claim('b', 'It fell in May.'), sourceSentences: both });
+  });
+
+  it('a claim as callers see it has no source sentences, and its other fields in their order', () => {
+    const [a] = markSourceSentences('It fell in May.', [{ ...claim('a', 'It fell in May.'), ownLink: true }]);
+    expect(JSON.stringify(publicClaims([a!]))).toBe('[{"id":"a","text":"It fell in May.","type":"fact","importance":4,"ownLink":true}]');
   });
 });
