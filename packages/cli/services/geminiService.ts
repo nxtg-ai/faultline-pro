@@ -144,9 +144,9 @@ async function callExtraction(
  * The model a verdict judge call is retried on, once, when Google rate-limits
  * the call on GEMINI_MODEL: FAULTLINE_GEMINI_FALLBACK_MODEL. Null when unset,
  * blank or the same as GEMINI_MODEL; the judge then runs exactly as before,
- * with no second call. Only the judge falls back (verifyClaim, and
- * verifyClaimGrounded when its caller asks). Extraction has its own retry and
- * fallback (callExtraction, GEMINI_EXTRACTION_FALLBACK_MODEL); retrieval and the
+ * with no second call. The judge falls back (verifyClaim, and
+ * verifyClaimGrounded when its caller asks), and so does verifyClaim's own search. Extraction has its own retry and
+ * fallback (callExtraction, GEMINI_EXTRACTION_FALLBACK_MODEL); the separate source search and the
  * critique never fall back (GoPMO 1.18.11.7.127, 1.18.11.1.68).
  */
 export const GEMINI_FALLBACK_MODEL: string | null = (() => {
@@ -337,11 +337,23 @@ function servedModelOf(response: any, asked: string): string {
   return typeof response?.modelVersion === 'string' && response.modelVersion.length > 0 ? response.modelVersion : asked;
 }
 
-/** The pages a grounded reply lists, each once. A chunk without a web uri is not a source the reader can open. */
+/**
+ * The pages a grounded reply lists, each once, those most of its findings rest on
+ * first (groundingSupports), since only the first few are shown. A chunk without a
+ * web uri is not a source the reader can open.
+ */
 function groundedSourcesOf(response: any): Array<{ title: string; uri: string }> {
-  const chunks = response?.candidates?.[0]?.groundingMetadata?.groundingChunks;
+  const metadata = response?.candidates?.[0]?.groundingMetadata;
+  const chunks = metadata?.groundingChunks;
   if (!Array.isArray(chunks)) return [];
+  const uses = chunks.map(() => 0);
+  for (const support of Array.isArray(metadata.groundingSupports) ? metadata.groundingSupports : []) {
+    for (const i of Array.isArray(support?.groundingChunkIndices) ? support.groundingChunkIndices : []) if (uses[i] !== undefined) uses[i]!++;
+  }
   const sources = chunks
+    .map((chunk: any, i: number) => ({ chunk, uses: uses[i]! }))
+    .sort((a, b) => b.uses - a.uses)
+    .map((c) => c.chunk)
     .filter((chunk: any) => typeof chunk?.web?.uri === 'string' && chunk.web.uri.length > 0)
     .map((chunk: any) => ({ title: chunk.web.title || 'Source', uri: chunk.web.uri as string }));
   return sources.filter((v, i, a) => a.findIndex((t) => t.uri === v.uri) === i);
@@ -350,12 +362,16 @@ function groundedSourcesOf(response: any): Array<{ title: string; uri: string }>
 /**
  * The search half of verifyClaim: Google Search through the judge model, asked
  * only to report what it finds. Asked to search and judge in one request, the
- * Gemini 3 models searched for about half of the claims and answered the rest
- * from memory, which gives no source and so no verdict (GoPMO 1.18.11.36).
- * `reply` is the last one; `sources` is empty when neither request searched.
+ * Gemini 3 models often answered from memory, which gives no source and so no
+ * verdict (GoPMO 1.18.11.36). `reply` is the last one; `sources` is empty when a
+ * search ran and found none. A reply Google blocked or stopped, or one that lists
+ * pages and says nothing about them, is no answer: the second wording is tried, and
+ * when no request finished, this throws RetrievalError and the claim is not checked.
  */
 async function searchForClaim(claimText: string, ai: ReturnType<typeof getClient>): Promise<{ reply: any; model: string; fallback: boolean; sources: Array<{ title: string; uri: string }>; truncated: boolean }> {
   let last: { reply: any; model: string; fallback: boolean } = { reply: undefined, model: GEMINI_MODEL, fallback: false };
+  let finished = false;
+  let failure = '';
   for (const ask of SEARCH_REQUESTS) {
     const answered = await callJudge(ai, (model) => ({
       model,
@@ -366,9 +382,16 @@ async function searchForClaim(claimText: string, ai: ReturnType<typeof getClient
     last = { reply, model: servedModelOf(reply, answered.model), fallback: answered.fallback };
     recordGeminiUsage(reply, true, 'grounded-retrieve:gemini', answered.model);
     if (isGeminiTruncated(reply)) return { ...last, sources: [], truncated: true };
+    const blocked = retrievalBlockedReason(reply);
     const sources = groundedSourcesOf(reply);
+    if (blocked || (sources.length > 0 && !reply.text?.trim())) {
+      failure = blocked ?? 'returned pages and no findings';
+      continue;
+    }
     if (sources.length > 0) return { ...last, sources, truncated: false };
+    finished = true;
   }
+  if (!finished) throw new RetrievalError('provider_error', new Error(`Gemini search ${failure}`));
   return { ...last, sources: [], truncated: false };
 }
 
@@ -463,6 +486,7 @@ export const verifyClaim = async (claim: Claim, apiKey: string): Promise<Verific
     });
 
   } catch (error) {
+    if (error instanceof RetrievalError) return { claimId: claim.id, status: 'unverified', explanation: error.message, sources: [], apiError: true, apiErrorReason: error.reason };
     console.error(`Error verifying claim ${claim.id}:`, error);
     return {
       claimId: claim.id,
