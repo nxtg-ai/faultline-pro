@@ -15,16 +15,23 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { Claim, VerificationResult } from '../types';
 
-const sdk = vi.hoisted(() => ({ reply: {} as Record<string, unknown> }));
+const sdk = vi.hoisted(() => ({ reply: {} as Record<string, unknown>, judge: null as Record<string, unknown> | null, kinds: [] as string[] }));
 vi.mock('@google/genai', () => ({
   GoogleGenAI: class {
-    models = { generateContent: async () => ({ usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 }, ...sdk.reply }) };
+    models = {
+      generateContent: async (req: GeminiRequest) => {
+        const kind = requestKind(req);
+        sdk.kinds.push(kind);
+        return { usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 }, ...(kind === 'judge' && sdk.judge ? sdk.judge : sdk.reply) };
+      },
+    };
   },
 }));
 
 const mockFetch = vi.fn();
 vi.stubGlobal('fetch', mockFetch);
 
+import { FINDINGS, requestKind, type GeminiRequest } from './gemini-search-judge';
 import { extractClaims, verifyClaim, retrieveSources, verifyClaimGrounded, generateCritiqueAndPrompt } from '../services/geminiService';
 import { createOpenAIProvider } from '../providers/openai_provider';
 import { createClaudeProvider } from '../providers/claude_provider';
@@ -79,6 +86,8 @@ async function extractionReason(run: () => Promise<unknown>): Promise<string> {
 beforeEach(() => {
   mockFetch.mockReset();
   sdk.reply = {};
+  sdk.judge = null;
+  sdk.kinds = [];
   vi.spyOn(console, 'error').mockImplementation(() => undefined);
   vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 });
@@ -108,13 +117,23 @@ describe('the wire readers', () => {
 });
 
 describe('Gemini (finishReason MAX_TOKENS)', () => {
-  it('grounded verify: unchecked with reason output_truncated, though the text parses', async () => {
+  // A grounded verify is a search, then a judge: either one cut off leaves the claim unchecked.
+  it('grounded verify, the search cut off: unchecked with reason output_truncated, and no judge is asked', async () => {
     sdk.reply = groundedGemini(VERDICT, 'MAX_TOKENS');
     expectTruncated(await verifyClaim(CLAIM, 'k'));
+    expect(sdk.kinds).toEqual(['search']);
   });
 
-  it('grounded verify with STOP is still a verdict', async () => {
-    sdk.reply = groundedGemini(VERDICT, 'STOP');
+  it('grounded verify, the judge cut off: unchecked with reason output_truncated, though the text parses', async () => {
+    sdk.reply = groundedGemini(FINDINGS, 'STOP');
+    sdk.judge = { text: VERDICT, candidates: [{ finishReason: 'MAX_TOKENS' }] };
+    expectTruncated(await verifyClaim(CLAIM, 'k'));
+    expect(sdk.kinds).toEqual(['search', 'judge']);
+  });
+
+  it('grounded verify with STOP on both is still a verdict', async () => {
+    sdk.reply = groundedGemini(FINDINGS, 'STOP');
+    sdk.judge = { text: VERDICT, candidates: [{ finishReason: 'STOP' }] };
     const r = await verifyClaim(CLAIM, 'k');
     expect(r.status).toBe('supported');
     expect(r.apiError).toBeUndefined();

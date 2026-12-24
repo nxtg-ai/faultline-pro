@@ -14,6 +14,7 @@ import {
   resolveTransport,
   runScan,
   isGrounded,
+  searchRan,
   type Transport,
 } from '@nxtg/faultline/cli/transport.js';
 import { toClaimVerdict, toRiskScore, isRealVerdict, type ClaimVerdict } from './verdict.js';
@@ -80,9 +81,9 @@ export interface VerifyClaimsOutput {
   overall_risk: string;
   provider: string;
   /**
-   * True when the provider retrieved live sources during verification. When
-   * false, verdicts reflect the model's own knowledge with no receipts behind
-   * them — usable as a signal, not as evidence.
+   * True when a web search came back for at least one checked claim (a page, or its queries). False when
+   * the provider judged from its own knowledge, and also when a provider that can
+   * search did not: usable as a signal, not as evidence.
    */
   grounded: boolean;
   /** Whether the scan ran on the hosted API or the local engine. */
@@ -146,10 +147,15 @@ function buildSummary(o: Omit<VerifyClaimsOutput, 'summary'>, synthetic = false)
     out =
       'SYNTHETIC: the "mock" provider checked nothing, so these verdicts are made up for testing. ' +
       out;
+  } else if (!o.grounded && (o.unchecked_count >= o.claims_total || o.claims.every((c) => c.verdict === 'UNCHECKED' || c.evidence_urls.length > 0))) {
+    // No claim was checked (the line above says what failed), or every checked one has a page to
+    // open, such as the registry page of a DOI: nothing to warn of.
+  } else if (!o.grounded && isGrounded(o.provider)) {
+    out += ' · NOT GROUNDED: no search came back, and the claims without a page cannot be looked up. Run it again, or set FAULTLINE_API_KEY.';
   } else if (!o.grounded) {
     out +=
       ` · NOT GROUNDED: provider "${o.provider}" judged from model knowledge without retrieving` +
-      ' sources, so these verdicts carry no evidence. Set GEMINI_API_KEY for source-backed verification.';
+      ' sources, so a verdict without a page carries no evidence. Set GEMINI_API_KEY for source-backed verification.';
   } else if (o.unsourced_count > 0) {
     out += ` · ${o.unsourced_count} verdict(s) carry no supporting source URL.`;
   }
@@ -274,7 +280,8 @@ export async function verifyClaims(
     risk_score: realVerdictCount === 0 ? null : toRiskScore(result.overallRisk),
     overall_risk: result.overallRisk,
     provider: result.provider ?? provider ?? 'default',
-    grounded: isGrounded(provider),
+    // What the scan did, not what the provider could do.
+    grounded: provider !== 'mock' && searchRan(result),
     mode: transport.mode,
     unsourced_count: unsourcedCount,
     claims,

@@ -9,6 +9,7 @@
  * SDK mocked.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { requestKind, searchThenJudge } from '../../cli/tests/gemini-search-judge.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -57,17 +58,16 @@ vi.mock('@google/genai', () => ({
   GoogleGenAI: class {
     models = {
       generateContent: async (params: { config?: { tools?: Array<Record<string, unknown>> } }) => {
-        const grounded = (params.config?.tools ?? []).some((t) => 'googleSearch' in t);
-        if (!grounded) {
+        if (requestKind(params) === 'extract') {
           return { text: JSON.stringify(CLAIMS), usageMetadata: { promptTokenCount: 150, candidatesTokenCount: 40 } };
         }
         if (JSON.stringify(params).includes(CLAIMS[1].text)) throw new Error('503 Service Unavailable: the model is overloaded');
-        return {
+        return searchThenJudge({
           text: JSON.stringify({ status: 'supported', explanation: 'Found.' }),
           modelVersion: 'gemini-2.5-flash',
           usageMetadata: { promptTokenCount: 90, candidatesTokenCount: 20 },
           candidates: [{ groundingMetadata: { groundingChunks: [{ web: { title: 'Publisher', uri: 'https://vertexaisearch.cloud.google.com/grounding-api-redirect/x' } }] } }],
-        };
+        })(params);
       },
     };
   },

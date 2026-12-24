@@ -24,8 +24,8 @@ The hosted API ships three governance records as code: a risk register export (`
 | Item | State | How checked |
 |---|---|---|
 | Release stage | **Alpha.** Limits and features may change; no SLA | `GET /health` reports `stage: alpha` |
-| CLI on npm | `@nxtg/faultline` 0.12.4 | `npm view @nxtg/faultline version` |
-| Hosted API | `https://faultline-api.fly.dev`, version 0.12.4 | `curl https://faultline-api.fly.dev/health` |
+| CLI on npm | `@nxtg/faultline` 0.12.5 | `npm view @nxtg/faultline version` |
+| Hosted API | `https://faultline-api.fly.dev`, version 0.12.5 | `curl https://faultline-api.fly.dev/health` |
 | Hosted MCP endpoint | `https://faultline-api.fly.dev/mcp` (streamable HTTP, header `X-API-Key`, tool `verify_claims`); listed in the official MCP Registry as `io.github.nxtg-ai/faultline`. A request without a key gets `401` | `server.json`; live `initialize` 2026-11-20 |
 | Web app | https://faultline.nxtg.ai (separate repo, `faultline-web`, on Vercel) | live pricing page read 2026-11-20 |
 | Plans | Free 5 scans/month (3 without an account). Personal $19/mo, 100 scans. Pro $49/mo, 500 scans. No plan includes an API key today. Enterprise: custom, scan allowance set in the contract | https://faultline.nxtg.ai/pricing |
@@ -133,9 +133,9 @@ Switch providers with `--provider <name>`. No code changes required. With no pro
 
 ## Quick Start (CLI)
 
-**Step 1:** Get a Gemini key: [aistudio.google.com/apikey](https://aistudio.google.com/apikey). Turn on billing for it: Google's web search is not part of the free tier, and without a search no claim gets a verdict.
+**Step 1:** Get a Gemini key: [aistudio.google.com/apikey](https://aistudio.google.com/apikey). Turn on billing for it: without billing no claim is checked, because Google refuses every request with web search (2026-12-24, 61 of 61).
 
-With a Gemini key alone, most claims read `unverified` in 0.12.4: the newer Gemini models often answer without searching, and Faultline gives no verdict without a source. The next release changes how it searches. Two ways give sources today: a hosted key (`FAULTLINE_API_KEY`), or `FAULTLINE_GROUNDING=parallel` with your own `PARALLEL_API_KEY` beside the Gemini key.
+Each claim takes one search request, a second one when the first finds no page, and one judge request: about 0.22 USD for a text with 8 claims at Google's list prices (0.028 USD a claim in a run of 183 checks, 2026-12-24, `gemini-3.5-flash-lite`), nearly all of it web searches past the 5,000 free ones a month.
 
 **Step 2:**
 
@@ -292,7 +292,7 @@ Input: AI-generated text / PDF / image
 
 ```
 packages/
-├── cli/                  # @nxtg/faultline (npm 0.12.4): CLI + scan engine
+├── cli/                  # @nxtg/faultline (npm 0.12.5): CLI + scan engine
 │   ├── cli/              # Commands: scan, guard, report, watch, critique, graph, weakest, compare…
 │   ├── providers/        # Gemini, Claude, OpenAI, Perplexity, Mock adapters
 │   ├── compliance/       # EU AI Act risk categories

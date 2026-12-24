@@ -13,13 +13,14 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { createHash } from 'node:crypto';
 import type { Claim } from '../types';
 
-const sdk = vi.hoisted(() => ({ reply: {} as Record<string, unknown>, prompts: [] as string[] }));
+const sdk = vi.hoisted(() => ({ reply: {} as Record<string, unknown>, prompts: [] as string[], kinds: [] as string[] }));
 vi.mock('@google/genai', () => ({
   GoogleGenAI: class {
     models = {
       generateContent: async (req: { contents: string }) => {
         sdk.prompts.push(req.contents);
-        return { ...sdk.reply, usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 } };
+        sdk.kinds.push(requestKind(req));
+        return { ...await searchThenJudge(sdk.reply)(req), usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 } };
       },
     };
   },
@@ -28,6 +29,7 @@ vi.mock('@google/genai', () => ({
 const mockFetch = vi.fn();
 vi.stubGlobal('fetch', mockFetch);
 
+import { ONE_SOURCE, requestKind, searchThenJudge } from './gemini-search-judge';
 import { verifyClaim, verifyClaimGrounded } from '../services/geminiService';
 import { buildGroundedPrompt } from '../providers/grounded_prompt';
 import { createOpenAIProvider } from '../providers/openai_provider';
@@ -42,9 +44,13 @@ const NO_RESULTS = '{"status":"contradicted","explanation":"No search results we
  * except the two that carry the sources rule (GoPMO 1.18.11.7.19): geminiGrounded (the google arm,
  * was a02663d97aeb677f) and geminiParallel (the parallel arm's judge, not pinned before). Their G0
  * arm run, before and after on the same seeded 200 claims, is owed before this wording ships.
+ * The own-search wording is now three prompts: the search, its second wording, and geminiGrounded,
+ * the judge (was 9688389c9afec158). It was measured on 61 claims on 2026-12-24 (GoPMO 1.18.11.36).
  */
 const FINGERPRINTS = {
-  geminiGrounded: '9688389c9afec158',
+  geminiSearch: 'b82f00adcfecdf5a',
+  geminiSearchAgain: 'cfcd4af13ebb9c55',
+  geminiGrounded: '2a687501058a3837',
   geminiParallel: 'e32c1d64f20a71f8',
   geminiConsensus: 'a32aa1bab5a7acde',
   sharedConsensus: 'b122686a73d834a9',
@@ -55,6 +61,7 @@ const FINGERPRINTS = {
 
 beforeEach(() => {
   sdk.prompts = [];
+  sdk.kinds = [];
   mockFetch.mockReset();
   vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 });
@@ -69,6 +76,8 @@ describe('grounded Gemini backstop', () => {
     expect(r.sources).toEqual([]);
     sdk.reply = { text: NO_RESULTS, candidates: [] };
     expect((await verifyClaim(CLAIM, 'k')).status).toBe('unverified');
+    // Two searches for each claim, and the judge is never asked.
+    expect(sdk.kinds).toEqual(['search', 'search', 'search', 'search']);
   });
 
   it('contradicted with a grounding source stays contradicted', async () => {
@@ -82,12 +91,15 @@ describe('grounded Gemini backstop', () => {
     expect(r.sources).toEqual([{ title: 'Court', uri: 'https://court.example/op' }]);
   });
 
-  it('an unverified reply with no source stays unverified and is not flagged', async () => {
-    sdk.reply = { text: '{"status":"unverified","explanation":"x"}', candidates: [] };
+  // Without a source there is no judge reply at all, so the judge's own "unverified" always sits beside one.
+  it('an unverified judge reply beside a source stays unverified and is not flagged', async () => {
+    sdk.reply = { text: '{"status":"unverified","explanation":"x"}', candidates: ONE_SOURCE };
     const r = await verifyClaim(CLAIM, 'k');
     expect(r.status).toBe('unverified');
     expect(r.explanation).toBe('x');
     expect('noSourceAbstain' in r).toBe(false);
+    expect(r.sources).toEqual([{ title: 'S', uri: 'https://s.example/a' }]);
+    expect(sdk.kinds).toEqual(['search', 'judge']);
   });
 });
 
@@ -116,6 +128,7 @@ describe('grounded Gemini: no definite verdict without a source', () => {
       expect('webSearchQueries' in r).toBe(false);
       expect('searchEntryPoint' in r).toBe(false);
       expect(isBillableVerdict(r)).toBe(false);
+      expect(sdk.kinds).toEqual(['search', 'search']);
     });
 
     it(`${status} with grounding chunks that have no web uri becomes unverified, flagged`, async () => {
@@ -128,6 +141,7 @@ describe('grounded Gemini: no definite verdict without a source', () => {
       expect(r.apiError).toBeUndefined();
       expect('webSearchQueries' in r).toBe(false);
       expect('searchEntryPoint' in r).toBe(false);
+      expect(sdk.kinds).toEqual(['search', 'search']);
     });
 
     it(`${status} with one web source stays ${status}`, async () => {
@@ -155,10 +169,14 @@ describe('verify prompts are the G0-measured wording (47b72f0)', () => {
   const sha = (t: string) => createHash('sha256').update(t).digest('hex').slice(0, 16);
 
   it('no verify prompt carries the reverted rule, and each matches its fingerprint', async () => {
-    sdk.reply = { text: reply, candidates: [] };
+    sdk.reply = { text: reply, candidates: ONE_SOURCE, findings: 'court.example: the complaint cited 32 cases.' };
     await verifyClaim(CLAIM, 'k');
     await verifyClaimGrounded(CLAIM, [], 'k');
     await verifyClaimGrounded(CLAIM, [{ title: 'T', uri: 'https://t.example', snippet: 'An excerpt.' }], 'k', { withExcerpts: true, sourcesRule: true });
+    sdk.reply = { text: reply, candidates: [] };
+    await verifyClaim(CLAIM, 'k');
+    expect(sdk.kinds).toEqual(['search', 'judge', 'judge', 'judge', 'search', 'search']);
+    expect(sdk.prompts[4]).toBe(sdk.prompts[0]);
     const bodies: string[] = [];
     mockFetch.mockImplementation(async (url: string, init: { body: string }) => {
       bodies.push(init.body);
@@ -171,9 +189,11 @@ describe('verify prompts are the G0-measured wording (47b72f0)', () => {
     await createPerplexityProvider('k').verifyClaim(CLAIM);
     const text = (b: string) => { const m = JSON.parse(b).messages[0].content; return typeof m === 'string' ? m : m[0].text; };
     const prompts = {
-      geminiGrounded: sdk.prompts[0],
-      geminiConsensus: sdk.prompts[1],
-      geminiParallel: sdk.prompts[2],
+      geminiSearch: sdk.prompts[0],
+      geminiSearchAgain: sdk.prompts[5],
+      geminiGrounded: sdk.prompts[1],
+      geminiConsensus: sdk.prompts[2],
+      geminiParallel: sdk.prompts[3],
       sharedConsensus: buildGroundedPrompt(CLAIM, []),
       openai: text(bodies[0]),
       claude: text(bodies[1]),

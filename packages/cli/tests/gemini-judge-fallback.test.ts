@@ -4,11 +4,12 @@
 // The SDK is mocked at the module boundary; each model's behaviour is set per test.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { Claim } from '../types.js';
+import { requestKind, searchThenJudge } from './gemini-search-judge.js';
 
 type Behaviour = 'ok' | Error;
 
 const sdk = vi.hoisted(() => ({
-  calls: [] as Array<{ model: string; contents: string }>,
+  calls: [] as Array<{ model: string; contents: string; kind: string }>,
   // Per model: what a call on that model does. A function picks by prompt text.
   byModel: {} as Record<string, unknown>,
 }));
@@ -17,19 +18,19 @@ vi.mock('@google/genai', () => ({
   GoogleGenAI: class {
     models = {
       generateContent: async (req: { model: string; contents: string }) => {
-        sdk.calls.push({ model: req.model, contents: req.contents });
+        sdk.calls.push({ model: req.model, contents: req.contents, kind: requestKind(req) });
         const rule = sdk.byModel[req.model];
         const behaviour = (typeof rule === 'function' ? (rule as (p: string) => unknown)(req.contents) : rule) ?? 'ok';
         if (behaviour instanceof Error) throw behaviour;
         // 'not-addressed': the judge says the sources are not about the claim; 'no-source': no grounding chunk.
-        return {
+        return searchThenJudge({
           text: JSON.stringify({ status: 'supported', sourcesAddressClaim: behaviour !== 'not-addressed', explanation: 'e' }),
           usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 },
           candidates: [{
             finishReason: 'STOP',
             groundingMetadata: { groundingChunks: behaviour === 'no-source' ? [] : [{ web: { title: 't', uri: 'https://example.org/a' } }] },
           }],
-        };
+        })(req);
       },
     };
   },
@@ -221,19 +222,40 @@ describe('a consensus vote (verifyClaimGrounded without the option) is unchanged
 });
 
 describe('Google-grounded judge (verifyClaim): the same fallback', () => {
-  it('a rate-limited call is answered by the fallback; provenance and the usage leg name it', async () => {
+  it('a rate-limited search and judge are answered by the fallback; provenance and both usage legs name it', async () => {
     sdk.byModel[PRIMARY] = rateLimited();
     const { sink, runner, provider } = await load();
     const { result, legs } = await sink.captureUsage(() => provider.verifyClaim(claim('a')));
     expect(result.status).toBe('supported');
     expect(result.provenance?.model).toBe(FALLBACK);
     expect(result.provenance?.judgeFallback).toBe(true);
-    expect(legs.map((l) => [l.model, l.isGrounding])).toEqual([[FALLBACK, true]]);
-    expect(sdk.calls.map((c) => c.model)).toEqual([PRIMARY, FALLBACK]);
+    expect(legs.map((l) => [l.callType, l.model, l.isGrounding])).toEqual([
+      ['grounded-retrieve:gemini', FALLBACK, true], ['grounded-verify:gemini', FALLBACK, false]]);
+    expect(sdk.calls.map((c) => [c.kind, c.model])).toEqual([
+      ['search', PRIMARY], ['search', FALLBACK], ['judge', PRIMARY], ['judge', FALLBACK]]);
     // The runner's binding keeps both the model and the flag.
     const bound = runner.bindEngineProvenance(result, 'gemini', provider, new Date().toISOString());
     expect(bound.provenance?.model).toBe(FALLBACK);
     expect(bound.provenance?.judgeFallback).toBe(true);
+  });
+
+  it('only the judge is rate-limited: the verdict names the fallback, the search leg names the primary', async () => {
+    sdk.byModel[PRIMARY] = (prompt: string) => (prompt.includes('Search findings:') ? rateLimited() : 'ok');
+    const { sink, provider } = await load();
+    const { result, legs } = await sink.captureUsage(() => provider.verifyClaim(claim('a')));
+    expect(result.status).toBe('supported');
+    expect(result.provenance).toMatchObject({ model: FALLBACK, judgeFallback: true });
+    expect(legs.map((l) => [l.callType, l.model])).toEqual([['grounded-retrieve:gemini', PRIMARY], ['grounded-verify:gemini', FALLBACK]]);
+  });
+
+  it('only the search is rate-limited: the verdict names the primary, which judged it', async () => {
+    sdk.byModel[PRIMARY] = (prompt: string) => (prompt.includes('Search findings:') ? 'ok' : rateLimited());
+    const { sink, provider } = await load();
+    const { result, legs } = await sink.captureUsage(() => provider.verifyClaim(claim('a')));
+    expect(result.status).toBe('supported');
+    expect(result.provenance?.model).toBe(PRIMARY);
+    expect(result.provenance && 'judgeFallback' in result.provenance).toBe(false);
+    expect(legs.map((l) => [l.callType, l.model])).toEqual([['grounded-retrieve:gemini', FALLBACK], ['grounded-verify:gemini', PRIMARY]]);
   });
 
   it('a fallback verdict with no openable source abstains and keeps the fallback provenance', async () => {

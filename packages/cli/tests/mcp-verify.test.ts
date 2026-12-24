@@ -228,12 +228,68 @@ describe('grounding — verdicts without evidence must not read as evidence', ()
 
   it('counts real verdicts that carry no source URL', async () => {
     const out = await verifyClaims({ text: 'x', provider: 'gemini' }, { scanFn: async () =>
-      scanResult({ provider: 'Google Gemini' }) },
+      scanResult({ provider: 'Google Gemini', verifications: {
+        c1: { claimId: 'c1', status: 'supported', explanation: 'ok', sources: [{ title: 'S', uri: 'https://s.example' }] },
+        c2: { claimId: 'c2', status: 'contradicted', explanation: 'no', sources: [] },
+      } }) },
     );
-    // Both fixture verdicts are real (VERIFIED, REFUTED) with empty sources.
     expect(out.grounded).toBe(true);
-    expect(out.unsourced_count).toBe(2);
+    expect(out.unsourced_count).toBe(1);
     expect(out.summary).toMatch(/no supporting source URL/);
+  });
+
+  // GoPMO 1.18.11.36: with an own key the newer Gemini models often answered without searching, and the reply still said grounded.
+  const NO_SEARCH = { status: 'unverified' as const, explanation: 'no source', sources: [], noSourceAbstain: true as const, provenance: { provider: 'gemini', model: 'm', verifiedAt: 't', retriever: 'gemini-grounding' } };
+  const scanWith = (over: Record<string, unknown>, provider = 'Google Gemini') => verifyClaims({ text: 'x', provider: provider === 'mock' ? 'mock' : 'gemini' }, { scanFn: async () =>
+    scanResult({ provider, verifications: { c1: { claimId: 'c1', ...NO_SEARCH, ...over }, c2: { claimId: 'c2', ...NO_SEARCH } } as never }) });
+
+  it('Gemini that answered without searching is not grounded, and the summary says so', async () => {
+    const out = await scanWith({});
+    expect(out.grounded).toBe(false);
+    expect(out.summary).toMatch(/NOT GROUNDED: no search came back/);
+    expect(out.summary).not.toMatch(/Set GEMINI_API_KEY/);
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ['a page', { sources: [{ title: 'S', uri: 'https://s.example' }] }],
+    ['that a search ran, when nothing it found could count', { searched: true }],
+    ['the queries of a search, on a reply without that mark', { webSearchQueries: ['harbour office 2019'] }],
+    ['a retriever that always searches', { provenance: { provider: 'gemini', model: 'm', verifiedAt: 't', retriever: 'parallel-search' } }],
+  ])('grounded when one claim names %s', async (_name, over) => {
+    expect((await scanWith(over)).grounded).toBe(true);
+  });
+
+  it.each(['gemini', 'openai'])('%s: a claim its DOI confirmed has a page to open, so nothing is warned of; one without a page still is', async (provider) => {
+    const doi = { status: 'supported' as const, explanation: 'registered', sources: [{ title: 'S', uri: 'https://doi.org/10.1/x' }], provenance: { provider, model: 'm', verifiedAt: 't', retriever: 'doi-resolver' } };
+    const run = (c2: Record<string, unknown>) => verifyClaims({ text: 'x', provider }, { scanFn: async () => scanResult({ provider, verifications: { c1: { claimId: 'c1', ...doi }, c2: { claimId: 'c2', ...c2 } } as never }) });
+    const pages = await run(doi);
+    expect(pages.grounded).toBe(false);
+    expect(pages.summary).not.toMatch(/NOT GROUNDED/);
+    expect((await run({ status: 'unverified', explanation: 'none', sources: [] })).summary).toMatch(/NOT GROUNDED/);
+  });
+
+  it('one failed claim does not hide that the others rest on no search', async () => {
+    const memory = { status: 'supported' as const, explanation: 'known', sources: [] };
+    const run = (c2: Record<string, unknown>) => verifyClaims({ text: 'x', provider: 'openai' }, { scanFn: async () => scanResult({ provider: 'OpenAI', degraded: true, verifications: { c1: { claimId: 'c1', ...memory }, c2: { claimId: 'c2', ...c2 } } as never }) });
+    const partly = await run({ status: 'unverified', explanation: 'failed', sources: [], apiError: true });
+    expect(partly.summary).toMatch(/DEGRADED/);
+    expect(partly.summary).toMatch(/NOT GROUNDED/);
+    const all = await verifyClaims({ text: 'x', provider: 'openai' }, { scanFn: async () => scanResult({ provider: 'OpenAI', degraded: true, verifications: {
+      c1: { claimId: 'c1', status: 'unverified', explanation: 'failed', sources: [], apiError: true }, c2: { claimId: 'c2', status: 'unverified', explanation: 'failed', sources: [], apiError: true } } }) });
+    expect(all.summary).toMatch(/DEGRADED/);
+    expect(all.summary).not.toMatch(/NOT GROUNDED/);
+  });
+
+  it('one DOI looked up in a register is no web search', async () => {
+    const out = await scanWith({ sources: [{ title: 'S', uri: 'https://doi.org/10.1/x' }], provenance: { provider: 'gemini', model: 'm', verifiedAt: 't', retriever: 'doi-resolver' } });
+    expect(out.grounded).toBe(false);
+  });
+
+  it('a scan whose every search failed, and the mock provider, are not grounded', async () => {
+    expect((await verifyClaims({ text: 'x', provider: 'gemini' }, { scanFn: async () => scanResult({ provider: 'Google Gemini', degraded: true, verifications: {
+      c1: { claimId: 'c1', status: 'unverified', explanation: 'failed', sources: [], apiError: true }, c2: { claimId: 'c2', status: 'unverified', explanation: 'failed', sources: [], apiError: true },
+    } }) })).grounded).toBe(false);
+    expect((await scanWith({ sources: [{ title: 'S', uri: 'https://s.example' }] }, 'mock')).grounded).toBe(false);
   });
 
   it('does not count UNCHECKED claims as unsourced verdicts', async () => {

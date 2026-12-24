@@ -19,6 +19,7 @@ vi.mock('@google/genai', () => {
   };
 });
 
+import { ONE_SOURCE, queueVerify } from './gemini-search-judge';
 import { extractClaims, verifyClaim, generateCritiqueAndPrompt } from '../services/geminiService';
 import { createGeminiProvider } from '../providers/gemini_provider';
 import type { Claim, VerificationResult, AnalysisState } from '../types';
@@ -80,17 +81,17 @@ describe('Integration: Full Pipeline (Mocked)', () => {
 
     // Step 3: Verify each claim
     // c1 → supported
-    mockGenerateContent.mockResolvedValueOnce({
+    queueVerify(mockGenerateContent, {
       text: JSON.stringify({ status: 'supported', explanation: 'Confirmed by census data.' }),
       candidates: [{ groundingMetadata: { groundingChunks: [{ web: { title: 'INSEE', uri: 'https://insee.fr' } }] } }],
     });
     // c4 → contradicted
-    mockGenerateContent.mockResolvedValueOnce({
+    queueVerify(mockGenerateContent, {
       text: JSON.stringify({ status: 'contradicted', explanation: 'Actually 330m including antenna.' }),
       candidates: [{ groundingMetadata: { groundingChunks: [{ web: { title: 'Refuting source', uri: 'https://refute.example/a' } }] } }],
     });
     // c5 → supported
-    mockGenerateContent.mockResolvedValueOnce({
+    queueVerify(mockGenerateContent, {
       text: JSON.stringify({ status: 'supported', explanation: 'Confirmed by geography.' }),
       candidates: [{ groundingMetadata: { groundingChunks: [{ web: { title: 'Atlas', uri: 'https://atlas.example/fr' } }] } }],
     });
@@ -122,9 +123,9 @@ describe('Integration: Full Pipeline (Mocked)', () => {
 
     // All supported
     for (const claim of toVerify) {
-      mockGenerateContent.mockResolvedValueOnce({
+      queueVerify(mockGenerateContent, {
         text: JSON.stringify({ status: 'supported', explanation: 'Confirmed.' }),
-        candidates: [{ groundingMetadata: { groundingChunks: [] } }],
+        candidates: ONE_SOURCE,
       });
     }
 
@@ -133,6 +134,7 @@ describe('Integration: Full Pipeline (Mocked)', () => {
       verifications[claim.id] = await verifyClaim(claim, 'test-key');
     }
 
+    expect(Object.values(verifications).map((v) => v.status)).toEqual(['supported', 'supported']);
     expect(calculateRisk(verifications)).toBe('low');
   });
 
@@ -148,7 +150,7 @@ describe('Integration: Full Pipeline (Mocked)', () => {
     const toVerify = filterClaimsForVerification(extracted);
 
     for (const claim of toVerify) {
-      mockGenerateContent.mockResolvedValueOnce({
+      queueVerify(mockGenerateContent, {
         text: JSON.stringify({ status: 'contradicted', explanation: 'Wrong.' }),
         candidates: [{ groundingMetadata: { groundingChunks: [{ web: { title: 'Refuting source', uri: 'https://refute.example/a' } }] } }],
       });
@@ -212,7 +214,7 @@ describe('Integration: Full Pipeline (Mocked)', () => {
     expect(claims).toHaveLength(2);
 
     // Verify through provider
-    mockGenerateContent.mockResolvedValueOnce({
+    queueVerify(mockGenerateContent, {
       text: JSON.stringify({ status: 'supported', explanation: 'OK.' }),
       candidates: [{ groundingMetadata: { groundingChunks: [{ web: { title: 'S', uri: 'https://s.example/a' } }] } }],
     });

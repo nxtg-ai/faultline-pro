@@ -1,7 +1,7 @@
 // Validates: prereg G0 §3 (docs/research/2026-10-02-prereg-verdict-accuracy-g0-v1.md): the `mixed` confound flag
 /**
- * geminiService.verifyClaim falls back to status 'mixed' when the model's reply
- * is not JSON. `parseFallback` marks that case so the accuracy run can split
+ * geminiService.verifyClaim reports a claim as not checked when the judge's
+ * reply is not JSON. `parseFallback` marks that case so the accuracy run can split
  * "inconclusive" from "unparseable". The flag must never change the status, and
  * every other result must keep its previous shape (no parseFallback key at all).
  *
@@ -14,14 +14,16 @@ const sdk = vi.hoisted(() => ({ reply: { text: '' } as { text?: string } | Error
 vi.mock('@google/genai', () => ({
   GoogleGenAI: class {
     models = {
-      generateContent: async () => {
+      generateContent: async (req: GeminiRequest) => {
         if (sdk.reply instanceof Error) throw sdk.reply;
-        return { ...sdk.reply, usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 } };
+        // The search finds a source each time, so the judge is asked and its reply is what is under test.
+        return searchThenJudge({ candidates: ONE_SOURCE, ...sdk.reply, usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 } })(req);
       },
     };
   },
 }));
 
+import { ONE_SOURCE, searchThenJudge, type GeminiRequest } from './gemini-search-judge.js';
 import { verifyClaim } from '../services/geminiService.js';
 import type { Claim } from '../types.js';
 
@@ -78,8 +80,8 @@ describe('geminiService.verifyClaim — unreadable replies', () => {
       const result = await verifyClaim(CLAIM, 'key');
       expect(['supported', 'contradicted']).toContain(result.status);
       expect('parseFallback' in result).toBe(false);
-      // provenance joined the shape on 2026-10-14 (GoPMO 1.18.11.3 P1a); parseFallback stays absent.
-      expect(Object.keys(result).sort()).toEqual(['claimId', 'explanation', 'provenance', 'sources', 'status']);
+      // provenance joined the shape on 2026-10-14 (GoPMO 1.18.11.3 P1a), searched on 2026-12-24 (1.18.11.36); parseFallback stays absent.
+      expect(Object.keys(result).sort()).toEqual(['claimId', 'explanation', 'provenance', 'searched', 'sources', 'status']);
     }
   });
 

@@ -18,12 +18,13 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Claim } from '../types';
 
-const sdk = vi.hoisted(() => ({ requests: [] as Array<Record<string, any>>, text: '' }));
+const sdk = vi.hoisted(() => ({ requests: [] as Array<Record<string, any>>, text: '', candidates: [] as unknown[] }));
 vi.mock('@google/genai', () => ({
   GoogleGenAI: class {
     models = {
       generateContent: async (req: Record<string, any>) => {
         sdk.requests.push(req);
+        if (sdk.candidates.length > 0) return { ...await searchThenJudge({ text: sdk.text, candidates: sdk.candidates })(req), usageMetadata: {} };
         return { text: sdk.text, candidates: [{ finishReason: 'STOP' }], usageMetadata: {} };
       },
     };
@@ -33,6 +34,7 @@ vi.mock('@google/genai', () => ({
 const mockFetch = vi.fn();
 vi.stubGlobal('fetch', mockFetch);
 
+import { ONE_SOURCE, requestKind, searchThenJudge } from './gemini-search-judge';
 import { CALL_CEILINGS } from '../providers/call-ceilings';
 import { extractClaims, verifyClaim, retrieveSources, verifyClaimGrounded, generateCritiqueAndPrompt } from '../services/geminiService';
 import { createOpenAIProvider } from '../providers/openai_provider';
@@ -160,6 +162,7 @@ function expected(c: CeilingCase): Sent {
 
 beforeEach(() => {
   sdk.requests.length = 0;
+  sdk.candidates = [];
   mockFetch.mockReset();
   vi.spyOn(console, 'error').mockImplementation(() => undefined);
   vi.spyOn(console, 'warn').mockImplementation(() => undefined);
@@ -220,6 +223,20 @@ describe('each request carries its row of the table', () => {
     const sent = c.sent();
     expect(sent.maxOutputTokens).toEqual(expect.any(Number));
     expect(sent).toEqual(expected(c));
+  });
+});
+
+describe('a verify with the own Gemini key is two requests, and each carries its own row', () => {
+  it('the search carries the verify row, the judge the verifyGrounded row', async () => {
+    sdk.text = VERDICT;
+    sdk.candidates = ONE_SOURCE;
+    await verifyClaim(CLAIM, 'k');
+    expect(sdk.requests.map((r) => requestKind(r))).toEqual(['search', 'judge']);
+    const { verify, verifyGrounded } = CALL_CEILINGS.gemini;
+    expect(sdk.requests.map((r) => [r.config.maxOutputTokens, r.config.thinkingConfig?.thinkingBudget])).toEqual([
+      [verify.maxOutputTokens, verify.thinkingBudget],
+      [verifyGrounded.maxOutputTokens, verifyGrounded.thinkingBudget],
+    ]);
   });
 });
 

@@ -4,6 +4,7 @@
  * from December 2026 newer keys got a 404 for it and nothing was checked.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { requestKind, searchThenJudge } from './gemini-search-judge.js';
 
 const sdk = vi.hoisted(() => ({ calls: [] as string[], refuse: new Map<string, unknown>() }));
 vi.mock('@google/genai', () => ({
@@ -12,10 +13,12 @@ vi.mock('@google/genai', () => ({
       generateContent: async (req: { model: string; config?: { responseSchema?: { type?: string } } }) => {
         sdk.calls.push(req.model);
         if (sdk.refuse.has(req.model)) throw sdk.refuse.get(req.model);
-        const text = req.config?.responseSchema?.type === 'ARRAY'
-          ? JSON.stringify([{ id: 'c1', text: 'The Eiffel Tower is in Paris.', type: 'fact', importance: 4 }])
-          : JSON.stringify({ status: 'supported', explanation: 'Yes.', sourcesAddressClaim: true });
-        return { text, usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 }, candidates: [{ finishReason: 'STOP', groundingMetadata: { groundingChunks: [{ web: { uri: 'https://example.org/a', title: 'A' } }] } }] };
+        const usageMetadata = { promptTokenCount: 10, candidatesTokenCount: 5 };
+        if (requestKind(req) === 'extract') return { text: JSON.stringify([{ id: 'c1', text: 'The Eiffel Tower is in Paris.', type: 'fact', importance: 4 }]), usageMetadata };
+        return searchThenJudge({
+          text: JSON.stringify({ status: 'supported', explanation: 'Yes.', sourcesAddressClaim: true }), usageMetadata,
+          candidates: [{ finishReason: 'STOP', groundingMetadata: { groundingChunks: [{ web: { uri: 'https://example.org/a', title: 'A' } }] } }],
+        })(req);
       },
     };
   },
@@ -55,11 +58,21 @@ describe('the built-in Gemini model', () => {
       const [claim] = await service.extractClaims('The Eiffel Tower is in Paris.', 'key');
       return [await service.verifyClaim(claim!, 'key'), await service.verifyClaimGrounded(claim!, [{ title: 'A', uri: 'https://example.org/a' }], 'key')];
     });
-    expect(sdk.calls).toEqual(['gemini-3.5-flash-lite', 'gemini-flash-lite-latest', 'gemini-flash-lite-latest', 'gemini-flash-lite-latest']);
+    // Extraction twice (refused, then answered), the search, its judge, the shared-source judge.
+    expect(sdk.calls).toEqual(['gemini-3.5-flash-lite', 'gemini-flash-lite-latest', 'gemini-flash-lite-latest', 'gemini-flash-lite-latest', 'gemini-flash-lite-latest']);
     expect(result.map((v) => [v.status, v.provenance?.model, v.provenance?.judgeFallback])).toEqual([
       ['supported', 'gemini-flash-lite-latest', undefined], ['supported', 'gemini-flash-lite-latest', undefined]]);
-    expect(legs.map((l) => l.model)).toEqual(['gemini-flash-lite-latest', 'gemini-flash-lite-latest', 'gemini-flash-lite-latest']);
+    expect(legs.map((l) => [l.callType, l.model])).toEqual([
+      ['extraction', 'gemini-flash-lite-latest'], ['grounded-retrieve:gemini', 'gemini-flash-lite-latest'],
+      ['grounded-verify:gemini', 'gemini-flash-lite-latest'], ['grounded-verify:gemini', 'gemini-flash-lite-latest']]);
     expect(warn.mock.calls.map((c) => String(c[0]))).toEqual([expect.stringMatching(/no longer offers gemini-3\.5-flash-lite.*Using gemini-flash-lite-latest instead/)]);
+  });
+
+  it('refused as gone: the source search records the model that ran as its cost', async () => {
+    sdk.refuse.set('gemini-3.5-flash-lite', gone());
+    const { service, sink } = await load();
+    const { legs } = await sink.captureUsage(async () => { await service.retrieveSourcesWithStatus('The Eiffel Tower is in Paris.', 'key'); await service.retrieveSources('The Eiffel Tower is in Paris.', 'key').catch(() => []); });
+    expect(legs.map((l) => [l.callType, l.model])).toEqual([['grounded-retrieve:gemini', 'gemini-flash-lite-latest'], ['grounded-retrieve:gemini', 'gemini-flash-lite-latest']]);
   });
 
   it('two calls refused at the same moment both go on, with one line on stderr', async () => {

@@ -12,57 +12,65 @@
  * tests prove that no grounded text reaches the wire (Google grounding terms).
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { requestKind, type GeminiRequest } from '../../cli/tests/gemini-search-judge.js';
 import type { FastifyInstance } from 'fastify';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
-const sdk = vi.hoisted(() => ({ calls: 0, inFlight: 0, maxInFlight: 0 }));
+const sdk = vi.hoisted(() => ({ calls: 0, kinds: [] as string[], inFlight: 0, maxInFlight: 0 }));
 
 const EXPLANATION_SENTINEL = 'GROUNDED-EXPLANATION-SENTINEL';
 const SOURCE_SENTINEL = 'SOURCE-TITLE-SENTINEL';
+const FINDINGS_SENTINEL = 'SEARCH-FINDINGS-SENTINEL';
 
 vi.mock('@google/genai', () => ({
   GoogleGenAI: class {
     models = {
-      generateContent: async (params: { contents: unknown }) => {
+      generateContent: async (params: GeminiRequest) => {
+        const kind = requestKind(params);
         sdk.calls += 1;
+        sdk.kinds.push(kind);
         sdk.inFlight += 1;
         sdk.maxInFlight = Math.max(sdk.maxInFlight, sdk.inFlight);
         await new Promise((resolve) => setTimeout(resolve, 5));
         sdk.inFlight -= 1;
         const prompt = String(params.contents);
         if (prompt.includes('THROW-ME')) throw new Error('503 model overloaded');
-        // 'TOKENS-<in>-<out>' in a claim sets that call's token counts (default 100 in, 20 out).
-        const tokens = /TOKENS-(\d+)-(\d+)/.exec(prompt);
-        const grounded = {
-          usageMetadata: {
-            promptTokenCount: tokens ? Number(tokens[1]) : 100,
-            candidatesTokenCount: tokens ? Number(tokens[2]) : 20,
-          },
-          candidates: [{
-            groundingMetadata: {
-              groundingChunks: [{ web: { title: SOURCE_SENTINEL, uri: 'https://example.com/sentinel' } }],
+        if (kind === 'search') {
+          // 'TOKENS-<in>-<out>' in a claim sets its search's token counts (default 100 in, 20 out).
+          const tokens = /TOKENS-(\d+)-(\d+)/.exec(prompt);
+          return {
+            text: FINDINGS_SENTINEL,
+            usageMetadata: {
+              promptTokenCount: tokens ? Number(tokens[1]) : 100,
+              candidatesTokenCount: tokens ? Number(tokens[2]) : 20,
             },
-          }],
-        };
-        if (prompt.includes('CUT-OFF')) {
+            candidates: [{
+              // The findings look whole, but the provider stopped at the output ceiling.
+              finishReason: prompt.includes('SEARCH-CUT-OFF') ? 'MAX_TOKENS' : 'STOP',
+              groundingMetadata: {
+                groundingChunks: prompt.includes('NO-SOURCE') ? [] : [{ web: { title: SOURCE_SENTINEL, uri: 'https://example.com/sentinel' } }],
+              },
+            }],
+          };
+        }
+        // The judge's own token counts, so a cost that leaves out either request shows.
+        const judged = { usageMetadata: { promptTokenCount: 70, candidatesTokenCount: 10 }, candidates: [{ finishReason: 'STOP' }] };
+        if (prompt.includes('JUDGE-FAILS')) throw new Error('503 model overloaded');
+        if (prompt.includes('JUDGE-CUT-OFF')) {
           // A complete-looking verdict, but the provider stopped at the output ceiling.
-          return { ...grounded, candidates: [{ ...grounded.candidates[0], finishReason: 'MAX_TOKENS' }], text: JSON.stringify({ status: 'supported', explanation: EXPLANATION_SENTINEL }) };
+          return { ...judged, candidates: [{ finishReason: 'MAX_TOKENS' }], text: JSON.stringify({ status: 'supported', explanation: EXPLANATION_SENTINEL }) };
         }
         if (prompt.includes('NOT-JSON')) {
-          return { ...grounded, text: `The evidence is thin. ${EXPLANATION_SENTINEL}` };
-        }
-        if (prompt.includes('NO-SOURCE')) {
-          // A supported verdict whose search returned no source: not a billable verdict.
-          return { ...grounded, candidates: [{ groundingMetadata: { groundingChunks: [] } }], text: JSON.stringify({ status: 'supported', explanation: EXPLANATION_SENTINEL }) };
+          return { ...judged, text: `The evidence is thin. ${EXPLANATION_SENTINEL}` };
         }
         if (prompt.includes('NOT-ADDRESSED')) {
           // The judge says the sources it found are not about the claim (GoPMO 1.18.11.7.19).
-          return { ...grounded, text: JSON.stringify({ status: 'contradicted', sourcesAddressClaim: false, explanation: EXPLANATION_SENTINEL }) };
+          return { ...judged, text: JSON.stringify({ status: 'contradicted', sourcesAddressClaim: false, explanation: EXPLANATION_SENTINEL }) };
         }
         const status = prompt.includes('FALSE-CLAIM') ? 'contradicted' : prompt.includes('NO-VERDICT') ? 'unverified' : 'supported';
-        return { ...grounded, text: JSON.stringify({ status, explanation: EXPLANATION_SENTINEL }) };
+        return { ...judged, text: JSON.stringify({ status, explanation: EXPLANATION_SENTINEL }) };
       },
     };
   },
@@ -95,15 +103,25 @@ let server: FastifyInstance;
 
 type ClaimInput = { id: string; text: string };
 
-/** One mocked grounded Gemini call: 100 in, 20 out, one grounded prompt. */
-const GEMINI_LEG = {
-  provider: 'gemini', model: 'gemini-3.5-flash-lite', callType: 'grounded-verify:gemini',
+/** A claim's mocked search: 100 in, 20 out, one grounded prompt. */
+const SEARCH_LEG = {
+  provider: 'gemini', model: 'gemini-3.5-flash-lite', callType: 'grounded-retrieve:gemini',
   inputTokens: 100, outputTokens: 20, isGrounding: true,
 };
-const GEMINI_USAGE = {
+/** Its judge: 70 in, 10 out, no search tool, so no grounding fee. */
+const JUDGE_LEG = {
+  provider: 'gemini', model: 'gemini-3.5-flash-lite', callType: 'grounded-verify:gemini',
+  inputTokens: 70, outputTokens: 10, isGrounding: false,
+};
+// USD per million tokens 0.30 in and 2.50 out, and 0.014 for the search query.
+const SEARCH_USAGE = {
   inputTokens: 100, outputTokens: 20, groundingCalls: 1, googleGroundingCalls: 1,
-  costUsd: buildManagedCostEvent([GEMINI_LEG], { text: 'unused', provider: 'gemini', claimCount: 1, tier: 'enterprise', latencyMs: 0, claims: { extracted: 1, verified: 1 } }).costUsd,
-  priced: true,
+  costUsd: expect.closeTo((100 * 0.30 + 20 * 2.50) / 1_000_000 + 0.014, 10), priced: true,
+};
+/** One checked claim is both requests: 170 in, 30 out, and still one grounded prompt. */
+const GEMINI_USAGE = {
+  inputTokens: 170, outputTokens: 30, groundingCalls: 1, googleGroundingCalls: 1,
+  costUsd: expect.closeTo((170 * 0.30 + 30 * 2.50) / 1_000_000 + 0.014, 10), priced: true,
 };
 const UNPRICED_USAGE = { inputTokens: 0, outputTokens: 0, groundingCalls: 0, googleGroundingCalls: 0, costUsd: 0, priced: false };
 
@@ -157,6 +175,7 @@ beforeEach(async () => {
   resetRateLimiter();
   getCostStore().reset();
   sdk.calls = 0;
+  sdk.kinds = [];
   sdk.inFlight = 0;
   sdk.maxInFlight = 0;
   server = buildServer();
@@ -239,7 +258,8 @@ describe('POST /admin/verify-claims — body validation', () => {
     expect(res.statusCode).toBe(200);
     expect(res.json().provider).toBe('gemini');
     expect(res.body).not.toContain('caller text');
-    expect(sdk.calls).toBe(1);
+    // One claim is one search and one judge; a consensus run would send more.
+    expect(sdk.kinds).toEqual(['search', 'judge']);
   });
 
   it('accepts a claim of exactly 2,000 chars', async () => {
@@ -278,7 +298,8 @@ describe('POST /admin/verify-claims — verdicts, flags, and nothing grounded on
       { id: '10', status: 'contradicted', apiError: false, parseFallback: false, noSourceAbstain: false, notCheckable: false, apiErrorReason: null, model: 'gemini-3.5-flash-lite', judgeModel: 'gemini-3.5-flash-lite', judgeFallback: false, sourcesCount: 1, usage: GEMINI_USAGE },
       { id: '11', status: 'supported', apiError: false, parseFallback: false, noSourceAbstain: false, notCheckable: false, apiErrorReason: null, model: 'gemini-3.5-flash-lite', judgeModel: 'gemini-3.5-flash-lite', judgeFallback: false, sourcesCount: 1, usage: GEMINI_USAGE },
     ]);
-    expect(sdk.calls).toBe(2);
+    // Two claims, a search and a judge for each.
+    expect([...sdk.kinds].sort()).toEqual(['judge', 'judge', 'search', 'search']);
   });
 
   // Since 2026-10-16 (al:5b18840b0116047a item c) an unreadable reply is no verdict: apiError, never 'mixed'.
@@ -291,11 +312,14 @@ describe('POST /admin/verify-claims — verdicts, flags, and nothing grounded on
     });
   });
 
-  it('labels a reply cut off at the output ceiling output_truncated, never a verdict (GoPMO 1.18.11.7.18)', async () => {
-    const res = await post({ claims: [{ id: '6', text: 'CUT-OFF reply.' }] });
+  it.each([
+    // A cut-off search stops there, so only the search is priced; a cut-off judge has spent both requests.
+    ['search', 'SEARCH-CUT-OFF reply.', SEARCH_USAGE], ['judge', 'JUDGE-CUT-OFF reply.', GEMINI_USAGE],
+  ])('labels a %s reply cut off at the output ceiling output_truncated, never a verdict (GoPMO 1.18.11.7.18)', async (_kind, text, usage) => {
+    const res = await post({ claims: [{ id: '6', text }] });
     expect(res.json().results[0]).toEqual({
       id: '6', status: 'unverified', apiError: true, parseFallback: false, noSourceAbstain: false, notCheckable: false, apiErrorReason: 'output_truncated', model: null, judgeModel: null, judgeFallback: false, sourcesCount: 0,
-      usage: GEMINI_USAGE,
+      usage,
     });
   });
 
@@ -313,6 +337,7 @@ describe('POST /admin/verify-claims — verdicts, flags, and nothing grounded on
     expect(res.statusCode).toBe(200);
     expect(res.body).not.toContain(EXPLANATION_SENTINEL);
     expect(res.body).not.toContain(SOURCE_SENTINEL);
+    expect(res.body).not.toContain(FINDINGS_SENTINEL);
     expect(res.body).not.toContain('example.com');
     const keys = allKeys(res.json());
     expect(keys.size).toBeGreaterThan(0);
@@ -335,7 +360,8 @@ describe('POST /admin/verify-claims — verdicts, flags, and nothing grounded on
   it('keeps at most 4 claims in flight at once', async () => {
     const res = await post({ claims: claims(25) });
     expect(res.statusCode).toBe(200);
-    expect(sdk.calls).toBe(25);
+    // 25 searches and 25 judges; a claim's two requests run one after the other.
+    expect(sdk.calls).toBe(50);
     expect(sdk.maxInFlight).toBe(4);
   });
 
@@ -365,8 +391,10 @@ describe('POST /admin/verify-claims — per-claim usage', () => {
     expect(res.statusCode).toBe(200);
     const usages: Usage[] = res.json().results.map((r: { usage: Usage }) => r.usage);
     expect(usages).toHaveLength(5);
-    expect(usages.map((u) => u.inputTokens)).toEqual([1834, 655, 12077, 0, 401]);
-    expect(usages.map((u) => u.outputTokens)).toEqual([212, 48, 1903, 0, 77]);
+    // Each claim's own search tokens plus its judge's 70 in and 10 out; the failed search spent nothing.
+    expect(usages.map((u) => u.inputTokens)).toEqual([1834 + 70, 655 + 70, 12077 + 70, 0, 401 + 70]);
+    expect(usages.map((u) => u.outputTokens)).toEqual([212 + 10, 48 + 10, 1903 + 10, 0, 77 + 10]);
+    expect(usages.map((u) => u.groundingCalls)).toEqual([1, 1, 1, 0, 1]);
     expect(usages.map((u) => u.priced)).toEqual([true, true, true, false, true]);
     // Each claim differs, so a constant price per claim cannot match the batch below.
     expect(new Set(usages.map((u) => u.costUsd)).size).toBe(5);
@@ -382,6 +410,15 @@ describe('POST /admin/verify-claims — per-claim usage', () => {
     expect(Math.abs(events[0].costUsd - sum)).toBeLessThan(1e-9);
     expect(events[0].inputTokens).toBe(usages.reduce((total, u) => total + u.inputTokens, 0));
     expect(events[0].groundingCalls).toBe(usages.reduce((total, u) => total + u.groundingCalls, 0));
+  });
+
+  it('a judge that fails after its search answered is an API error, and the search is still priced', async () => {
+    const res = await post({ claims: [{ id: '1', text: 'JUDGE-FAILS on this claim.' }] });
+    expect(res.json().results[0]).toMatchObject({ status: 'unverified', apiError: true, sourcesCount: 0, usage: SEARCH_USAGE });
+    expect(res.json().billing).toMatchObject({ billedClaims: 0, unbilledClaims: 1 });
+    const rows = spendRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ costUsd: SEARCH_USAGE.costUsd, verifiedCount: 0 });
   });
 
   it('reports priced:false and costUsd 0 for a failed call and for the mock provider', async () => {
@@ -402,12 +439,25 @@ describe('POST /admin/verify-claims — per-claim usage', () => {
 });
 
 describe('POST /admin/verify-claims — the ledgers a scan writes', () => {
-  it('counts one grounded prompt per answered claim on the daily grounding allowance', async () => {
+  it('counts one grounded prompt per answered claim on the daily grounding allowance: its search, not its judge', async () => {
     expect(getGroundingAllowanceStatus().groundedPrompts).toBe(0);
     const res = await post({ claims: [...claims(3), { id: 'x', text: 'THROW-ME' }] });
     expect(res.statusCode).toBe(200);
     // The failed call returned no response, so it is not a grounded prompt (N-230 rule).
     expect(getGroundingAllowanceStatus().groundedPrompts).toBe(3);
+    expect(sdk.kinds.filter((k) => k === 'judge')).toHaveLength(3);
+  });
+
+  it('a claim whose search finds no source is searched twice, and both searches are counted and priced', async () => {
+    const res = await post({ claims: [{ id: '1', text: 'NO-SOURCE The Eiffel Tower is in Paris.' }] });
+    expect(res.statusCode).toBe(200);
+    expect(sdk.kinds).toEqual(['search', 'search']);
+    // Two searches of 100 in, 20 out and one query each; no judge ran.
+    expect(res.json().results[0].usage).toEqual({
+      inputTokens: 200, outputTokens: 40, groundingCalls: 2, googleGroundingCalls: 2,
+      costUsd: expect.closeTo(2 * ((100 * 0.30 + 20 * 2.50) / 1_000_000 + 0.014), 10), priced: true,
+    });
+    expect(getGroundingAllowanceStatus().groundedPrompts).toBe(2);
   });
 
   it('appends one priced provider-spend row for the batch, priced from the captured legs', async () => {
@@ -417,11 +467,9 @@ describe('POST /admin/verify-claims — the ledgers a scan writes', () => {
 
     const rows = spendRows();
     expect(rows).toHaveLength(1);
-    const leg = {
-      provider: 'gemini', model: 'gemini-3.5-flash-lite', callType: 'grounded-verify:gemini',
-      inputTokens: 100, outputTokens: 20, isGrounding: true,
-    };
-    const expected = buildManagedCostEvent([leg, leg, leg], {
+    // Three claims, each a search and a judge.
+    const claimLegs = [SEARCH_LEG, JUDGE_LEG];
+    const expected = buildManagedCostEvent([...claimLegs, ...claimLegs, ...claimLegs], {
       text: 'unused', provider: 'gemini', claimCount: 3, tier: 'enterprise', latencyMs: 0,
       claims: { extracted: 3, verified: 3 },
     });

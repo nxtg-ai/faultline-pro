@@ -10,6 +10,7 @@
  * Only the Google SDK and a fixture provider are mocked; route and store are real.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { requestKind, searchThenJudge } from '../../cli/tests/gemini-search-judge.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -18,14 +19,13 @@ vi.mock('@google/genai', () => ({
   GoogleGenAI: class {
     models = {
       generateContent: async (params: { config?: { tools?: Array<Record<string, unknown>> } }) => {
-        const grounded = (params.config?.tools ?? []).some((t) => 'googleSearch' in t);
-        if (grounded) {
-          return {
+        if (requestKind(params) !== 'extract') {
+          return searchThenJudge({
             text: '{"status":"supported","explanation":"ok"}',
             modelVersion: 'gemini-2.5-flash',
             usageMetadata: { promptTokenCount: 90, candidatesTokenCount: 20 },
             candidates: [{ groundingMetadata: { groundingChunks: [{ web: { title: 'g', uri: 'https://vertexaisearch.cloud.google.com/grounding-api-redirect/x' } }] } }],
-          };
+          })(params);
         }
         return {
           text: JSON.stringify([{ id: 'c1', text: 'The Eiffel Tower was completed in 1889.', type: 'fact', importance: 5 }]),

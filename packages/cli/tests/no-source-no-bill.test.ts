@@ -12,13 +12,19 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import type { Claim, VerificationResult } from '../types';
 
-const sdk = vi.hoisted(() => ({ reply: {} as Record<string, unknown> }));
+const sdk = vi.hoisted(() => ({ reply: {} as Record<string, unknown>, verify: null as Record<string, unknown> | null }));
 vi.mock('@google/genai', () => ({
   GoogleGenAI: class {
-    models = { generateContent: async () => ({ usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 }, ...sdk.reply }) };
+    models = {
+      generateContent: async (req: GeminiRequest) => ({
+        usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 },
+        ...(sdk.verify ? await searchThenJudge(sdk.verify)(req) : sdk.reply),
+      }),
+    };
   },
 }));
 
+import { searchThenJudge, type GeminiRequest } from './gemini-search-judge';
 import { isBillableVerdict, billableVerdictCount } from '../lib/verdict-guard';
 import { OpenAIWebSearchRetriever } from '../providers/openai_web_search_retriever';
 import { retrieveSources, verifyClaim } from '../services/geminiService';
@@ -249,12 +255,13 @@ describe('fuseVotes: no definite verdict without a source', () => {
 });
 
 describe('default Gemini verify path (consensus off): unchanged', () => {
-  afterEach(() => vi.useRealTimers());
+  afterEach(() => { vi.useRealTimers(); sdk.verify = null; });
 
+  // The search gives the pages, the chip and the queries, the judge the verdict; the result is the same bytes.
   it('a grounded mocked reply gives the same bytes as before this change', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-10-01T12:00:00.000Z'));
-    sdk.reply = {
+    sdk.verify = {
       text: '```json\n{"status":"supported","explanation":"The tower stands in Paris."}\n```',
       modelVersion: 'gemini-test-001',
       candidates: [{
@@ -270,8 +277,10 @@ describe('default Gemini verify path (consensus off): unchanged', () => {
       }],
     };
     const r = await verifyClaim(CLAIM, 'k');
-    // Recorded from the code before this change.
-    expect(JSON.stringify(r)).toBe(RECORDED_VERIFY_BYTES);
+    // Recorded from the code before this change; the mark that a search ran came on 2026-12-24 (GoPMO 1.18.11.36).
+    const { searched, ...recorded } = r;
+    expect(searched).toBe(true);
+    expect(JSON.stringify(recorded)).toBe(RECORDED_VERIFY_BYTES);
   });
 });
 
