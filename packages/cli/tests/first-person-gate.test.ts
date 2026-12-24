@@ -14,6 +14,7 @@ import {
   abstainWithoutSource, billingSummary, firstPersonVerdict, isBillableVerdict, notCheckableVerdict,
 } from '../lib/verdict-guard';
 import { runVerification, type Verifier } from '../cli/verify-runner';
+import { markFirstPersonSources } from '../cli/scan';
 import type { LLMProvider, Retriever } from '../providers/base_provider';
 
 const claim = (text: string, subject?: string): Claim => ({ id: 'c1', text, type: 'fact', importance: 3, ...(subject ? { context: { subject } } : {}) });
@@ -436,5 +437,33 @@ describe('review round 1 (PR #176, fresh codex seat)', () => {
     expect(firstPersonVerdict(claim(FIRST, 'Rose'), kept)).toBe(kept);
     const upper = verdict('supported', [src('Post', ['NORTHWIND LABS said the fleet ran 1,200 jobs.'])]);
     expect(firstPersonVerdict(claim(FIRST, 'Northwind Labs'), upper)).toBe(upper);
+  });
+});
+
+// 2026-12-24, ce's guide text: a false fact in a ", which ..." clause was silenced because the sentence began with "We".
+describe('a clause about something else in a first-person sentence', () => {
+  const S = 'We also moved to Python 3.13, which removed the global interpreter lock by default.';
+  const text = `${S} The database now runs on PostgreSQL 17.`;
+  const mark = (t: string, from = text) => markFirstPersonSources(from, [claim(t)])[0]!.firstPersonSource;
+
+  it('a claim that says only the clause is judged like any other; one that says the first part is not', () => {
+    expect(mark('Python 3.13 removed the global interpreter lock by default.')).toBeUndefined();
+    for (const t of [S, 'We moved to Python 3.13.', 'The team moved to Python 3.13, which removed the global interpreter lock by default.', 'The author moved to Python 3.13.']) expect(mark(t) === true || firstPersonVerdict(claim(t), verdict('supported', [src('Release notes')])).status === 'unverified').toBe(true);
+    // The speaker's own number stays the speaker's, also with a clause behind it.
+    const own = 'I work alongside more than 30 other AI agents, which run on two machines.';
+    expect(mark('The author works alongside more than 30 other AI agents.', own)).toBe(true);
+    expect(mark('More than 30 AI agents work alongside the fleet on two machines.', own)).toBe(true);
+  });
+
+  it('on the whole sentence only "contradicted" stands: a page cannot show that "we" did anything', () => {
+    expect(firstPersonVerdict(claim(S), verdict('contradicted', [src('Release notes')])).status).toBe('contradicted');
+    for (const status of ['supported', 'mixed'] as const) expect(firstPersonVerdict(claim(S), verdict(status, [src('Release notes')])).status).toBe('unverified');
+    for (const t of ['We moved to Python 3.13.', 'We moved the team to Oslo, which we like.', 'We sold 40 ships in 2025, which was a record for our yard.', 'We sold 40 ships, which pleased us.', 'We sold 40 ships in 2025, which broke every sales record.']) expect(firstPersonVerdict(claim(t), verdict('contradicted', [src('Release notes')])).status).toBe('unverified');
+  });
+
+  it('reads a long text with many commas in linear time', () => {
+    const t = Date.now();
+    mark(`We ${'a, '.repeat(400)}which ${'b '.repeat(400)}.`, `We ${'a, '.repeat(5000)}which ${'b '.repeat(5000)}.`);
+    expect(Date.now() - t).toBeLessThan(500);
   });
 });

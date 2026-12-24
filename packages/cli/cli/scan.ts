@@ -11,7 +11,7 @@ import { calculateRisk } from '../lib/overall-risk.js';
 import { citationSpans, mergeRepeatedCitations, isCitationClaim, isInsideReferences } from '../lib/citation.js';
 import { groundClaims } from '../lib/claim-grounding.js';
 import { stripAiMarkup } from '../lib/ai-markup.js';
-import { CUT_MARK, checkContextFields, contentTokens, contentWords as contentWordsOnce, contextShapeOf, hasFirstPersonWord, hasReferenceWord, holdsOwnLink, isLeaningFinding, lastStudyNamed, linksOf, leansOnSentenceBefore, namesNothing, needsContext, normaliseForMatch, withoutAddresses, withoutLinks, withoutUrls } from '../lib/claim-context.js';
+import { CUT_MARK, checkContextFields, contentTokens, contentWords as contentWordsOnce, contextShapeOf, hasFirstPersonWord, hasReferenceWord, saysOnlyTheClause, holdsOwnLink, isLeaningFinding, lastStudyNamed, linksOf, leansOnSentenceBefore, namesNothing, needsContext, normaliseForMatch, withoutAddresses, withoutLinks, withoutUrls } from '../lib/claim-context.js';
 import type { LLMProvider } from '../providers/base_provider.js';
 import { runAllRules, runRules, type Finding } from '../rules/index.js';
 import { ExtractionError, isExtractionError, type ExtractionErrorReason } from '../providers/extraction-error.js';
@@ -1282,7 +1282,8 @@ export function markOwnLinks(text: string, claims: Claim[]): Claim[] {
  * then the content-word fallback). The first-person gate
  * (lib/verdict-guard.ts firstPersonVerdict) reads this mark as well as the claim
  * text, so a model that rewrites "our fleet" as "the fleet", or "I work" as "The
- * author works", does not take the claim out of the gate. A claim matched to no
+ * author works", does not take the claim out of the gate. A claim that says only what the
+ * sentence's ", which ..." clause says of something else gets no mark. A claim matched to no
  * sentence gets no mark. Requests
  * are unchanged; only the verdict after the judge is affected.
  */
@@ -1290,7 +1291,7 @@ export function markFirstPersonSources(text: string, claims: Claim[]): Claim[] {
   const { sentences } = layoutOf(text);
   const firstPerson = sentences.map((s) => hasFirstPersonWord(s));
   if (!firstPerson.some(Boolean)) return claims;
-  return claims.map((claim) => (sentenceIndexesOfClaimWithFallback(sentences, claim.text).some((i) => firstPerson[i]) ? { ...claim, firstPersonSource: true } : claim));
+  return claims.map((claim) => (sentenceIndexesOfClaimWithFallback(sentences, claim.text).some((i) => firstPerson[i] && !saysOnlyTheClause(sentences[i]!, claim.text)) ? { ...claim, firstPersonSource: true } : claim));
 }
 
 /**

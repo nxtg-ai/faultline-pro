@@ -202,6 +202,33 @@ const EVERYONE: readonly RegExp[] = [
   /(?<![\p{L}\p{N}_])(?:we\s+all\s+know|as\s+we\s+know\s+it)(?![\p{L}\p{N}_])/giu,
 ];
 
+/** "We moved to Python 3.13, which removed the lock by default.": what stands before and after the comma. */
+const RELATIVE_CLAUSE = /^([^\n]{1,1000}?),\s+(?:which|who|whose|where)\s+([^\n]{1,1000})$/iu;
+
+/**
+ * The clause of a first-person sentence that speaks of something else: `about` is the last
+ * words before it (the thing it is about is among them), `clause` the clause itself. Undefined
+ * when the sentence has none, its first part is not in the first person, or the clause is, or
+ * those last words hold no name: "We sold 40 ships, which broke every record" is still about us.
+ */
+export function clauseOnOther(sentence: string): { about: string; clause: string } | undefined {
+  const m = RELATIVE_CLAUSE.exec(sentence.trim());
+  if (m === null || !hasFirstPersonWord(m[1]!) || hasFirstPersonWord(m[2]!) || contentWords(m[2]!).size < 2) return undefined;
+  const about = m[1]!.trim().split(/\s+/).slice(-3);
+  if (!about.some((w) => /^["'(\u201c]?\p{Lu}/u.test(w) && !hasFirstPersonWord(w))) return undefined;
+  return { about: about.join(' '), clause: m[2]! };
+}
+
+/** True when a claim says only what the clause of its first-person sentence says ("Python 3.13 removed the lock by default."). */
+export function saysOnlyTheClause(sentence: string, claimText: string): boolean {
+  const other = clauseOnOther(sentence);
+  if (other === undefined || hasFirstPersonWord(claimText) || hasSpeakerReferent(claimText)) return false;
+  const clause = contentWords(other.clause);
+  const about = contentWords(other.about);
+  const claim = [...contentWords(claimText)];
+  return claim.filter((w) => clause.has(w)).length >= 2 && claim.every((w) => clause.has(w) || about.has(w));
+}
+
 /**
  * True when `text` has a first-person word (FIRST_PERSON_WORDS, whole words,
  * any case) outside quotation marks and outside URLs (withoutUrls). Not counted:
