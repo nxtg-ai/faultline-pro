@@ -7,6 +7,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **With your own Gemini key, Faultline now searches first and judges second** (GoPMO 1.18.11.36). One request asked Gemini to search and judge together, and the newer models then answered about half of the claims without searching, which gives no source and so no verdict. Now one request only searches, a second wording is tried once when the first brings no source, and a separate request judges the claim on what was found, with no search tool. On the same 61 claims (2026-12-24, `gemini-3.5-flash-lite`): 4 of 61 checks had a source in 0.12.4, 163 of 183 (three runs) have one now. True claims that name their subject read supported in 86 of 96 checks, before in 2 of 32, and none read contradicted.
+  - **Cost to your key:** about 0.03 USD a claim in that run, before 0.016, nearly all of it Google's price for searches (0.014 USD each after 5,000 free a month).
+  - **Known limit:** a false sentence that does not say what or whom it is about ("Ninety percent said yes.", "It stands 300 metres tall.") can read supported, because the search finds something else it fits. That happened in 6 of the 24 checks of false claims in that run.
+  - The hosted API and `FAULTLINE_GROUNDING=parallel` do not use this path and are unchanged. A key on Google's free tier still gets no search, so its claims read `unverified`.
+
 ## [v0.12.4] — 2026-12-24
 
 A repair release: your own Gemini key works again. The `faultline-mcp` bin starts as before: `npx -y -p @nxtg/faultline faultline-mcp`, with `FAULTLINE_API_KEY` for the hosted API.
