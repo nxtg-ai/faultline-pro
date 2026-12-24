@@ -21,16 +21,18 @@
  */
 import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest';
 
+const VERDICT = '{"status":"supported","explanation":"Holds."}';
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
 // Mock the SDK: generateContent returns usageMetadata AFTER a real macrotask.
 vi.mock('@google/genai', () => ({
   GoogleGenAI: class {
     models = {
-      generateContent: async (_params: unknown) => {
+      generateContent: async (req: GeminiRequest) => {
         await tick(); // real async boundary — ALS store must survive it
+        const claims = '[{"id":"1","text":"The Eiffel Tower was completed in 1889.","type":"fact","importance":3}]';
         return {
-          text: '[{"id":"1","text":"The Eiffel Tower was completed in 1889.","type":"fact","importance":3}]',
+          ...await searchThenJudge({ text: requestKind(req) === 'extract' ? claims : VERDICT, candidates: ONE_SOURCE })(req),
           usageMetadata: { promptTokenCount: 150, candidatesTokenCount: 40, toolUsePromptTokenCount: 30, thoughtsTokenCount: 60 },
         };
       },
@@ -38,6 +40,7 @@ vi.mock('@google/genai', () => ({
   },
 }));
 
+import { ONE_SOURCE, requestKind, searchThenJudge, type GeminiRequest } from './gemini-search-judge.js';
 import { scan } from '../cli/scan.js';
 import { captureUsage } from '../lib/usage-sink.js';
 
@@ -60,8 +63,13 @@ describe('gemini SDK usage propagation (e2e through scan())', () => {
   });
 
   it('GUE-02: thinking and tool-use prompt tokens are counted on every gemini leg, never dropped', async () => {
-    const { legs } = await captureUsage(() => scan(TEXT, 'gemini'));
-    expect(legs.length).toBeGreaterThan(0);
+    const { result, legs } = await captureUsage(() => scan(TEXT, 'gemini'));
+    // The extraction, then a search and a judge for each claim checked.
+    const checked = Object.keys(result.verifications).length;
+    expect(checked).toBeGreaterThan(0);
+    expect(legs.map((l) => l.callType).sort()).toEqual([
+      'extraction', ...Array(checked).fill('grounded-retrieve:gemini'), ...Array(checked).fill('grounded-verify:gemini'),
+    ]);
     for (const l of legs) {
       expect(l.inputTokens).toBe(180);
       expect(l.outputTokens).toBe(100);

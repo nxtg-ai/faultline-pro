@@ -188,7 +188,7 @@ function degradedGateFailure(
 function usage(): string {
   return `Faultline CLI v${VERSION} — We check the receipts on AI output.
 
-Quick start (Gemini key with billing turned on: https://aistudio.google.com/apikey):
+Quick start (Gemini key with billing turned on, without billing no claim is checked: https://aistudio.google.com/apikey):
   export GEMINI_API_KEY="your-key"
   faultline scan --input doc.txt --provider gemini
 
@@ -250,7 +250,7 @@ Config:
 Environment:
   FAULTLINE_API_KEY    Hosted API key — scans run on our servers, no provider key needed
   FAULTLINE_API_URL    Hosted API base URL (default: https://faultline-api.fly.dev)
-  GEMINI_API_KEY       API key for Gemini provider (https://aistudio.google.com/apikey; web search needs billing turned on)
+  GEMINI_API_KEY       API key for Gemini provider (https://aistudio.google.com/apikey; turn billing on: without it no claim is checked)
   ANTHROPIC_API_KEY    API key for Claude provider
   OPENAI_API_KEY       API key for OpenAI provider
   PERPLEXITY_API_KEY   API key for Perplexity provider

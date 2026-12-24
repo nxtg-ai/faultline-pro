@@ -1,6 +1,6 @@
 {
   "name": "@nxtg/faultline-api",
-  "version": "0.12.4",
+  "version": "0.12.6",
   "description": "Faultline Cloud Platform API \u2014 hosted POST /scan endpoint.",
   "private": true,
   "type": "module",

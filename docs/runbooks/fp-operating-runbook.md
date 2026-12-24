@@ -14,6 +14,14 @@ Last verified: 2026-10-02 (v0.11.1 release).
 
 faultline-web calls the engine's `POST /scan/stream` and `POST /critique` with the server key `FAULTLINE_API_KEY` (keyId `admin`) plus `x-user-tier`. The engine trusts `x-user-tier` only from that key.
 
+## The lock on main
+
+- **What it asks.** GitHub merges nothing into `main` unless the job `Typecheck, Test & Build` (`.github/workflows/ci.yml`: type check, the whole test suite, build) is green on that commit. It binds administrators too. The job starts on every PR, documents included, so no PR waits for a check that never comes. Keep it that way: no `paths-ignore` on that workflow.
+- **Read the other checks yourself.** The lock covers that one job. Before a merge read the list of checks that are not green (`gh pr checks <n>`). On a release PR `Deployed == npm-latest == repo` is red until npm has the new version; nothing else may be.
+- **The way out,** for one case only: GitHub or its runners are down and a live fault or a security repair must go out. vectus or emma-soul says yes in one post on `/alignment` that names the commit and the full run that was green on it on our own machine. The lock comes off for that one merge and goes back on at once, and the post says so. Nobody lifts it for their own merge.
+  - Off: `gh api -X DELETE repos/nxtg-ai/faultline-pro/branches/main/protection/enforce_admins`, then merge with `--admin`.
+  - On again: `gh api -X POST repos/nxtg-ai/faultline-pro/branches/main/protection/enforce_admins`, then read it back: `gh api repos/nxtg-ai/faultline-pro/branches/main/protection -q '.enforce_admins.enabled, .required_status_checks.contexts'`.
+
 ## Release (atomic, all steps or no version bump)
 
 npm publishing runs in GitHub Actions with OIDC trusted publishing (npm retired 2FA-token publishing). **Never `npm login` / `npm publish` locally.** `npm whoami` returning E401 on NXTG-AI is normal.
@@ -24,6 +32,8 @@ npm publishing runs in GitHub Actions with OIDC trusted publishing (npm retired 
 4. Run `packages/api` and `packages/cli` vitest; commit `release: vX.Y.Z`; push `main` (the api `package.json` change triggers the Fly deploy).
 5. `git tag -a vX.Y.Z -m vX.Y.Z && git push origin vX.Y.Z`.
 6. `gh release create vX.Y.Z --title vX.Y.Z --notes-file <the CHANGELOG section> --prerelease`. Keep `--prerelease` while the release stage is alpha or beta (release-stage skill §3.7).
+
+**The package's own model names** (GoPMO 1.18.11.35). A user's own key runs the default models built into the package, not the ones our server is set to. When a default changes in `packages/cli/services/geminiService.ts` or in a provider file, change the rows `faultline/npm-default-*` in the fleet's model registry (`~/ASIF/governance/production-models.json`) in the same step: the weekly check of model end dates reads that file. 0.12.3 asked for a retired model for five weeks because no row named it.
 
 **Release stage** (dx3-pm owns the value; registry `~/ASIF/governance/product-maturity-registry.yml`): Faultline is **alpha**. The one constant is `packages/cli/cli/release-stage.ts`; it drives `faultline version` and `GET /health` `stage`. `packages/cli/tests/release-stage.test.ts` fails until README, npm README, llms.txt and the CHANGELOG stage line match it. Never put the stage in the SemVer string. On a promotion: registry first (dx3-pm, founder rules beta and up), then flip the constant, fix what the test names, release.
 7. `gh workflow run publish.yml --ref vX.Y.Z`, then `gh run watch`.
@@ -94,7 +104,7 @@ The production Gemini key is in project Faultline (`gen-lang-client-0856465510`)
 - Funding, drawn in this order: Google Developer Program promotional credits first ($60 applied 2026-10-13, $10 grants expiring 2027-02-23 to 2027-09-23, plus the founder's monthly $10 with "Always use this billing account" set), then prepay ($25 bought 2026-10-12, expires 2027-10-12). Google: "eligible Google Cloud credits are consumed before your Prepay credit balance."
 - Alerts: Cloud Billing budget "Faultline prepay balance (25 USD credit)", Gemini API only, 2026-10-13 to 2027-10-12, net of credits, at 50% and 90% ($12.50 and $22.50 of $25 actual spend; changed from 60% and 88% on 2026-11-01). It mails billing admins and two Monitoring email channels, faultline.pro@nxtg.ai and engage@nxtg.ai. Google records costs within about 24 hours, so an alert can lag spend by up to a day. `scripts/vendor-consent-watch.py` (cron every 15 minutes) labels mail to faultline.pro@ from a google.com sender as GOOGLE BILLING ALERT, mints P0 handoff `hf-fp-google-billing-<uid>`, wakes the fp pane, Telegrams and posts to /alignment.
 - Google-side caps: a $40 per month project spend cap on Faultline (AI Studio, Spend; experimental; raised from $20 on 2026-11-01 because gross Gemini spend runs about $19 to $22 a month) and the $250 billing-account tier cap. The project cap stops spend above $40 in a month whatever the balance.
-- Auto-reload is **on** since 2026-12-07: 100 USD when the balance falls under 10 USD, no monthly limit. It does not cover a declined card. The project Faultline Measurement pays from the same balance, so read the balance before a measured run and stop the runs under 25 USD (a reload of 100 USD on 2026-12-23 was mostly measurement).
+- Auto-reload is **on** since 2026-12-07. It does not cover a declined card. The project Faultline Measurement pays from the same balance, so a measured run starts only after reading the balance, and stops at the floor set for it (ruling Dx3 19f51ea3).
 - **Top-up path** when the alert fires:
   1. Read the balance in AI Studio Billing and the month's spend in AI Studio Spend. Post both.
   2. Buying credit is spend. Standing authorization record: emma-soul al:abdbca7110ce8cc0, amended al:36def3f1b9d8472c, valid to 2027-01-31 and revocable. When the AI Studio balance reads under $10, fp buys $25 of prepay; at most $50 per calendar month; auto-reload stays off. The purchase goes on the company card once the billing account's payment method has been moved to it; until that move is confirmed, buy only if the balance is under $5, once, on the current card, and say so in the ledger row. Anything above the ceiling, or another vendor, goes back to emma-soul; the sending lane never authorizes itself. (The first $25 was emma-soul al:4c0e56abe943a50c.)

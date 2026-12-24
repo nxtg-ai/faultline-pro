@@ -15,16 +15,17 @@ const sdk = vi.hoisted(() => ({ uris: [] as Array<string | undefined> }));
 vi.mock('@google/genai', () => ({
   GoogleGenAI: class {
     models = {
-      generateContent: async () => ({
+      generateContent: async (req: GeminiRequest) => searchThenJudge({
         text: JSON.stringify({ status: 'supported', explanation: 'Checked.' }),
         modelVersion: 'gemini-test',
         usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 },
         candidates: [{ groundingMetadata: { groundingChunks: sdk.uris.map((uri, i) => ({ web: { title: `S${i}`, uri } })) } }],
-      }),
+      })(req),
     };
   },
 }));
 
+import { searchThenJudge, type GeminiRequest } from './gemini-search-judge.js';
 import { runVerification } from '../cli/verify-runner.js';
 import { getProvider } from '../providers/registry.js';
 import {

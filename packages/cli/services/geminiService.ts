@@ -328,8 +328,8 @@ export const extractClaims = async (text: string, apiKey: string, image?: { data
 
 /** How a claim's search is asked for. The second wording runs only when the first came back without a source. */
 const SEARCH_REQUESTS: ReadonlyArray<(claim: string) => string> = [
-  (claim) => `Search the web for evidence relevant to this claim. Return what you found: one line for each source, with its site and the exact figures, dates and names it gives.\n\nClaim: "${claim}"`,
-  (claim) => `Use Google Search now. Search query: ${claim}\n\nReturn what the results say: one line for each source, with its site and the exact figures, dates and names it gives.`,
+  (claim) => `Search the web for evidence relevant to this claim. Return what you found: one line for each source, with its site and what it says about the claim, in a full sentence with its exact figures, dates and names.\n\nClaim: "${claim}"`,
+  (claim) => `Use Google Search now. Search query: ${claim}\n\nReturn what the results say: one line for each source, with its site and what it says about the claim, in a full sentence with its exact figures, dates and names.`,
 ];
 
 /** The model Google says answered, or the one that was asked when the reply does not say. */
@@ -360,15 +360,26 @@ function groundedSourcesOf(response: any): Array<{ title: string; uri: string }>
 }
 
 /**
+ * What a claim says when Google refused its search with a 429. A key on Google's free tier
+ * always gets that for a request with web search (2026-12-24), so "try again shortly" alone
+ * would send such a user round in circles.
+ */
+export const SEARCH_REFUSED_EXPLANATION =
+  "Google refused the web search for this claim, so it was not checked. Web search is not part of Google's free tier: turn on billing for the key. If billing is on, a limit was reached: a limit per minute clears shortly, Google's daily limit on searches at midnight Pacific time.";
+
+/** The search of verifyClaim was refused with a rate or quota limit. */
+class SearchRefusedError extends Error {}
+
+/**
  * The search half of verifyClaim: Google Search through the judge model, asked
  * only to report what it finds. Asked to search and judge in one request, the
- * Gemini 3 models often answered from memory, which gives no source and so no
+ * Gemini 3 models often sent no page back, which gives no source and so no
  * verdict (GoPMO 1.18.11.36). `reply` is the last one; `sources` is empty when a
  * search ran and found none. A reply Google blocked or stopped, or one that lists
  * pages and says nothing about them, is no answer: the second wording is tried, and
  * when no request finished, this throws RetrievalError and the claim is not checked.
  */
-async function searchForClaim(claimText: string, ai: ReturnType<typeof getClient>): Promise<{ reply: any; model: string; fallback: boolean; sources: Array<{ title: string; uri: string }>; truncated: boolean }> {
+async function searchForClaim(claimText: string, ai: ReturnType<typeof getClient>, seen: { searched: boolean }): Promise<{ reply: any; model: string; fallback: boolean; sources: Array<{ title: string; uri: string }>; truncated: boolean }> {
   let last: { reply: any; model: string; fallback: boolean } = { reply: undefined, model: GEMINI_MODEL, fallback: false };
   let finished = false;
   let failure = '';
@@ -377,10 +388,14 @@ async function searchForClaim(claimText: string, ai: ReturnType<typeof getClient
       model,
       contents: ask(claimText),
       config: { ...geminiCeilingConfig('verify'), tools: [{ googleSearch: {} }] },
-    }), true);
+    }), true).catch((error: unknown) => { if (!isRateLimitError(error)) throw error;
+      process.stderr.write(`Google refused the web search of a claim: ${rateLimitQuotaOf(error)}\n`);
+      throw new SearchRefusedError();
+    });
     const reply = answered.response;
     last = { reply, model: servedModelOf(reply, answered.model), fallback: answered.fallback };
     recordGeminiUsage(reply, true, 'grounded-retrieve:gemini', answered.model);
+    if (groundedSourcesOf(reply).length > 0 || searchQueryCount(reply) > 0) seen.searched = true;
     if (isGeminiTruncated(reply)) return { ...last, sources: [], truncated: true };
     const blocked = retrievalBlockedReason(reply);
     const sources = groundedSourcesOf(reply);
@@ -402,11 +417,18 @@ async function searchForClaim(claimText: string, ai: ReturnType<typeof getClient
  * unverified (abstainWithoutSource).
  */
 export const verifyClaim = async (claim: Claim, apiKey: string): Promise<VerificationResult> => {
+  const seen = { searched: false };
+  const result = await searchThenJudge(claim, apiKey, seen);
+  return seen.searched ? { ...result, searched: true } : result;
+};
+
+/** The body of verifyClaim. `seen.searched` turns true once a reply shows that Google searched: a page or a query. */
+const searchThenJudge = async (claim: Claim, apiKey: string, seen: { searched: boolean }): Promise<VerificationResult> => {
   if (!apiKey) throw new Error("API Key required");
 
   try {
     const ai = getClient(apiKey);
-    const search = await searchForClaim(claim.text, ai);
+    const search = await searchForClaim(claim.text, ai, seen);
     // A search cut at its ceiling is not a search that found nothing.
     if (search.truncated) return truncatedVerdict(claim.id);
     const retrievedAt = new Date().toISOString();
@@ -486,6 +508,7 @@ export const verifyClaim = async (claim: Claim, apiKey: string): Promise<Verific
     });
 
   } catch (error) {
+    if (error instanceof SearchRefusedError) return { claimId: claim.id, status: 'unverified', explanation: SEARCH_REFUSED_EXPLANATION, sources: [], apiError: true, apiErrorReason: 'rate_limited' };
     if (error instanceof RetrievalError) return { claimId: claim.id, status: 'unverified', explanation: error.message, sources: [], apiError: true, apiErrorReason: error.reason };
     console.error(`Error verifying claim ${claim.id}:`, error);
     return {

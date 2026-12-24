@@ -26,7 +26,7 @@ vi.mock('@google/genai', () => ({
   },
 }));
 
-import { verifyClaim } from '../services/geminiService.js';
+import { SEARCH_REFUSED_EXPLANATION, verifyClaim } from '../services/geminiService.js';
 import { captureUsage } from '../lib/usage-sink.js';
 import { NO_SOURCE_EXPLANATION, isBillableVerdict } from '../lib/verdict-guard.js';
 
@@ -67,6 +67,15 @@ beforeEach(() => {
 afterEach(() => { vi.restoreAllMocks(); });
 
 describe('the search', () => {
+  // 0.12.5 asked for "the exact figures, dates and names": some replies (3 of 16 for one sentence) were a bare list of them, and nothing for the judge to weigh.
+  it('both wordings ask what each page says about the claim, in a full sentence', async () => {
+    sdk.searches = [search('none', [], 100), search(FOUND, [PAGE], 200)];
+    await run();
+    const asked = requests().filter((r) => requestKind(r) === 'search').map((r) => r.contents);
+    expect(asked).toHaveLength(2);
+    for (const text of asked) expect(text).toMatch(/what it says about the claim, in a full sentence/);
+  });
+
   it('a first search with a source is the only one', async () => {
     sdk.searches = [search(FOUND, [PAGE], 100), search('unused', [PAGE], 200)];
     const { result } = await run();
@@ -155,6 +164,48 @@ describe('a search Google blocked or stopped', () => {
   it('one search that ran and found nothing is a real "no source found"', async () => {
     sdk.searches = [search('from memory', [], 100), search('', [], 200, [], 'SAFETY')];
     expect((await run()).result).toMatchObject({ status: 'unverified', noSourceAbstain: true });
+  });
+});
+
+describe('a search Google refuses with a 429, as it does for every search on a free key', () => {
+  const quota = () => Object.assign(new Error('{"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details.","status":"RESOURCE_EXHAUSTED"}}'), { status: 429 });
+
+  it('not checked, one request, and the text names billing as well as the rate limit', async () => {
+    sdk.searches = [quota()];
+    const { result } = await run();
+    expect(kinds()).toEqual(['search']);
+    expect(result).toMatchObject({ status: 'unverified', apiError: true, apiErrorReason: 'rate_limited', explanation: SEARCH_REFUSED_EXPLANATION, sources: [] });
+    expect(SEARCH_REFUSED_EXPLANATION).toMatch(/not part of Google's free tier: turn on billing/);
+    expect(SEARCH_REFUSED_EXPLANATION).toMatch(/daily limit on searches at midnight Pacific/);
+    expect(isBillableVerdict(result)).toBe(false);
+  });
+
+  it('a refused judge is an ordinary rate limit: the search did run', async () => {
+    sdk.searches = [search(FOUND, [PAGE], 100)];
+    sdk.judge = quota();
+    const { result } = await run();
+    expect(result.explanation).not.toBe(SEARCH_REFUSED_EXPLANATION);
+    expect(result.apiError).toBe(true);
+  });
+});
+
+describe('the mark that a search ran', () => {
+  const OFF_TOPIC = '{"status":"supported","sourcesAddressClaim":false,"explanation":"Another office."}';
+  it.each<[string, () => void]>([
+    ['the findings were about something else', () => { sdk.searches = [search(FOUND, [PAGE], 100, ['q'])]; sdk.judge = judge(OFF_TOPIC); }],
+    ['the search found no page', () => { sdk.searches = [search('', [], 100, ['q']), search('', [], 200, ['q'])]; }],
+    ['the judge failed after it', () => { sdk.searches = [search(FOUND, [PAGE], 100)]; sdk.judge = new Error('503 overloaded'); }],
+    ['all went well', () => { sdk.searches = [search(FOUND, [PAGE], 100)]; }],
+  ])('stays when %s', async (_name, setUp) => {
+    setUp();
+    expect((await run()).result.searched).toBe(true);
+  });
+
+  it('is not there when the model answered from memory, or Google refused the search', async () => {
+    sdk.searches = [search('from memory', [], 100), search('from memory', [], 200)];
+    expect((await run()).result).not.toHaveProperty('searched');
+    sdk.searches = [Object.assign(new Error('{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}'), { status: 429 })];
+    expect((await run()).result).not.toHaveProperty('searched');
   });
 });
 

@@ -15,6 +15,7 @@ vi.mock('@google/genai', () => ({
   },
 }));
 
+import { ONE_SOURCE, queueVerify, requestKind } from '../gemini-search-judge';
 import { createGeminiProvider } from '../../providers/gemini_provider';
 import { mapClaimToRiskCategory } from '../../compliance/eu_ai_act';
 import { generateComplianceReport } from '../../compliance/report_generator';
@@ -29,11 +30,15 @@ function filterClaimsForVerification(claims: Claim[]): Claim[] {
     .slice(0, 8);
 }
 
+const requestKinds = () => mockGenerateContent.mock.calls.map(([req]) => requestKind(req));
+const statuses = (v: Record<string, VerificationResult>) => Object.values(v).map((r) => r.status);
+
 describe('Integration: Full Pipeline — Extract → Score → Map → Report', () => {
   const provider = createGeminiProvider('test-key');
 
   beforeEach(() => {
-    vi.clearAllMocks();
+    // Reset, not clear: a reply one test queued and never used must not answer the next test.
+    mockGenerateContent.mockReset();
   });
 
   it('golden path: 3 claims → extract, verify, risk score, EU mapping, compliance report', async () => {
@@ -53,12 +58,12 @@ describe('Integration: Full Pipeline — Extract → Score → Map → Report', 
     expect(toVerify).toHaveLength(2); // c1 (fact, 5), c2 (fact, 4); c3 is opinion
 
     // c1 → supported
-    mockGenerateContent.mockResolvedValueOnce({
+    queueVerify(mockGenerateContent, {
       text: JSON.stringify({ status: 'supported', explanation: 'Census confirms.' }),
       candidates: [{ groundingMetadata: { groundingChunks: [{ web: { title: 'INSEE', uri: 'https://insee.fr' } }] } }],
     });
     // c2 → contradicted (hiring claim is wrong)
-    mockGenerateContent.mockResolvedValueOnce({
+    queueVerify(mockGenerateContent, {
       text: JSON.stringify({ status: 'contradicted', explanation: 'Audit found bias.' }),
       candidates: [{ groundingMetadata: { groundingChunks: [{ web: { title: 'Refuting source', uri: 'https://refute.example/a' } }] } }],
     });
@@ -70,6 +75,7 @@ describe('Integration: Full Pipeline — Extract → Score → Map → Report', 
 
     expect(verifications['c1'].status).toBe('supported');
     expect(verifications['c2'].status).toBe('contradicted');
+    expect(requestKinds()).toEqual(['extract', 'search', 'judge', 'search', 'judge']);
 
     // --- Step 3: Risk score ---
     const risk = calculateRisk(verifications);
@@ -108,7 +114,7 @@ describe('Integration: Full Pipeline — Extract → Score → Map → Report', 
     expect(toVerify).toHaveLength(3);
 
     for (const claim of toVerify) {
-      mockGenerateContent.mockResolvedValueOnce({
+      queueVerify(mockGenerateContent, {
         text: JSON.stringify({ status: 'supported', explanation: 'Confirmed.' }),
         // A cited source keeps the verdict supported; with none it would read unverified.
         candidates: [{ groundingMetadata: { groundingChunks: [{ web: { uri: 'https://example.org/science', title: 'example.org' } }] } }],
@@ -120,6 +126,7 @@ describe('Integration: Full Pipeline — Extract → Score → Map → Report', 
       verifications[claim.id] = await provider.verifyClaim(claim);
     }
 
+    expect(statuses(verifications)).toEqual(['supported', 'supported', 'supported']);
     const risk = calculateRisk(verifications);
     expect(risk).toBe('low');
 
@@ -141,7 +148,7 @@ describe('Integration: Full Pipeline — Extract → Score → Map → Report', 
     const toVerify = filterClaimsForVerification(claims);
 
     for (const claim of toVerify) {
-      mockGenerateContent.mockResolvedValueOnce({
+      queueVerify(mockGenerateContent, {
         text: JSON.stringify({ status: 'contradicted', explanation: 'Completely wrong.' }),
         candidates: [{ groundingMetadata: { groundingChunks: [{ web: { title: 'Refuting source', uri: 'https://refute.example/a' } }] } }],
       });
@@ -152,6 +159,7 @@ describe('Integration: Full Pipeline — Extract → Score → Map → Report', 
       verifications[claim.id] = await provider.verifyClaim(claim);
     }
 
+    expect(statuses(verifications)).toEqual(['contradicted', 'contradicted', 'contradicted']);
     const risk = calculateRisk(verifications);
     expect(risk).toBe('critical');
 
@@ -170,9 +178,9 @@ describe('Integration: Full Pipeline — Extract → Score → Map → Report', 
     const claims = await provider.extractClaims('Text about social scoring');
     const toVerify = filterClaimsForVerification(claims);
 
-    mockGenerateContent.mockResolvedValueOnce({
+    queueVerify(mockGenerateContent, {
       text: JSON.stringify({ status: 'supported', explanation: 'System does rank citizens.' }),
-      candidates: [{ groundingMetadata: { groundingChunks: [] } }],
+      candidates: ONE_SOURCE,
     });
 
     const verifications: Record<string, VerificationResult> = {};
@@ -180,6 +188,7 @@ describe('Integration: Full Pipeline — Extract → Score → Map → Report', 
       verifications[claim.id] = await provider.verifyClaim(claim);
     }
 
+    expect(statuses(verifications)).toEqual(['supported']);
     const risk = calculateRisk(verifications);
     const report = generateComplianceReport(toVerify, verifications, risk);
 
@@ -218,19 +227,19 @@ describe('Integration: Full Pipeline — Extract → Score → Map → Report', 
     const toVerify = filterClaimsForVerification(claims);
 
     // c1 → supported (but high-risk domain: education)
-    mockGenerateContent.mockResolvedValueOnce({
+    queueVerify(mockGenerateContent, {
       text: JSON.stringify({ status: 'supported', explanation: 'System does this.' }),
-      candidates: [{ groundingMetadata: { groundingChunks: [] } }],
+      candidates: ONE_SOURCE,
     });
     // c2 → contradicted (generic)
-    mockGenerateContent.mockResolvedValueOnce({
+    queueVerify(mockGenerateContent, {
       text: JSON.stringify({ status: 'contradicted', explanation: 'Population is 2.1M.' }),
       candidates: [{ groundingMetadata: { groundingChunks: [{ web: { title: 'Refuting source', uri: 'https://refute.example/a' } }] } }],
     });
     // c3 → supported (generic)
-    mockGenerateContent.mockResolvedValueOnce({
+    queueVerify(mockGenerateContent, {
       text: JSON.stringify({ status: 'supported', explanation: 'Confirmed.' }),
-      candidates: [{ groundingMetadata: { groundingChunks: [] } }],
+      candidates: ONE_SOURCE,
     });
 
     const verifications: Record<string, VerificationResult> = {};
@@ -238,6 +247,7 @@ describe('Integration: Full Pipeline — Extract → Score → Map → Report', 
       verifications[claim.id] = await provider.verifyClaim(claim);
     }
 
+    expect(statuses(verifications)).toEqual(['supported', 'contradicted', 'supported']);
     const risk = calculateRisk(verifications);
     expect(risk).toBe('high');
 

@@ -32,3 +32,13 @@ export function searchThenJudge(reply: { text?: string; candidates?: unknown[]; 
     ? { ...both, text: findings, candidates }
     : { ...both, text, candidates: [{ finishReason: 'STOP' }] });
 }
+
+/** Queues on a mocked generateContent the two replies one verify takes when its first search finds a page: the search, then the judge. */
+export function queueVerify(
+  mock: { mockImplementationOnce(answer: ReturnType<typeof searchThenJudge>): unknown },
+  reply: Parameters<typeof searchThenJudge>[0],
+): void {
+  const answer = searchThenJudge(reply);
+  mock.mockImplementationOnce(answer);
+  mock.mockImplementationOnce(answer);
+}
