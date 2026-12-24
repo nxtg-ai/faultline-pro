@@ -8,6 +8,7 @@
  * set in vi.hoisted, before any import.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { requestKind, searchThenJudge } from '../../cli/tests/gemini-search-judge.js';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -31,14 +32,13 @@ vi.mock('@google/genai', () => ({
         // Every primary call is rate-limited; the fallback answers unless told to fail too.
         if (params.model === 'gemini-3.1-pro-preview') throw rateLimited();
         if (sdk.fallbackFails) throw rateLimited();
-        const grounded = (params.config?.tools ?? []).some((t: Record<string, unknown>) => 'googleSearch' in t);
-        if (grounded) {
-          return {
+        if (requestKind(params) === 'search' || String(params.contents).includes('Search findings:')) {
+          return searchThenJudge({
             text: '{"status":"supported","sourcesAddressClaim":true,"explanation":"Google grounded."}',
             modelVersion: params.model,
             usageMetadata: { promptTokenCount: 90, candidatesTokenCount: 20 },
             candidates: [{ finishReason: 'STOP', groundingMetadata: { groundingChunks: [{ web: { title: 'G', uri: 'https://google-grounded.example/page' } }] } }],
-          };
+          })(params);
         }
         return {
           text: '{"status":"supported","sourcesAddressClaim":true,"explanation":"Judged against the supplied excerpts."}',
@@ -171,7 +171,12 @@ describe('POST /admin/verify-claims: judgeModel names the model that judged', ()
       const res = await verify(server, { claims: CLAIMS.slice(0, 1), grounding: 'google' });
       expect(res.statusCode).toBe(200);
       expect(res.json().results[0]).toMatchObject({ status: 'supported', apiError: false, judgeModel: FALLBACK, judgeFallback: true, model: FALLBACK });
-      expect(sdk.models).toEqual([PRIMARY, FALLBACK]);
+      // The search, then the judge: each is tried on the primary first and answered by the fallback.
+      expect(sdk.models).toEqual([PRIMARY, FALLBACK, PRIMARY, FALLBACK]);
+      // Both answers cost the fallback model's rates, plus one search query.
+      const rate = CONSENSUS_MODEL_RATES[FALLBACK];
+      expect(res.json().results[0].usage.costUsd).toBeCloseTo(
+        2 * (90 * rate.inputPerM + 20 * rate.outputPerM) / 1_000_000 + rate.groundingPerQuery!, 10);
     });
   }, 30_000);
 

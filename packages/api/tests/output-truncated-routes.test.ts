@@ -12,12 +12,13 @@
  */
 // Validates: N-234 (billable unit and cost ceilings, GoPMO 1.18.11.7.18)
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { requestKind, searchThenJudge } from '../../cli/tests/gemini-search-judge.js';
 import type { FastifyInstance } from 'fastify';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
-const sdk = vi.hoisted(() => ({ extractCut: false, groundedCalls: 0, configs: [] as Array<Record<string, unknown>> }));
+const sdk = vi.hoisted(() => ({ extractCut: false, cut: 'search' as 'search' | 'judge', groundedCalls: 0, configs: [] as Array<Record<string, unknown>> }));
 const CLAIMS = [
   { id: 'c1', text: 'The Eiffel Tower is in Paris.', type: 'fact', importance: 4 },
   { id: 'c2', text: 'It opened in 1889.', type: 'fact', importance: 3 },
@@ -29,20 +30,24 @@ vi.mock('@google/genai', () => ({
       generateContent: async (req: { contents: unknown; config?: { tools?: unknown[] } & Record<string, unknown> }) => {
         sdk.configs.push(req.config ?? {});
         const usageMetadata = { promptTokenCount: 50, candidatesTokenCount: 20, thoughtsTokenCount: 30 };
-        if (!(req.config?.tools ?? []).length) {
+        if (requestKind(req) === 'extract') {
           // Extraction: a cut-off reply still holds a parseable claim array.
           return { text: JSON.stringify(CLAIMS), usageMetadata, candidates: [{ finishReason: sdk.extractCut ? 'MAX_TOKENS' : 'STOP' }] };
         }
-        sdk.groundedCalls += 1;
-        const cut = String(req.contents).includes('Claim: "The Eiffel');
-        return {
+        const kind = requestKind(req);
+        if (kind === 'search') sdk.groundedCalls += 1;
+        // The claim about the Eiffel Tower has its search, or its judge, stopped at the ceiling. What
+        // arrived still reads as a whole answer: findings with a source, or a verdict.
+        const cut = kind === sdk.cut && String(req.contents).includes('Eiffel');
+        const reply = await searchThenJudge({
           text: '{"status":"supported","explanation":"Matches the record."}',
           usageMetadata,
           candidates: [{
-            finishReason: cut ? 'MAX_TOKENS' : 'STOP',
+            finishReason: 'STOP',
             groundingMetadata: { groundingChunks: [{ web: { title: 'Source', uri: 'https://publisher.example/a' } }] },
           }],
-        };
+        })(req);
+        return cut ? { ...reply, candidates: reply.candidates.map((c) => ({ ...(c as object), finishReason: 'MAX_TOKENS' })) } : reply;
       },
     };
   },
@@ -76,6 +81,7 @@ beforeEach(async () => {
   for (const k of ['FAULTLINE_PROVIDER_SPEND_CAP', 'FAULTLINE_CONSENSUS', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'PERPLEXITY_API_KEY']) delete process.env[k];
   process.env.GEMINI_API_KEY = 'fixture-key';
   sdk.extractCut = false;
+  sdk.cut = 'search';
   sdk.groundedCalls = 0;
   sdk.configs.length = 0;
   resetKeyStore(); resetRateLimiter(); resetUsageMeter(); resetCostStore();
@@ -105,7 +111,8 @@ const scan = (provider = 'gemini') => server.inject({
 });
 
 describe('POST /scan with a reply cut off at its output ceiling', () => {
-  it('reports the claim unchecked with reason output_truncated, never a verdict, and the scan degraded', async () => {
+  it.each(['search', 'judge'] as const)('a cut-off %s: reports the claim unchecked with reason output_truncated, never a verdict, and the scan degraded', async (cut) => {
+    sdk.cut = cut;
     const res = await scan();
     expect(res.statusCode).toBe(200);
     const body = res.json();
@@ -125,11 +132,13 @@ describe('POST /scan with a reply cut off at its output ceiling', () => {
     }
   });
 
-  it('counts only the whole verdict as verified in the cost log, and does not cache the scan', async () => {
+  it.each(['search', 'judge'] as const)('a cut-off %s: counts only the whole verdict as verified in the cost log, and does not cache the scan', async (cut) => {
+    sdk.cut = cut;
     await scan();
     const events = getCostStore().getManagedEvents();
     expect(events).toHaveLength(1);
     expect(events[0]).toMatchObject({ claimsExtracted: 2, claimsVerified: 1 });
+    // One search per claim: a cut-off reply is not asked for again.
     expect(sdk.groundedCalls).toBe(2);
     await scan();
     expect(sdk.groundedCalls).toBe(4);

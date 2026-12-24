@@ -17,11 +17,11 @@ vi.mock('@google/genai', () => ({
         sdk.configs.push(params.config);
         const prompt = String(params.contents ?? '');
         sdk.prompts.push(prompt);
-        if ((params.config?.tools ?? []).some((t: Record<string, unknown>) => 'googleSearch' in t)) {
-          return {
+        if (requestKind(params) === 'search' || prompt.includes('Search findings:')) {
+          return searchThenJudge({
             text: '{"status":"supported","explanation":"g"}', modelVersion: 'gemini-2.5-flash',
             candidates: [{ finishReason: 'STOP', groundingMetadata: { groundingChunks: [{ web: { title: 'G', uri: 'https://g.example/x' } }] } }],
-          };
+          })(params);
         }
         if (prompt.includes('A fact checker called a claim contradicted')) return { text: '{"claimIsAbout":"x","evidenceIsAbout":"x","same":"yes"}', candidates: [{ finishReason: 'STOP' }] };
         if (prompt.includes('Retrieved sources')) return { text: '{"status":"contradicted","explanation":"j"}', candidates: [{ finishReason: 'STOP' }] };
@@ -31,6 +31,7 @@ vi.mock('@google/genai', () => ({
   },
 }));
 
+import { requestKind, searchThenJudge } from './gemini-search-judge';
 import { scan } from '../cli/scan';
 import { scanLocal } from '../cli/local-scan';
 import { parseGroundingMode, groundingFromEnv } from '../cli/grounding';
@@ -125,11 +126,14 @@ describe('scan() in the parallel mode', () => {
     expect(sdk.prompts.some((p) => p.includes('Excerpt: Completed 1889.'))).toBe(true);
   });
 
-  it('google (the default) is today\'s single grounded call, with no Parallel search', async () => {
+  it('google (the default) is one Google search and one judge request without it, with no Parallel search', async () => {
     const result = await scan(TEXT, 'gemini');
     expect(Object.values(result.verifications).length).toBeGreaterThan(0);
-    expect(Object.values(result.verifications)[0].provenance).toMatchObject({ retriever: 'gemini-grounding' });
+    expect(Object.values(result.verifications)[0]).toMatchObject({
+      status: 'supported', sources: [{ title: 'G', uri: 'https://g.example/x' }], provenance: { retriever: 'gemini-grounding' },
+    });
     expect(googleSearchCalls()).toBe(1);
+    expect(sdk.configs.map((config) => requestKind({ config }))).toEqual(['extract', 'search', 'judge']);
     expect(mockFetch).not.toHaveBeenCalled();
   });
 

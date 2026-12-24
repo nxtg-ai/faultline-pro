@@ -10,11 +10,12 @@
  * Text extraction is a pass-through spy, so the upload test can prove it never ran.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { requestKind, searchThenJudge } from '../../cli/tests/gemini-search-judge.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
-type Mode = 'error' | 'unverified' | 'no-sources' | 'sourced';
+type Mode = 'error' | 'judge-error' | 'unverified' | 'no-sources' | 'sourced';
 const sdk = vi.hoisted(() => ({ mode: 'sourced' as string, calls: 0 }));
 
 const CLAIM_TEXT = 'The Eiffel Tower was completed in 1889.';
@@ -24,24 +25,23 @@ vi.mock('@google/genai', () => ({
     models = {
       generateContent: async (params: { config?: { tools?: Array<Record<string, unknown>> } }) => {
         sdk.calls += 1;
-        const grounded = (params.config?.tools ?? []).some((t) => 'googleSearch' in t);
-        if (!grounded) {
+        if (requestKind(params) === 'extract') {
           return {
             text: JSON.stringify([{ id: 'c1', text: CLAIM_TEXT, type: 'fact', importance: 5 }]),
             usageMetadata: { promptTokenCount: 150, candidatesTokenCount: 40 },
           };
         }
-        if (sdk.mode === 'error') throw new Error('503 Service Unavailable: the model is overloaded');
+        if (sdk.mode === 'error' || (sdk.mode === 'judge-error' && requestKind(params) === 'judge')) throw new Error('503 Service Unavailable: the model is overloaded');
         const chunks = sdk.mode === 'no-sources'
           ? []
           : [{ web: { title: 'Publisher', uri: 'https://vertexaisearch.cloud.google.com/grounding-api-redirect/x' } }];
         const status = sdk.mode === 'unverified' ? 'unverified' : 'supported';
-        return {
+        return searchThenJudge({
           text: JSON.stringify({ status, explanation: 'Checked against the search results.' }),
           modelVersion: 'gemini-2.5-flash',
           usageMetadata: { promptTokenCount: 90, candidatesTokenCount: 20 },
           candidates: [{ groundingMetadata: { groundingChunks: chunks } }],
-        };
+        })(params);
       },
     };
   },
@@ -137,6 +137,16 @@ describe.each(['/scan', '/scan?x=1', '/scan/stream'])('POST %s monthly scan quot
     expect(status).toBe(200);
     expect(verdicts.length).toBeGreaterThan(0);
     expect(verdicts.every((v) => v.apiError === true)).toBe(true);
+    expect(getUsageMeter().getMonthlyCount(id)).toBe(0);
+  }, 30_000);
+
+  it('the search answered but the judge failed: an API error, counted 0', async () => {
+    sdk.mode = 'judge-error' satisfies Mode;
+    const { key, id } = proKey();
+    const { status, verdicts } = await runScan(url, key);
+    expect(status).toBe(200);
+    expect(verdicts.length).toBeGreaterThan(0);
+    expect(verdicts.every((v) => v.apiError === true && v.sources?.length === 0)).toBe(true);
     expect(getUsageMeter().getMonthlyCount(id)).toBe(0);
   }, 30_000);
 

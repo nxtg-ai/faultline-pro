@@ -30,25 +30,23 @@ vi.mock('@google/genai', () => ({
         const claim = sdk.claims.find((c) => prompt.includes(`Claim: "${c.text}"`));
         if (!claim) return { text: JSON.stringify(sdk.claims), candidates: [{ finishReason: 'STOP' }] };
         const text = sdk.replies[claim.text];
-        if ((params.config?.tools ?? []).some((t: Record<string, unknown>) => 'googleSearch' in t)) {
-          return {
-            text, modelVersion: 'gemini-2.5-flash',
-            candidates: [{
-              finishReason: 'STOP',
-              groundingMetadata: {
-                groundingChunks: [{ web: { title: 'Unrelated', uri: 'https://g.example/other' } }],
-                searchEntryPoint: { renderedContent: '<div>chip</div>' },
-                webSearchQueries: ['q'],
-              },
-            }],
-          };
-        }
-        return { text, candidates: [{ finishReason: 'STOP' }] };
+        return searchThenJudge({
+          text, modelVersion: 'gemini-2.5-flash',
+          candidates: [{
+            finishReason: 'STOP',
+            groundingMetadata: {
+              groundingChunks: [{ web: { title: 'Unrelated', uri: 'https://g.example/other' } }],
+              searchEntryPoint: { renderedContent: '<div>chip</div>' },
+              webSearchQueries: ['q'],
+            },
+          }],
+        })(params);
       },
     };
   },
 }));
 
+import { requestKind, searchThenJudge } from './gemini-search-judge';
 import { scan } from '../cli/scan';
 import { verifyClaimGrounded } from '../services/geminiService';
 import { retrieveThenVerify } from '../cli/verify-runner';
@@ -114,8 +112,8 @@ afterEach(() => {
 const runScan = (grounding: GroundingMode, text = `${DOC} ${WORLD} ${WRONG}`) =>
   scan(text, 'gemini', undefined, undefined, undefined, undefined, undefined, { grounding });
 
-/** The verify prompts the scan sent (not the extraction prompt). */
-const verifyPrompts = () => sdk.prompts.filter((p) => p.includes('Claim: "'));
+/** The prompts the scan sent for one kind of request. */
+const promptsOf = (kind: ReturnType<typeof requestKind>) => sdk.prompts.filter((_, i) => requestKind({ config: sdk.configs[i] }) === kind);
 
 describe.each(['google', 'parallel'] as const)('the %s grounding mode', (grounding) => {
   const retriever = grounding === 'google' ? 'gemini-grounding' : 'parallel-search';
@@ -192,11 +190,14 @@ describe.each(['google', 'parallel'] as const)('the %s grounding mode', (groundi
     }
   });
 
-  it('the verify prompt carries the sources rule once, the same text in both modes', async () => {
+  it('the judge prompt carries the sources rule once, the same text in both modes; the search prompt has none', async () => {
     sdk.claims = [CLAIMS[1]];
     sdk.replies = { [WORLD]: reply('supported', true) };
     await runScan(grounding, WORLD);
-    const prompts = verifyPrompts();
+    const searches = promptsOf('search');
+    expect(searches).toHaveLength(grounding === 'google' ? 1 : 0);
+    for (const p of searches) expect(p).not.toContain('sourcesAddressClaim');
+    const prompts = promptsOf('judge');
     expect(prompts).toHaveLength(1);
     expect(prompts[0].split(SOURCES_ADDRESS_RULE)).toHaveLength(2);
     expect(prompts[0]).toContain('"sourcesAddressClaim": true | false');
