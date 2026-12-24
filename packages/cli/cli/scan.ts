@@ -11,7 +11,7 @@ import { calculateRisk } from '../lib/overall-risk.js';
 import { citationSpans, completeReferences, isCitationClaim, isInsideReferences } from '../lib/citation.js';
 import { groundClaims } from '../lib/claim-grounding.js';
 import { stripAiMarkup } from '../lib/ai-markup.js';
-import { checkContextFields, contentTokens, contentWords as contentWordsOnce, contextShapeOf, hasFirstPersonWord, holdsOwnLink, linksOf, needsContext, withoutAddresses, withoutLinks, withoutUrls } from '../lib/claim-context.js';
+import { checkContextFields, contentTokens, contentWords as contentWordsOnce, contextShapeOf, hasFirstPersonWord, hasReferenceWord, holdsOwnLink, linksOf, mayBeFindingOf, needsContext, repeatsClaim, withoutAddresses, withoutLinks, withoutUrls } from '../lib/claim-context.js';
 import type { LLMProvider } from '../providers/base_provider.js';
 import { runAllRules, runRules, type Finding } from '../rules/index.js';
 import { ExtractionError, isExtractionError, type ExtractionErrorReason } from '../providers/extraction-error.js';
@@ -781,8 +781,16 @@ function paragraphSpans(text: string): Array<{ start: number; end: number; text:
     start = m.index + m[0].length;
   }
   push(start, text.length);
-  return spans;
+  // A list belongs to the paragraph that opens it, also with a blank line between them.
+  return spans.reduce<typeof spans>((joined, span) => {
+    const last = joined.at(-1);
+    if (last === undefined || !LIST_START.test(span.text) || /^\s*#/.test(last.text.trim().split('\n').at(-1)!)) return [...joined, span];
+    joined[joined.length - 1] = { start: last.start, end: span.end, text: text.slice(last.start, span.end) };
+    return joined;
+  }, []);
 }
+
+const LIST_START = /^\s*(?:[-*+\u2022]|\d{1,3}[.)])\s/;
 
 /**
  * The paragraph a claim was taken from, or undefined when it cannot be told:
@@ -913,7 +921,9 @@ export function checkExtractedContext(text: string, claims: Claim[]): Claim[] {
     if (claim.context === undefined) return claim;
     const { context, ...rest } = claim;
     const paragraph = claimParagraph(text, claim.text);
-    const kept = paragraph === undefined ? undefined : checkContextFields(context, paragraph);
+    const found = paragraph === undefined ? undefined : checkContextFields(context, paragraph);
+    const entries = Object.entries(found ?? {}).filter(([field, value]) => (field !== 'subject' && field !== 'scope') || !repeatsClaim(value, claim.text));
+    const kept = entries.length > 0 ? (Object.fromEntries(entries) as Claim['context']) : undefined;
     return kept ? { ...rest, context: kept } : rest;
   });
 }
@@ -954,9 +964,10 @@ export async function addClaimContext(
   if (typeof provider.extractContext !== 'function') return clean;
   const groups = new Map<string, number[]>();
   clean.forEach((claim, i) => {
-    if (!needsContext(claim.text)) return;
+    const leans = needsContext(claim.text);
+    if (!leans && isCitationClaim(claim)) return;
     const paragraph = claimParagraph(text, claim.text);
-    if (paragraph === undefined) return;
+    if (paragraph === undefined || !(leans || mayBeFindingOf(paragraph, claim.text))) return;
     const group = groups.get(paragraph);
     if (group) group.push(i);
     else groups.set(paragraph, [i]);
@@ -993,31 +1004,44 @@ export async function addClaimContext(
   return addSentenceBefore(text, checkExtractedContext(text, withRaw));
 }
 
-/** A claim that opens by pointing back: "That was up from 70%", "It opened in 1937". */
-const POINTS_BACK = /^[\s"'\u201c\u2018*_-]*(?:that|this|these|those|it|they|he|she|both|such)\s+\p{Ll}/iu;
+/** A claim that opens by pointing back: "That was up from 70%". */
+const POINTS_BACK = /^[\s"'\u201c\u2018*_-]*(?:that|this|these|those|both|such)\s+\p{Ll}/iu;
+/** The longest scope the sentences before a claim may make together. */
+const MAX_SCOPE_BEFORE = 400;
 
 /**
- * A claim that points back and for which the context call gave no subject gets the
- * sentence before it, as written, as its scope: what "that" means is there. When a
- * claim of that sentence has a scope of its own ("In it, 76% said ..."), it goes
- * first. Only within one paragraph, never for a first-person sentence (its subject
- * is its speaker), and never over a scope the call gave.
+ * A claim with a word that stands for something said before ("it", "that", "the
+ * report") and for which the context call gave neither a subject nor a scope gets the
+ * sentence before it, as written, as its scope: what the word means is there. A claim
+ * that only opens with a common noun ("The arch spans 503 metres.") does not. When a claim of that sentence has a
+ * scope of its own ("In it, 76% said ..."), it goes first. Only within one
+ * paragraph, and never for a first-person sentence (its subject is its speaker).
  */
 function addSentenceBefore(text: string, claims: Claim[]): Claim[] {
-  const open = claims.map((c) => c.context?.subject === undefined && c.context?.scope === undefined && POINTS_BACK.test(c.text) && !hasFirstPersonWord(c.text));
+  const open = claims.map((c) => c.context?.subject === undefined && c.context?.scope === undefined && (hasReferenceWord(c.text) || POINTS_BACK.test(c.text)) && !hasFirstPersonWord(c.text));
   if (!open.includes(true)) return claims;
   const sentences = splitSentences(text);
   const places = claims.map((c) => sentenceIndexesOfClaim(sentences, c.text));
-  return claims.map((claim, i) => {
+  /** The scope found so far for each sentence, in the order of the text, so it carries from one sentence to the next. */
+  const scopes = new Map<number, string>();
+  const out = [...claims];
+  const order = claims.map((_, i) => i).sort((a, b) => (places[a]![0] ?? -1) - (places[b]![0] ?? -1));
+  for (const i of order) {
     const at = places[i]!;
-    if (!open[i] || at.length !== 1 || at[0] === 0) return claim;
-    const before = sentences[at[0]! - 1]!;
-    const paragraph = claimParagraph(text, claim.text);
-    if (paragraph === undefined || paragraph !== claimParagraph(text, before)) return claim;
-    const itsScope = claims.find((c, j) => places[j]!.includes(at[0]! - 1) && c.context?.scope !== undefined)?.context?.scope;
-    const plain = withoutUrls(before).replace(/\s+/g, ' ').trim();
-    return { ...claim, context: { ...claim.context, scope: itsScope ? `${itsScope}; ${plain}` : plain } };
-  });
+    const claim = claims[i]!;
+    if (open[i] && at.length === 1 && at[0]! > 0) {
+      const before = sentences[at[0]! - 1]!;
+      const paragraph = claimParagraph(text, claim.text);
+      if (paragraph !== undefined && paragraph === claimParagraph(text, before)) {
+        const plain = withoutUrls(before).replace(/\s+/g, ' ').trim();
+        const both = [scopes.get(at[0]! - 1), plain].filter((s) => s !== undefined).join('; ');
+        out[i] = { ...claim, context: { ...claim.context, scope: both.length <= MAX_SCOPE_BEFORE ? both : plain } };
+      }
+    }
+    const scope = out[i]!.context?.scope;
+    if (scope !== undefined) for (const n of at) if (!scopes.has(n)) scopes.set(n, scope);
+  }
+  return out;
 }
 
 /**

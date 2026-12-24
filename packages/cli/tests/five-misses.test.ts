@@ -495,6 +495,50 @@ describe('1d. a reworded claim is checked in the writer\'s words, with its conte
   });
 });
 
+describe('1f. a finding keeps the survey or report it belongs to', () => {
+  const SURVEY = "The Harbour Institute's 2024 survey";
+  const INTRO = `${SURVEY} asked 420 port managers.`;
+  const judge = async (text: string, claims: string[], fields: unknown): Promise<Map<string, Claim['context']>> => {
+    extracted = claims.map((c, i) => fact(`c${i + 1}`, c));
+    context = fields;
+    await scan(text, NAME);
+    return new Map(seen.judged.map((c) => [c.text, c.context]));
+  };
+
+  it('a list after a blank line belongs to the paragraph that opens it', async () => {
+    const got = await judge(`${INTRO}\n\n- Cranes are where it is used most.\n- Only 12 percent have seen harm from it.`,
+      [INTRO, 'Cranes are where it is used most.', 'Only 12 percent have seen harm from it.'], [{ id: 'c3', scope: SURVEY }]);
+    expect(got.get('Only 12 percent have seen harm from it.')).toEqual({ scope: SURVEY });
+    // The call gave nothing for this one: the sentence before it says what "it" is about.
+    expect(got.get('Cranes are where it is used most.')).toEqual({ scope: INTRO });
+  });
+
+  it('a heading and a new paragraph still end what a sentence may lean on', async () => {
+    const got = await judge(`${INTRO}\n\n## Costs\n\nIt fell in May.`, [INTRO, 'It fell in May.'], [{ id: 'c2', scope: SURVEY }]);
+    expect(got.get('It fell in May.')).toBeUndefined();
+  });
+
+  it('a subject that only repeats the claim is no context; the sentences before it are, one after the other', async () => {
+    const got = await judge(`${INTRO} The report covered nine ports. It was run by Lind Research.`,
+      [INTRO, 'The report covered nine ports.', 'It was run by Lind Research.'], [{ id: 'c2', subject: 'The report' }, { id: 'c3', subject: 'It' }]);
+    expect(got.get('The report covered nine ports.')).toEqual({ scope: INTRO });
+    expect(got.get('It was run by Lind Research.')).toEqual({ scope: `${INTRO}; The report covered nine ports.` });
+  });
+
+  it('a comparison or a figure in a paragraph about a named report is asked about, though it holds no pronoun', async () => {
+    const claim = 'Rotterdam had the lowest average delay of any port.';
+    const got = await judge(`${INTRO} ${claim}`, [INTRO, claim], [{ id: 'c2', scope: SURVEY }]);
+    expect(seen.context).toEqual([claim]);
+    expect(got.get(claim)).toEqual({ scope: SURVEY });
+  });
+
+  it('a plain statement there, or a comparison in a paragraph that names no report, is not', async () => {
+    await judge(`${INTRO} Rotterdam lies in the Netherlands.`, [INTRO, 'Rotterdam lies in the Netherlands.'], []);
+    await judge('Oslo is a port. Rotterdam had the lowest average delay of any port.', ['Oslo is a port.', 'Rotterdam had the lowest average delay of any port.'], []);
+    expect(seen.context).toEqual([]);
+  });
+});
+
 describe('4b. a reference-list entry is one claim, whatever the model leaves out', () => {
   const LIST = 'Ports lose time to weather.\n\nReferences\nOkafor, N., & Lind, T. (2019). Weather and Waiting at Sea. Harbour Press.\nOpen Port Group (2015). How long do ships wait? Port Studies, 4(2), 88-104.\n3. Reyes, M. (2020a). The Slow Quay. Journal of Applied Moorings, 14(2).';
   const run = async (claims: Claim[], text = LIST): Promise<string[]> => {

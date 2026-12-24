@@ -206,8 +206,6 @@ const getClient = (apiKey: string) => {
 export const extractClaims = async (text: string, apiKey: string, image?: { data: string, mimeType: string }): Promise<Claim[]> => {
   if ((!text && !image) || !apiKey) return [];
 
-  const model = GEMINI_EXTRACTION_MODEL;
-
   const prompt = `
     Analyze the following ${image ? 'image and text' : 'text'} and decompose it into "structural elements" (atomic claims).
     Focus on extracting assertions that bear the weight of the argument.
@@ -232,8 +230,21 @@ export const extractClaims = async (text: string, apiKey: string, image?: { data
     parts.unshift({ inlineData: { mimeType: image.mimeType, data: image.data } });
   }
 
+  // A reply to a short text that fills the whole output limit is a model repeating itself, not a long
+  // list of claims (2 of about 40 on texts under 2,000 characters, 2026-12-24): asked once more.
+  const response = await askForClaims(apiKey, parts, text.length <= RUNAWAY_TEXT_CHARS ? 2 : 1);
+  // An empty reply (a blocked or cut-off response) is a failed extraction, not "no claims".
+  if (!response.text?.trim()) throw new ExtractionError('invalid_output', new Error('empty extraction reply'));
+  return parseExtractedClaims(cleanJson(response.text));
+};
+
+/** Up to this many characters, a text cannot need the extraction output limit (32,768 visible tokens). */
+const RUNAWAY_TEXT_CHARS = 20_000;
+
+/** The extraction call, made again while the reply is cut off at its limit and `attempts` are left. Every call's usage is recorded. */
+async function askForClaims(apiKey: string, parts: any[], attempts: number): Promise<any> {
   let response: any;
-  let answeredBy = model;
+  let answeredBy: string = GEMINI_EXTRACTION_MODEL;
   try {
     const ai = getClient(apiKey);
     ({ response, model: answeredBy } = await callExtraction(ai, (m) => ({
@@ -265,11 +276,10 @@ export const extractClaims = async (text: string, apiKey: string, image?: { data
   recordGeminiUsage(response, false, 'extraction', answeredBy);
   // Checked before the empty-reply test: a reply cut at its ceiling is a truncated
   // extraction, never fewer claims and never "unreadable" (GoPMO 1.18.11.7.18).
-  if (isGeminiTruncated(response)) throw new ExtractionError('output_truncated', new OutputTruncatedError('gemini', 'extract'));
-  // An empty reply (a blocked or cut-off response) is a failed extraction, not "no claims".
-  if (!response.text?.trim()) throw new ExtractionError('invalid_output', new Error('empty extraction reply'));
-  return parseExtractedClaims(cleanJson(response.text));
-};
+  if (!isGeminiTruncated(response)) return response;
+  if (attempts > 1) return askForClaims(apiKey, parts, attempts - 1);
+  throw new ExtractionError('output_truncated', new OutputTruncatedError('gemini', 'extract'));
+}
 
 /**
  * The context call: one small request for one paragraph and the claims taken

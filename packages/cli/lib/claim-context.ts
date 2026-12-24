@@ -107,6 +107,27 @@ export function needsContext(text: string): boolean {
   return (share !== null && /\p{Ll}$/u.test(share[0])) || STUDY_ROLE.test(plain) || SUBJECT_LEFT_OUT.test(plain) || hasUnnamedSubject(plain);
 }
 
+/** A survey, study or report given with a name before it: "The Harbour Institute's 2024 survey", "Cost of a Data Breach Report 2024". */
+const NAMED_STUDY = /(?<![\p{L}\p{N}])\p{Lu}[\p{L}\p{N}'\u2019&.-]{1,40}(?:\s[\p{L}\p{N}'\u2019&.-]{1,40}){0,8}?\s(?:[Ss]urvey|[Rr]eport|[Ss]tudy|[Ii]ndex|[Pp]oll|[Bb]arometer|[Cc]ensus|[Bb]enchmark)(?![\p{L}\p{N}])/u;
+/** A figure or a comparison: what a survey or report finds. */
+const FINDING = /\d|(?<![\p{L}])(?:percent|per\s+cent|half|most|least|more|less|fewer|average|median|(?!best\b|west|east|test|rest|forest|guest|interest|request|invest|protest|harvest|honest)\p{L}{2,20}est)(?![\p{L}])/iu;
+
+/**
+ * True when a claim with no pronoun may still be a finding of the survey or report
+ * its paragraph names ("Healthcare had the highest average cost of any industry."),
+ * so the context call is asked. Alone it reads as being about everything of that
+ * kind, and any other survey seems to answer it.
+ */
+export function mayBeFindingOf(paragraph: string, text: string): boolean {
+  return FINDING.test(text) && !NAMED_STUDY.test(text) && NAMED_STUDY.test(paragraph);
+}
+
+/** True when a context value only repeats the claim and names nothing: "It", "The report", "I think". */
+export function repeatsClaim(value: string, claimText: string): boolean {
+  if (!normaliseForMatch(claimText).toLowerCase().includes(normaliseForMatch(value).toLowerCase())) return false;
+  return !/(?<!^[\s"'\u201c]*)(?<![\p{L}\p{N}])(?!I(?![\p{L}]))\p{Lu}/u.test(value) && /^[\s"'\u201c]*(?:it|its|he|she|they|their|his|her|this|that|these|those|the|i|we|our|my)(?![\p{L}])/iu.test(value);
+}
+
 /**
  * `text` with every URL taken out before a word check (hasReferenceWord,
  * hasFirstPersonWord): a markdown link reads as its link text, a leftover link

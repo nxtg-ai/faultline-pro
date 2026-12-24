@@ -34,7 +34,7 @@ vi.mock('@google/genai', () => ({
           return { text: JSON.stringify(CLAIMS), usageMetadata, candidates: [{ finishReason: sdk.extractCut ? 'MAX_TOKENS' : 'STOP' }] };
         }
         sdk.groundedCalls += 1;
-        const cut = String(req.contents).includes('Eiffel');
+        const cut = String(req.contents).includes('Claim: "The Eiffel');
         return {
           text: '{"status":"supported","explanation":"Matches the record."}',
           usageMetadata,

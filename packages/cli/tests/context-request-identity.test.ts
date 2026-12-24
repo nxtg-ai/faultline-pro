@@ -239,21 +239,31 @@ describe('a whole scan: extraction is main\'s; the context call runs only for re
     expect(got.judge.filter((j) => !changed(j)).length).toBeGreaterThan(0);
   });
 
-  it('an unreadable context reply gives no context: c2 then searches and is judged as on main', async () => {
+  const SENTENCE_BEFORE = 'Northwind Rail reported a record winter season across the coastal routes.';
+  /** c2 ("Their ticket revenue ...") leans on the sentence before it; every other request is main's. */
+  const onlyC2HasTheSentenceBefore = (got: { search: string[]; judge: string[] }, c: { search: string[]; judge: string[] }): void => {
+    const isC2 = (s: string) => s.includes('Their ticket revenue');
+    expect(got.search.filter((s) => !isC2(s))).toEqual(c.search.filter((s) => !isC2(s)));
+    expect(got.search.filter(isC2).map((s) => bodyOf(s).objective)).toEqual([expect.stringContaining(`(context from the text it was taken from: ${SENTENCE_BEFORE})`)]);
+    const prompts = got.judge.map(promptOf);
+    expect(prompts.map((p) => p.replace(CONTEXT_BLOCK, '').replace(OWN_LINK_LINE, '')).sort()).toEqual(c.judge.map(promptOf).sort());
+    for (const p of prompts) expect(p.includes(`- Scope: ${SENTENCE_BEFORE}`)).toBe(isC2(p));
+  };
+
+  it('an unreadable context reply: "their" is read with the sentence before it, nothing else changes', async () => {
     const c = scanFixture.cases[1];
     const got = await capture.captureScanRequests(engine, c.text, c.extractionReply, { contextReply: 'not json at all' });
     expect(got.extraction).toEqual(c.extraction);
     expect(got.context).toHaveLength(1);
-    expect(got.search).toEqual(c.search);
-    expect(got.judge.map((j) => promptOf(j).replace(OWN_LINK_LINE, '')).sort()).toEqual(c.judge.map(promptOf).sort());
+    onlyC2HasTheSentenceBefore(got, c);
   });
 
-  it('a context reply with a field the paragraph does not hold, or for a claim not asked about: nothing is kept', async () => {
+  it('a context reply with a field the paragraph does not hold, or for a claim not asked about: none of it is kept', async () => {
     const c = scanFixture.cases[1];
     const contextReply = JSON.stringify([{ id: 'c2', subject: 'Southwind Ferries' }, { id: 'c1', subject: 'Northwind Rail' }]);
     const got = await capture.captureScanRequests(engine, c.text, c.extractionReply, { contextReply });
-    expect(got.search).toEqual(c.search);
-    for (const p of got.judge.map(promptOf)) expect(CONTEXT_BLOCK.test(p)).toBe(false);
+    expect(JSON.stringify(got)).not.toContain('Southwind');
+    onlyC2HasTheSentenceBefore(got, c);
   });
 });
 
