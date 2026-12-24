@@ -2,6 +2,9 @@ import { defineConfig } from 'vitest/config';
 
 export default defineConfig({
   test: {
+    // No test here measures speed. On a busy machine the default 5 seconds failed one or two of 8,000, a different one each time.
+    testTimeout: 30_000,
+    hookTimeout: 30_000,
     environment: 'node',
     globals: false,
     exclude: ['**/node_modules/**', '**/.stryker-tmp/**', '**/dist/**'],
