@@ -8,7 +8,7 @@ import { join, relative } from 'node:path';
 import type { Claim, VerificationResult, AnalysisState, RetrievalStatus } from '../types.js';
 import { generateComplianceReport, type ComplianceReport } from '../compliance/report_generator.js';
 import { calculateRisk } from '../lib/overall-risk.js';
-import { citationSpans, completeReferences, isCitationClaim, isInsideReferences } from '../lib/citation.js';
+import { citationSpans, mergeInTextCitations, isCitationClaim, isInsideReferences } from '../lib/citation.js';
 import { groundClaims } from '../lib/claim-grounding.js';
 import { stripAiMarkup } from '../lib/ai-markup.js';
 import { checkContextFields, contentTokens, contentWords as contentWordsOnce, contextShapeOf, hasFirstPersonWord, hasReferenceWord, holdsOwnLink, isLeaningFinding, lastStudyNamed, linksOf, mayBeFindingOf, leansOnSentenceBefore, namesNothing, needsContext, withoutAddresses, withoutLinks, withoutUrls } from '../lib/claim-context.js';
@@ -1196,7 +1196,7 @@ async function claimsOfText(input: string, provider: Pick<LLMProvider, 'extractC
     const text = stripAiMarkup(input);
     const extracted = (await provider.extractClaims(text)).filter((c) => isCitationClaim(c) || !isBareLink(c.text));
     const grounded = groundClaims(text, extracted, sentencesOf(text).map((s) => s.text)).filter((c) => !isNamedSourceOnly(text, c));
-    const covered = guaranteeFactCoverage(text, inWritersWords(text, completeReferences(text, grounded)));
+    const covered = guaranteeFactCoverage(text, inWritersWords(text, mergeInTextCitations(grounded)));
     return markSourceSentences(text, markFirstPersonSources(text, markOwnLinks(text, await addClaimContext(text, covered, provider))));
   } finally {
     forgetTexts();

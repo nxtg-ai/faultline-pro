@@ -138,36 +138,6 @@ function cleanAuthors(value: unknown): string | undefined {
   return cleanField(value, MAX_FIELD_CHARS);
 }
 
-/** An author written last name first with initials ("Okafor, N."). */
-const LISTED_AUTHOR = /\p{Lu}[\p{L}'\u2019-]+, (?:\p{Lu}\.[ -]?)+/u;
-const OPENS_WITH_LISTED_AUTHOR = new RegExp(`^${LISTED_AUTHOR.source}`, 'u');
-
-/** The bullet or number a list puts before an entry. */
-const LIST_MARK = /^(?:[-*\u2022]|\[\d{1,3}\]|\d{1,3}[.)])\s+/;
-
-/** One line of a reference list, "Authors (year). ...", matched to a citation. No field of it is ever given to a claim. */
-interface ReferenceEntry { authors: string; year: string; raw: string }
-
-/** Small words inside a list of names ("Institute for the Study of War", "Smith and Lee"). */
-const NAME_LINK = /^(?:and|et|al|of|the|for|on|in|to|de|del|der|den|van|von|la|le|du|da|di|und|y)$/;
-
-/**
- * `line` read as a reference entry, or undefined. "Okafor, N., & Lind, T. (2019).
- * Weather and Waiting at Sea. Harbour Press." A line of the text that only looks
- * like one ("Okafor (2019). The port closed in May.") is not: outside a reference
- * list (`listed`) it must open with an author written last name first with initials.
- * Before the year stand names only: "This study extends Okafor (2019)." is a sentence.
- */
-function referenceEntry(line: string, listed: boolean): ReferenceEntry | undefined {
-  if (line.length > MAX_RAW_CHARS) return undefined;
-  const raw = line.trim().replace(LIST_MARK, '');
-  const m = /^(\p{Lu}[^()]{1,400}?),? \((\d{4}[a-z]?)(?:, [^()]{1,30})?\)[.,:]? (?=\S)/u.exec(raw);
-  if (!m || (!listed && !OPENS_WITH_LISTED_AUTHOR.test(m[1]!))) return undefined;
-  const words = m[1]!.match(/\p{L}[\p{L}'\u2019-]*/gu) ?? [];
-  if (!words.every((w) => /^\p{Lu}/u.test(w) || NAME_LINK.test(w))) return undefined;
-  return { authors: m[1]!, year: m[2]!, raw };
-}
-
 /**
  * The year a `year` field gives: four digits standing alone near its start, with an
  * optional letter ("2021a") or a second year ("1998-2005"), or undefined. What follows them is cut, because a model
@@ -436,7 +406,9 @@ export function groundCitation(citation: CitationRef, input: string): CitationRe
   if (out.doi !== undefined && !input.toLowerCase().includes(out.doi) && !decodePercent(input).toLowerCase().includes(out.doi)) delete out.doi;
   // raw decides which sentences count as parts of the reference (citationSpans), so an invented one is dropped too.
   if (out.raw !== undefined && at(withoutAddresses(out.raw)).length === 0) delete out.raw;
-  if (out.doi || (out.authors && out.year)) return out;
+  // A year the model gave and the input does not is an invented one; a reference may also say it has none.
+  const undated = citation.year === undefined && UNDATED.test(input);
+  if (out.doi || (out.authors && (out.year || undated))) return out;
   return out.title && (out.authors || out.year || isMarkedTitle(out.title, input)) ? out : undefined;
 }
 
@@ -526,8 +498,6 @@ function isReferenceLine(line: string, c: CitationRef): boolean {
   return authorSurnames(c.authors).some((surname) => words.has(surname));
 }
 
-/** A heading that opens a list of references. */
-const REFERENCE_HEADING = /^[\s#*_]*(?:references?|bibliography|works\s+cited|literature(?:\s+cited)?|sources|citations)[\s:*_]*$/i;
 /** The authors field cut into its first author and the capitalised words of the others: "Smith, A., & Lee, B." is "smith", "a" and ["lee"]. */
 function authorParts(authors: string): { first: string; initial?: string; others: string[] } {
   const flat = forLookup(authors).replace(ET_AL, '');
@@ -538,9 +508,9 @@ function authorParts(authors: string): { first: string; initial?: string; others
 }
 
 /**
- * True when `cited` can be the authors of an entry by `listed`: the same first
+ * True when `cited` can be the authors of a work by `listed`: the same first
  * author (a person's whole surname, with the same initial when one is given; an
- * organisation's whole name) and no author the entry does not list. "World Bank" is
+ * organisation's whole name) and no author that work does not list. "World Bank" is
  * not "World Health Organization", "Smith & Lee" is not "Smith, A.".
  */
 function sameAuthors(cited: string, listed: string): boolean {
@@ -550,59 +520,27 @@ function sameAuthors(cited: string, listed: string): boolean {
   // "Alan Smith" cites "Smith, A.": first name first.
   const [given, ...surname] = c.first.split(' ');
   const same = c.first === l.first || (l.initial !== undefined && surname.join(' ') === l.first && given![0] === l.initial);
+  // "Reyes et al." is not a work by Reyes alone, nor "Smith" one by Smith and Lee.
+  const more = (authors: string, others: string[]): boolean => others.length > 0 || ET_AL.test(authors);
+  if (more(cited, c.others) !== more(listed, l.others)) return false;
   return same && (c.initial === undefined || l.initial === undefined || c.initial === l.initial) && c.others.every((o) => l.others.includes(o));
 }
 
 /**
- * `claims` matched to the reference list of `text`. Code gives a claim no title,
- * author, year or DOI: the model reads the fields (raw first, GEMINI_CITATION_SCHEMA),
- * and every rule that read them here took a journal for a title, or one entry's DOI
- * for another's, in some style (2026-12-24). What code does:
- * - a citation that fits one entry (its title and authors, or its authors and year)
- *   gets the whole entry as `raw`, so no piece of it ("Harbour Press.") is checked as
- *   a statement;
- * - a citation without a title ("(Okafor et al., 2019)") of an entry that has a claim
- *   with one adds nothing, and is left out;
- * - an entry the model left out is added by its authors and year as a coverage
- *   re-check, never billed. With no title it can only read not checked or not found.
- * A citation that fits two entries ("Kim (2020)") is left as it is.
+ * `claims` without the in-text citations that add nothing: "(Okafor et al., 2019)"
+ * comes back as a claim with no title, and when exactly one other claim is a titled
+ * work by the same authors in the same year, that claim is the check. One with a DOI of
+ * its own is kept, and so is one that fits two works ("Kim (2020)"). Only the model's own
+ * claims are compared: code that read the reference list itself took a journal for a
+ * title and a writer's sentence for an entry (2026-12-24).
  */
-export function completeReferences(text: string, claims: Claim[]): Claim[] {
-  const entries: ReferenceEntry[] = [];
-  let listed = false;
-  for (const line of text.split(/\r?\n/)) {
-    if (REFERENCE_HEADING.test(line)) { listed = true; continue; }
-    if (/^\s*#/.test(line)) listed = false;
-    const entry = referenceEntry(line, listed);
-    if (entry) entries.push(entry);
-  }
-  if (entries.length === 0) return claims;
-  const forms = entries.map((e) => ({ entry: e, whole: ` ${plainWords(e.raw)} ` }));
-  const entryOf = (c: CitationRef): ReferenceEntry | undefined => {
-    const title = plainWords(c.title ?? '');
-    const fits = forms.filter(({ entry, whole }) => (title === '' || whole.includes(` ${title} `))
-      && (c.authors === undefined ? title !== '' : sameAuthors(c.authors, entry.authors))
-      && c.year === entry.year);
-    return fits.length === 1 ? fits[0]!.entry : undefined;
-  };
-  const matched = claims.map((claim) => (isCitationClaim(claim) ? entryOf(claim.citation!) : undefined));
-  const titled = new Set(matched.filter((_, i) => claims[i]!.citation?.title !== undefined));
-  const out: Claim[] = [];
-  claims.forEach((claim, i) => {
-    const entry = matched[i];
-    if (entry === undefined) out.push(claim);
-    else if (claim.citation!.title !== undefined || !titled.has(entry)) out.push({ ...claim, citation: { ...claim.citation!, raw: entry.raw } });
+export function mergeInTextCitations(claims: Claim[]): Claim[] {
+  const titled = claims.filter((c) => isCitationClaim(c) && c.citation!.title !== undefined);
+  return claims.filter((claim) => {
+    const c = isCitationClaim(claim) ? claim.citation! : undefined;
+    if (c === undefined || c.title !== undefined || c.doi !== undefined || c.authors === undefined || c.year === undefined) return true;
+    return titled.filter(({ citation: t }) => t!.year === c.year && t!.authors !== undefined && sameAuthors(c.authors!, t!.authors)).length !== 1;
   });
-  const used = new Set(matched);
-  const ids = new Set(claims.map((c) => c.id));
-  let n = 1;
-  for (const entry of entries) {
-    if (used.has(entry)) continue;
-    while (ids.has(`r${n}`)) n++;
-    const id = `r${n++}`;
-    out.push({ id, text: citationClaimText(entry), type: 'fact', importance: 3, citation: { ...entry }, coverageRecheck: true });
-  }
-  return out;
 }
 
 /**

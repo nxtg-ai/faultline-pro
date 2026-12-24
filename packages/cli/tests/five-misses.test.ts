@@ -291,7 +291,7 @@ describe('4. nothing is checked that the text does not say', () => {
   it('scan(): an invented venue is not returned', async () => {
     extracted = [cite({ title: 'Tides of Trade', authors: 'Okafor, N.', year: '2019', venue: 'Harvard Press' })];
     const r = await scan('Okafor, N. (2019). Tides of Trade.', NAME);
-    expect(r.claims.find((c) => c.citation)?.citation).toEqual({ title: 'Tides of Trade', authors: 'Okafor, N.', year: '2019', raw: 'Okafor, N. (2019). Tides of Trade.' });
+    expect(r.claims.find((c) => c.citation)?.citation).toEqual({ title: 'Tides of Trade', authors: 'Okafor, N.', year: '2019' });
   });
 });
 
@@ -596,37 +596,34 @@ describe('1f. a finding keeps the survey or report it belongs to', () => {
   });
 });
 
-describe('4b. a reference-list entry is one claim, whatever the model leaves out', () => {
+describe('4b. a reference-list entry is one claim', () => {
   const LIST = 'Ports lose time to weather.\n\nReferences\nOkafor, N., & Lind, T. (2019). Weather and Waiting at Sea. Harbour Press.\nOpen Port Group (2015). How long do ships wait? Port Studies, 4(2), 88-104.\n3. Reyes, M. (2020a). The Slow Quay. Journal of Applied Moorings, 14(2).';
   const run = async (claims: Claim[], text = LIST): Promise<string[]> => {
     extracted = [fact('c1', 'Ports lose time to weather.'), ...claims];
     return (await scan(text, NAME)).claims.map((c) => c.text);
   };
 
-  it('code gives a claim no title or author; no piece of the entry is checked alone', async () => {
+  it('no piece of an entry the model returned is checked alone', async () => {
+    const [okafor, group, reyes] = LIST.split('\n').slice(3) as [string, string, string];
     expect(await run([
-      fact('c2', 'x', { citation: { authors: 'Okafor, N., & Lind, T.', year: '2019' } }),
-      fact('c3', 'x', { citation: { title: 'How long do ships wait?', year: '2015' } }),
-      fact('c4', 'x', { citation: { authors: 'Reyes, M.', year: '2020a', raw: 'Reyes, M. (2020a).' } }),
+      fact('c2', 'x', { citation: { raw: okafor, title: 'Weather and Waiting at Sea', authors: 'Okafor, N., & Lind, T.', year: '2019' } }),
+      fact('c3', 'x', { citation: { raw: group, title: 'How long do ships wait?', authors: 'Open Port Group', year: '2015' } }),
+      fact('c4', 'x', { citation: { raw: reyes, title: 'The Slow Quay', authors: 'Reyes, M.', year: '2020a' } }),
     ])).toEqual([
       'Ports lose time to weather.',
-      'A work by Okafor, N., & Lind, T. (2019) exists as cited.',
-      'The work "How long do ships wait?" (2015) exists as cited.',
-      'A work by Reyes, M. (2020a) exists as cited.',
+      'The work "Weather and Waiting at Sea" by Okafor, N., & Lind, T. (2019) exists as cited.',
+      'The work "How long do ships wait?" by Open Port Group (2015) exists as cited.',
+      'The work "The Slow Quay" by Reyes, M. (2020a) exists as cited.',
     ]);
   });
 
-  it('an entry the model left out is shown by its authors and year, unbilled', async () => {
-    extracted = [fact('c1', 'Ports lose time to weather.')];
-    const r = await scan(LIST, NAME);
-    expect(r.claims.map((c) => c.text)).toEqual([
-      'Ports lose time to weather.',
-      'A work by Okafor, N., & Lind, T. (2019) exists as cited.',
-      'A work by Open Port Group (2015) exists as cited.',
-      'A work by Reyes, M. (2020a) exists as cited.',
-    ]);
-    expect(r.claims.slice(1).every((c) => c.coverageRecheck === true && c.citation !== undefined)).toBe(true);
-    expect(new Set(r.claims.map((c) => c.id)).size).toBe(4);
+  it.each([
+    ['Reyes, M. (2020) showed that ports lose 40 days a year. Prices then fell 10 percent.', 'Prices then fell 10 percent.'],
+    ['Sources\nOpenAI (2023) reported 100 million weekly users. Revenue tripled in 2024.', 'Revenue tripled in 2024.'],
+    ['References\nReyes, M. (2020). Slow harbours. Quay Press. Ports lost 40 percent of trade in 2025.', 'Ports lost 40 percent of trade in 2025.'],
+  ])('a sentence of the writer beside a reference is checked, whatever the model leaves out: %s', async (text, sentence) => {
+    const cited = fact('c2', 'x', { citation: { raw: 'Reyes, M. (2020). Slow harbours. Quay Press.', title: 'Slow harbours', authors: 'Reyes, M.', year: '2020' } });
+    for (const claims of [[], [cited]]) expect(await run(claims, `Ports lose time to weather.\n\n${text}`)).toContain(sentence);
   });
 
   it('a sentence of the text is never taken for an entry', async () => {
@@ -725,28 +722,6 @@ describe('second review, 2026-12-24: every input it broke', () => {
     expect(contextOf(claim)).toEqual({ scope: before });
   });
 
-  it('a citation takes only its own entry', async () => {
-    const list = (...lines: string[]) => `Ports lose time.\n\nReferences\n${lines.join('\n')}`;
-    const cite = (authors: string, year = '2020') => fact('c2', 'x', { citation: { authors, year } });
-    expect(await texts(list('Lindqvist, P. (2020). Slow harbours. Quay Press.').replace('time.', 'time (Li, 2020).'), ['Ports lose time.', cite('Li')]))
-      .toEqual(expect.arrayContaining(['A work by Li (2020) exists as cited.', 'A work by Lindqvist, P. (2020) exists as cited.']));
-    const kims = list('Kim, J. (2020). Tides of trade. Quay Press.', 'Kim, S. (2020). Night cranes. Quay Press.');
-    expect((await texts(kims, ['Ports lose time.', cite('Kim, S.')])).slice(1).sort()).toEqual(['A work by Kim, J. (2020) exists as cited.', 'A work by Kim, S. (2020) exists as cited.']);
-    // "(Kim, 2020)" may be either: it is matched to none.
-    expect(await texts(kims, ['Ports lose time.', cite('Kim')])).toEqual(['Ports lose time.', 'A work by Kim (2020) exists as cited.', 'A work by Kim, J. (2020) exists as cited.', 'A work by Kim, S. (2020) exists as cited.']);
-  });
-
-  it.each([
-    'Reyes, M. (2020). The St. Louis fair. Quay Press.',
-    'Reyes, M. (2020). What works? Evidence from six trials. Quay Press.',
-    'Reyes, M. (2020). How long do ships wait? Port Studies, 4(2), 88-104.',
-    'Reyes, M. (2020). Physical Review Letters, 116(6), 061102.',
-    'Reyes, M. (2020). Harvard Bus. Rev. 88, 1.',
-    'Reyes, M. (2020). Nature Communications. Article 12345.',
-  ])('code never reads a title from an entry, and no piece is checked alone: %s', async (entry) => {
-    expect(await texts(`Ports lose time.\n\nReferences\n${entry}`, ['Ports lose time.'])).toEqual(['Ports lose time.', 'A work by Reyes, M. (2020) exists as cited.']);
-  });
-
   it.each([
     ['Samsung shipped 226 million phones in 2023.', 'In its 2023 fiscal year, Apple sold 231 million iPhones.'],
     ['Samsung cut prices in 2023.', 'This year Apple sold 5 million Macs.'],
@@ -773,27 +748,6 @@ describe('second review, 2026-12-24: every input it broke', () => {
     context = [{ id: 'c2', subject }];
     await texts(`${before} ${claim}`, [before, claim]);
     expect(contextOf(claim)).toEqual({ subject });
-  });
-
-  it.each<[string, string, string]>([
-    ['World Bank', 'World Health Organization. (2020). Global tuberculosis report. Geneva Press.', 'World Health Organization.'],
-    ['International Monetary Fund', 'International Energy Agency (2020). World energy outlook. Paris Press.', 'International Energy Agency'],
-    ['Smith & Lee', 'Smith, A. (2020). Slow harbours. Quay Press.', 'Smith, A.'],
-    ['van Dijk', 'Van den Berg, J. (2020). Slow harbours. Quay Press.', 'Van den Berg, J.'],
-  ])('an in-text citation is not merged into the entry of another author: %s', async (cited, entry, listed) => {
-    const text = `Ports lose time (${cited}, 2020).\n\nReferences\n${entry}`;
-    const title = /\. ([^.]+)\. [^.]+\.$/.exec(entry)![1]!;
-    const got = await texts(text, ['Ports lose time.', fact('c2', 'x', { citation: { authors: cited, year: '2020' } }), fact('c3', 'x', { citation: { raw: entry, title, authors: listed, year: '2020' } })]);
-    expect(got).toContain(`A work by ${cited} (2020) exists as cited.`);
-    expect(got).toContain(`The work "${title}" by ${listed} (2020) exists as cited.`);
-    expect(got.filter((t) => t.includes('exists as cited'))).toHaveLength(2);
-  });
-
-  it.each([['Smith & Lee', 'Smith, A., & Lee, B. (2020). Slow harbours. Quay Press.'], ['World Bank', 'World Bank. (2020). Slow harbours. Quay Press.'], ['van den Berg', 'Van den Berg, J. (2020). Slow harbours. Quay Press.'], ['Alan Smith', 'Smith, A. (2020). Slow harbours. Quay Press.']])('an in-text citation of an entry that has a titled claim adds nothing: %s', async (cited, entry) => {
-    const text = `Ports lose time (${cited}, 2020).\n\nReferences\n${entry}`;
-    const authors = entry.slice(0, entry.indexOf(' (2020)'));
-    const got = await texts(text, ['Ports lose time.', fact('c2', 'x', { citation: { authors: cited, year: '2020' } }), fact('c3', 'x', { citation: { raw: entry, title: 'Slow harbours', authors, year: '2020' } })]);
-    expect(got.filter((t) => t.includes('exists as cited'))).toEqual([`The work "Slow harbours" by ${authors} (2020) exists as cited.`]);
   });
 
   it('a denial does not stand for what it denies', async () => {

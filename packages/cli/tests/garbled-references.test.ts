@@ -30,7 +30,7 @@ vi.mock('@google/genai', () => ({
 import { guaranteeClaimPerSentence, scan } from '../cli/scan';
 import { toClaimVerdict } from '../cli/verdict';
 import { parseExtractedClaims } from '../providers/extraction-error';
-import { completeReferences, sanitizeCitation } from '../lib/citation';
+import { mergeInTextCitations, sanitizeCitation } from '../lib/citation';
 import { abstainScanWithoutSource, billableVerdictCount } from '../lib/verdict-guard';
 
 const RAW = 'Hartwell, J. and Osei, P. (2021). Sleep debt and quarterly sales performance. Journal of Applied Focus, 12(3), 44-59. https://doi.org/10.5555/fl.2021.99887766';
@@ -127,34 +127,24 @@ describe('a reference whose date is no year stays a reference', () => {
   });
 });
 
-describe('a reference entry read by code', () => {
-  const WHOLE = 'The work "Sleep debt and quarterly sales performance" by Hartwell, J. and Osei, P. (2021), DOI 10.5555/fl.2021.99887766 exists as cited.';
+describe('an in-text citation of a work that has its own claim', () => {
+  const work = (title: string, authors: string, year = '2020') => claimOf({ title, authors, year });
+  const merged = (cited: object, ...works: Array<ReturnType<typeof claimOf>>) => mergeInTextCitations([claimOf(cited), ...works]).length === works.length;
 
-  it('a sentence before a reference is never read as its author (own trial, 2026-12-24)', () => {
-    const claims = completeReferences(`Poor sleep cuts sales. ${RAW}`, [claimOf({ raw: RAW, title: 'Sleep debt and quarterly sales performance', authors: AUTHORS, year: '2021String' })]);
-    expect(claims.map((c) => c.text)).toEqual([WHOLE]);
-    expect(completeReferences(`Poor sleep cuts sales. ${RAW}`, [])).toEqual([]);
-  });
+  it.each([['Reyes et al.', 'Reyes, M., Lind, T., & Roe, J.'], ['Smith & Lee', 'Smith, A., & Lee, B.'], ['World Bank', 'World Bank.'], ['Alan Smith', 'Smith, A.'], ['Kim', 'Kim, J.'], ['LeCun et al.', 'LeCun, Yann, et al.']])(
+    '%s adds nothing to a work by %s', (cited, authors) => {
+      expect(merged({ authors: cited, year: '2020' }, work('Slow harbours', authors))).toBe(true);
+    });
 
-  it('a citation is never given a field of its entry, its DOI included', () => {
-    const [given] = completeReferences(`References\n\n${RAW}`, [claimOf({ authors: AUTHORS, year: '2021' })]);
-    expect(given!.citation).toEqual({ authors: AUTHORS, year: '2021', raw: RAW });
-    expect(given!.text).toBe('A work by Hartwell, J. and Osei, P. (2021) exists as cited.');
-  });
+  it.each([['World Bank', 'World Health Organization'], ['Smith & Lee', 'Smith, A.'], ['Smith', 'Smith, A., & Lee, B.'], ['Reyes et al.', 'Reyes, M.'], ['Kim, S.', 'Kim, J.'], ['Li', 'Lindqvist, P.']])(
+    '%s is kept beside a work by %s', (cited, authors) => {
+      expect(merged({ authors: cited, year: '2020' }, work('Slow harbours', authors))).toBe(false);
+    });
 
-  it('a work by one author does not fit the entry of another whose title holds its words', () => {
-    const text = 'References\nWorld Health Organization. (n.d.). Clinical triage. Geneva Press.\nSmith, J. (2019). Clinical triage in small towns. Quay Press. https://doi.org/10.5555/smith.1';
-    const who = claimOf({ title: 'Clinical triage', authors: 'World Health Organization', year: 'n.d.' });
-    const smith = claimOf({ title: 'Clinical triage in small towns', authors: 'Smith, J.', year: '2019', doi: '10.5555/smith.1' });
-    expect(completeReferences(text, [who, smith]).map((c) => c.text)).toEqual([who.text, smith.text]);
-    expect(completeReferences(text, [who]).map((c) => c.text)).toEqual([who.text, 'A work by Smith, J. (2019) exists as cited.']);
-  });
-
-  it.each([
-    'This study extends Okafor and Lind (2019). Weather data come from ports. Results were mixed.',
-    'We relied on one work. Hartwell, J. (2021). Sleep debt. Quay Press.',
-  ])('a sentence under a heading that names sources is no entry: %s', (line) => {
-    expect(completeReferences(`Sources\n${line}`, [])).toEqual([]);
+  it('is kept when it fits two works, gives another year, or has a DOI of its own', () => {
+    expect(merged({ authors: 'Kim', year: '2020' }, work('Tides of trade', 'Kim, J.'), work('Night cranes', 'Kim, S.'))).toBe(false);
+    expect(merged({ authors: 'Kim', year: '2019' }, work('Tides of trade', 'Kim, J.'))).toBe(false);
+    expect(merged({ authors: 'Kim', year: '2020', doi: '10.5555/fake.9' }, work('Tides of trade', 'Kim, J.'))).toBe(false);
   });
 });
 
@@ -209,8 +199,10 @@ describe('a reference with no title and no DOI', () => {
 
   it('undated, it is not supported either', async () => {
     sdk.extraction = extracted({ ...UNNAMED, year: 'n.d.' });
-    // The input gives no title, year or DOI for it, so it is no citation here; its sentence is checked as written.
+    // This text does not call it undated, so it is no citation of the writer's; its sentence is checked.
     expect((await run()).verifications.c2).toBeUndefined();
+    const undated = await scan('Clinics use AI triage (World Health Organization, n.d.).', 'gemini', undefined, undefined, undefined, undefined, undefined, { grounding: 'parallel', doi: false } as never);
+    expect(undated.verifications.c2).toMatchObject({ status: 'unverified', notCheckable: true });
   });
 
   it('a supported reply with no usable source keeps its own reason', async () => {
