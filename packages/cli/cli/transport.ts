@@ -193,8 +193,34 @@ export async function runScan(
   return run(text, provider, undefined, undefined, undefined, undefined, undefined, { verifyCap: Math.min(DEFAULT_VERIFY_CAP, limit) });
 }
 
+/** Retrievers that only look something up: a DOI register is no web search, and a Gemini verdict may have been given without one. */
+const NOT_A_SEARCH: ReadonlySet<string> = new Set(['gemini-grounding', 'doi-resolver']);
+
 /**
- * Whether verification on this configuration retrieves live sources.
+ * Whether a web search came back for `result`: the engine says so for one of its claims
+ * (`searched`), or a claim names a retriever that always searches, or, on a reply from an
+ * older hosted API, the pages or queries of a search. Google can search and
+ * not say so (24 test calls on 2026-12-24: right answers, a search reported once), so
+ * false means there is nothing to look up, not that nobody searched.
+ */
+export function searchRan(result: Pick<ScanResult, 'verifications' | 'provider'>): boolean {
+  // Perplexity searches on every call, so any claim it checked had a search.
+  const always = /^perplexity/i.test(result.provider ?? '');
+  return Object.values(result.verifications ?? {}).some((v) => {
+    if (!v || typeof v !== 'object') return false;
+    if (always && v.apiError !== true) return true;
+    if (v.searched === true) return true;
+    const retriever = v.provenance?.retriever;
+    if (retriever === 'doi-resolver') return false;
+    if (typeof retriever === 'string' && retriever !== '' && !NOT_A_SEARCH.has(retriever)) return true;
+    return (Array.isArray(v.sources) && v.sources.some((s) => typeof s?.uri === 'string' && s.uri !== ''))
+      || (Array.isArray(v.webSearchQueries) && v.webSearchQueries.length > 0);
+  });
+}
+
+/**
+ * Whether verification on this configuration can retrieve live sources. For what a
+ * finished scan did, ask searchRan.
  *
  * Two providers do. Gemini calls a search tool during verify
  * (services/geminiService.ts, `googleSearch`). Perplexity searches the web on

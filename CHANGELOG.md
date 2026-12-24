@@ -24,11 +24,6 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
-- **With your own Gemini key, Faultline now searches first and judges second** (GoPMO 1.18.11.36). One request asked Gemini to search and judge together, and the newer models then mostly answered without searching, which gives no source and so no verdict. Now one request only searches, a second wording is tried once when the first brings no source, and a separate request judges the claim on what was found, with no search tool. On the same 61 claims (2026-12-24, `gemini-3.5-flash-lite`): 4 of 61 checks had a source in 0.12.4, 163 of 183 (three runs) have one now. True claims that name their subject read supported in 86 of 96 checks, before in 2 of 32, and none read contradicted.
-  - **Cost to your key:** about 0.03 USD a claim in that run, before 0.016, nearly all of it Google's price for searches (0.014 USD each after 5,000 free a month).
-  - **Known limit:** a false sentence that does not say what or whom it is about ("Ninety percent said yes.", "It stands 300 metres tall.") can read supported, because the search finds something else it fits. That happened in 6 of the 24 checks of false claims in that run.
-  - A search that Google blocks or stops reads as not checked, never as "no source found". The three pages shown are the ones most of the findings rest on.
-  - The hosted API runs with `FAULTLINE_GROUNDING=parallel`, which does not use this path and is unchanged. A server without that setting uses it. A key on Google's free tier still gets no search, so its claims read `unverified`.
 - **The production image installs `tsx` at the version in `package-lock.json`.** It asked npm for `^4.21.0` on every build, so two builds of one commit could run different versions.
 - **Nothing is checked that the text does not say.** A claim holding a name, a number, a size word or an address that is not in the submitted text is replaced by the sentence it came from, word for word (or left out when a kept claim already comes from that sentence, which is then re-checked unbilled). A citation keeps only the title, authors, year and venue the text itself gives, outside link addresses, with the year and authors near the title.
 - **AI-tool citation codes and invisible characters are removed before extraction.** ChatGPT's citation spans, `citeturn...`, `genui{...}`, `oaicite` and `【n†source】` marks, private-use and zero-width characters. Joiners that shape a word (Persian, Hindi, joined emoji) stay.
@@ -54,6 +49,41 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - **A first-person sentence the model rewrote as "The author ..." is still checked against its speaker** (founder session 2026-12-02, G16). "I work alongside more than 30 other AI agents." was extracted as "The author works alongside ...", matched no input sentence, skipped the first-person check and the self-copy guard, and was judged supported from a source about a different manager. Three changes: (1) when the opening-characters match finds no input sentence, a content-word fallback maps the claim to the one sentence holding at least 0.6 of its content words with at least 3 shared (a tie maps to none); it is used for the first-person source mark and the self-copy guard's source sentences only, not for the own-link mark or claim context; (2) a claim whose first words are "the author", "the writer" or "the speaker" (not followed by "of"; not as an object or inside quoted speech) is checked as first person; a capitalised name in the claim that the matched sentence lacks keeps the fallback from mapping it; (3) a copy of the text under check (`copyOfInput: true`) never counts as a source naming the speaker. The explanations are unchanged.
 - **A first-person claim that introduces its speaker is checked against that name** (G02). "I'm Emma Sol, an AI, ..." with no context subject read "the text does not name the speaker". With no subject, the gate now takes the name from "I'm <Name>", "I am <Name>" or "my name is <Name>" at the claim's start (2 to 4 capitalised words in any script, possessive kept, never inside quoted speech) and keeps the verdict when a non-copy source names it. The speaker-name check, for a context subject too, now matches whole words with the first letter as written ("Ann" no longer matches "Annual").
 
+## [v0.12.6] — 2026-12-24
+
+A repair of 0.12.5, for scans with your own Gemini key. The hosted API is unchanged. The `faultline-mcp` bin starts as before: `npx -y -p @nxtg/faultline faultline-mcp`, with `FAULTLINE_API_KEY` for the hosted API.
+
+### Fixed
+
+- **The search now reports what a page says, not only its names and figures** (GoPMO 1.18.11.36). The 0.12.5 request sometimes brought back a bare list of names, dates and numbers, and the judge could not tell whether the page confirms or refutes the claim. For "The Great Wall of China is visible from the Moon with the naked eye" that was so in 3 of 16 checks; the other 13 read contradicted, and now 24 of 24 do. On the 61 test claims, three runs, 156 checks (Google refused the other 27, with our project at 1,460 of its 1,500 searches a day): 4 of 135 true claims had no page, before 10 of 159.
+  - **Known limit, not better:** false claims read supported in 5 of 21 checks, in 0.12.5 6 of 24. "It stands in Boston Harbor." did so in 3 of 3, before 1 of 3: it does not say what stands there.
+  - **Known limit, new in that run:** one true sentence read contradicted in one of its three checks ("In it, 76% said ..."). It does not say which survey, and the search found a newer one. Name the subject and the year in the sentence.
+- **A refused search names Google's daily limit.** Google limits searches a day also with billing on (1,500 a day on our own Tier 2 project). The message said to run the scan again shortly.
+
+## [v0.12.5] — 2026-12-24
+
+A repair release: with your own Gemini key, claims now get sources and verdicts. In 0.12.4 most read `unverified`. The `faultline-mcp` bin starts as before: `npx -y -p @nxtg/faultline faultline-mcp`, with `FAULTLINE_API_KEY` for the hosted API.
+
+### Changed
+
+- **With your own Gemini key, Faultline now searches first and judges second** (GoPMO 1.18.11.36). One request asked Gemini to search and judge together, and the newer models then mostly sent no page back, which gives no source and so no verdict. Now one request only searches, a second wording is tried once when the first brings no source, and a separate request judges the claim on what was found, with no search tool. On the same 61 claims, 53 true and 8 false (2026-12-24, `gemini-3.5-flash-lite`; 0.12.4 once, 0.12.5 three times):
+
+  | | 0.12.4 | 0.12.5 |
+  |---|---|---|
+  | checks with a source | 4 of 61 | 163 of 183 |
+  | true claims read supported | 2 of 53 | 133 of 159 |
+  | true claims read contradicted | 1 of 53 | 0 of 159 |
+  | false claims read contradicted | 1 of 8 | 14 of 24 |
+  | false claims read supported | 0 of 8 | 6 of 24 |
+
+  - **Known limit:** a false sentence that does not say what or whom it is about ("Ninety percent said yes.", "It stands 300 metres tall.") can read supported, because the search finds something else it fits. All 6 above are of that kind.
+  - **Cost to your key:** a text with 8 claims takes about 0.22 USD at list prices, before about 0.13 USD. Nearly all of it is Google's price for searches (0.014 USD each after 5,000 free a month).
+  - **With a free key no claim is checked.** Google refuses every request with web search on its free tier (61 of 61). Each claim now says so and names billing; it said "try again shortly".
+  - **The `grounded` field of `verify_claims` says whether a web search came back** (a page, or its queries). It was true for every Gemini scan, also when Google had returned neither.
+  - **Corrected:** the notes of 0.12.4 said the newer Gemini models often answer without searching. That was a wrong conclusion of ours. In 24 test calls (2026-12-24, `gemini-3.1-pro-preview`) the answers were right, on facts the model cannot know by itself, and Google reported a search only once. So that model searches and does not always say so; we did not test the others.
+  - A search that Google blocks or stops reads as not checked, never as "no source found". The three pages shown are the ones most of the findings rest on.
+  - The hosted API runs with `FAULTLINE_GROUNDING=parallel`, which does not use this path and is unchanged. A server without that setting uses it.
+
 ## [v0.12.4] — 2026-12-24
 
 A repair release: your own Gemini key works again. The `faultline-mcp` bin starts as before: `npx -y -p @nxtg/faultline faultline-mcp`, with `FAULTLINE_API_KEY` for the hosted API.
@@ -75,7 +105,7 @@ A repair release: your own Gemini key works again. The `faultline-mcp` bin start
 
 - **Running on your own Gemini key works again** (GoPMO 1.18.11.35). 0.12.3 asked for `gemini-2.5-flash`, which Google no longer offers to newer keys (404), so nothing was checked. The built-in model is now `gemini-3.5-flash-lite`. If Google refuses that one as gone, `gemini-flash-lite-latest` is used and stderr says so; a model you name in `FAULTLINE_GEMINI_MODEL` is never replaced. The hosted API and the website name their models themselves and were not affected.
   - **Cost to your key:** a text with 8 checked claims took 0.02 USD of tokens (2026-12-24, list prices, the same per token as `gemini-2.5-flash`). Google bills each web search on top: 0.014 USD after 5,000 free a month. On `gemini-3.1-pro-preview`, the judge of the hosted API, the same text took 0.12 USD plus searches.
-  - **Known limit:** the newer Gemini models often answer without searching. Faultline gives no verdict without a source, so such a claim reads `unverified`: all 8 in that run. Until the next release changes how it searches, use a hosted key (`FAULTLINE_API_KEY`), or `FAULTLINE_GROUNDING=parallel` with your own `PARALLEL_API_KEY`.
+  - **Known limit:** the newer Gemini models often send no page back (corrected 2026-12-24; it said "answer without searching"). Faultline gives no verdict without a source, so such a claim reads `unverified`: all 8 in that run. Until the next release changes how it searches, use a hosted key (`FAULTLINE_API_KEY`), or `FAULTLINE_GROUNDING=parallel` with your own `PARALLEL_API_KEY`.
 - **A free Gemini key is not enough, and the README and help text no longer say it is.** Google's web search is not part of the free tier (its price page, read 2026-12-24). The README also no longer says that Pro includes an API key.
 - **Garbled references** (GoPMO 1.18.11.7.169). A cited work could be shown as "A work by Hartwell, J. and Osei, P. (2021IndexError: ) exists as cited.": the extraction model ran on inside the `year` field and left out the title and DOI after it, so the DOI was never looked up. Gemini is now asked for the reference as written before its fields, and must give the title or say that none is printed. On 60 extractions of three texts with references, junk in the year went from 36 to 0 and a lost DOI from 27 to 0; with the title required, 90 of 90 printed titles came back (2026-12-24, `gemini-3.5-flash-lite`). A "title" that is only the authors and the year ("Vaswani et al., 2017") is dropped, and authors that only repeat the title ("Magna Carta") are too, and a web address is never a title. A `year` is only ever a year, and a reference dated "n.d." or "in press" stays a reference. Some `output_truncated` and `invalid_output` extraction failures had the same cause.
 - **A reference with no title and no DOI is no longer called supported.** "A work by World Health Organization (2024) exists" is true whatever was cited, so support for it now reads `unverified` with `notCheckable: true` and an explanation that asks for the title or DOI: no risk, never billed. When the search finds nothing by those authors it still reads `referenceNotFound`.

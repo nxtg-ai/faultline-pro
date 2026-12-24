@@ -10,7 +10,7 @@ Forensic verification of AI-generated claims. Extract atomic facts, verify again
 
 > **Release stage: alpha.** Usable today, with sharp edges. Verdict accuracy was measured on the hosted engine, not pre-registered: on 2026-11-06, 0.755 balanced accuracy [0.678, 0.829] on 193 labelled Factcheck-Bench claims (commit `ba11345`, judge model `gemini-2.5-flash`); four runs on that sample read 0.755 to 0.802. The production judge model changed on 2026-11-14 to `gemini-3.1-pro-preview`, and the hosted engine has not been re-measured since. On the same 193 claims, a pre-registered comparison that day, on a local API and not the hosted engine, measured `gemini-3.1-pro-preview` at 0.782 [0.709, 0.851]; it was not shown better than `gemini-2.5-flash` (paired difference +0.031 [-0.011, +0.076]), and a second pre-registered run that day on the same model is invalid under its pre-registration. The 0.755 figure is for the hosted path (Parallel search, Gemini judge), not for a local run on your own provider key. Anything may change before 1.0.
 
-Version in this repo: 0.12.4. The `faultline-mcp` bin first shipped in 0.12.0; 0.12.1 makes it refuse to answer without a key; 0.12.2 makes `scan --input` and `scan --file` run on the hosted API when `FAULTLINE_API_KEY` is set; 0.12.3 adds `faultline audit-report`, a client audit record of a saved scan; 0.12.4 makes your own Gemini key work again. Check what npm serves with `npm view @nxtg/faultline version`.
+Version in this repo: 0.12.6. The `faultline-mcp` bin first shipped in 0.12.0; 0.12.1 makes it refuse to answer without a key; 0.12.2 makes `scan --input` and `scan --file` run on the hosted API when `FAULTLINE_API_KEY` is set; 0.12.3 adds `faultline audit-report`, a client audit record of a saved scan; 0.12.4 makes your own Gemini key work again; 0.12.5 searches the web for each claim with it; 0.12.6 makes that search report what each page says. Check what npm serves with `npm view @nxtg/faultline version`.
 
 ---
 
@@ -24,8 +24,8 @@ faultline scan --input report.txt
 
 Two things to know with your own Gemini key:
 
-- **Turn on billing for the key.** Google's web search is not part of the free tier.
-- **What a check costs your key:** each claim takes one search request, a second one when the first finds no page, and one judge request. In a run of 183 checks (2026-12-24, `gemini-3.5-flash-lite`) that was about 0.03 USD a claim, nearly all of it Google's price for searches past the 5,000 free ones a month. A claim no search finds a source for reads `unverified`.
+- **Turn on billing for the key.** Without billing no claim is checked: Google refuses every request with web search (2026-12-24, 61 of 61). The scan still lists the claims and says why each was not checked.
+- **What a check costs your key:** each claim takes one search request, a second one when the first finds no page, and one judge request. A text with 8 claims costs about 0.22 USD at Google's list prices (0.028 USD a claim in a run of 183 checks, 2026-12-24, `gemini-3.5-flash-lite`), nearly all of it web searches past the 5,000 free ones a month. A claim no search finds a source for reads `unverified`.
 
 With no provider key and no `FAULTLINE_API_KEY`, `scan` and `guard` say that nothing was checked and exit. They do not invent a verdict. `--provider mock` is the explicit, labelled-synthetic option for CI wiring.
 
@@ -170,7 +170,7 @@ See [`examples/ci-integration.yml`](https://github.com/nxtg-ai/faultline-pro/blo
 
 ## MCP Server (`verify_claims`)
 
-This package also ships the `faultline-mcp` bin: an MCP stdio server with one tool, `verify_claims`, for Claude Code, Cursor and any MCP client. It is the server from `packages/mcp`, with the same tool contract as the hosted MCP endpoint at `POST https://faultline-api.fly.dev/mcp` (Streamable HTTP, `x-api-key` header). On a hosted scan the result also carries `billing`. The bin ships from `@nxtg/faultline@0.12.0`; the current release is `@nxtg/faultline@0.12.4`, and 0.12.1 and later refuse a call made without a key. 0.11.1 and earlier do not have the bin.
+This package also ships the `faultline-mcp` bin: an MCP stdio server with one tool, `verify_claims`, for Claude Code, Cursor and any MCP client. It is the server from `packages/mcp`, with the same tool contract as the hosted MCP endpoint at `POST https://faultline-api.fly.dev/mcp` (Streamable HTTP, `x-api-key` header). On a hosted scan the result also carries `billing`. The bin ships from `@nxtg/faultline@0.12.0`; the current release is `@nxtg/faultline@0.12.6`, and 0.12.1 and later refuse a call made without a key. 0.11.1 and earlier do not have the bin.
 
 **Run it with a key.** One command, nothing to install first. The MCP client starts the server over stdio and passes the key in its environment:
 

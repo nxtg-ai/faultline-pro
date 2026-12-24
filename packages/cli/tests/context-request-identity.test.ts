@@ -20,6 +20,10 @@
  * code by scripts/lib/request-capture.mjs captureScanRequests. A paragraph whose
  * claims have no reference word must send exactly those requests and no context
  * call; the own-link line appears only for a claim whose sentence links its source.
+ *
+ * Changed in both fixtures since the capture, by replacing exactly these and nothing else
+ * (2026-12-24, GoPMO 1.18.11.7.162): the rule of the parallel judge (KNOWING_JUDGE_RULE), the
+ * two Google search wordings of 0.12.6, and a link in a Parallel search, now read as its text.
  */
 // Validates: context-fields pre-registration, items 4, 5 and 6 (docs/research/2026-11-25-context-fields/PREREG.md)
 import { describe, it, expect, beforeAll, afterEach } from 'vitest';
