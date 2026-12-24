@@ -67,6 +67,15 @@ beforeEach(() => {
 afterEach(() => { vi.restoreAllMocks(); });
 
 describe('the search', () => {
+  // 0.12.5 asked for "the exact figures, dates and names": some replies (3 of 16 for one sentence) were a bare list of them, and nothing for the judge to weigh.
+  it('both wordings ask what each page says about the claim, in a full sentence', async () => {
+    sdk.searches = [search('none', [], 100), search(FOUND, [PAGE], 200)];
+    await run();
+    const asked = requests().filter((r) => requestKind(r) === 'search').map((r) => r.contents);
+    expect(asked).toHaveLength(2);
+    for (const text of asked) expect(text).toMatch(/what it says about the claim, in a full sentence/);
+  });
+
   it('a first search with a source is the only one', async () => {
     sdk.searches = [search(FOUND, [PAGE], 100), search('unused', [PAGE], 200)];
     const { result } = await run();
@@ -167,6 +176,7 @@ describe('a search Google refuses with a 429, as it does for every search on a f
     expect(kinds()).toEqual(['search']);
     expect(result).toMatchObject({ status: 'unverified', apiError: true, apiErrorReason: 'rate_limited', explanation: SEARCH_REFUSED_EXPLANATION, sources: [] });
     expect(SEARCH_REFUSED_EXPLANATION).toMatch(/not part of Google's free tier: turn on billing/);
+    expect(SEARCH_REFUSED_EXPLANATION).toMatch(/daily limit on searches at midnight Pacific/);
     expect(isBillableVerdict(result)).toBe(false);
   });
 

@@ -7,6 +7,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [v0.12.6] — 2026-12-24
+
+A repair of 0.12.5, for scans with your own Gemini key. The hosted API is unchanged. The `faultline-mcp` bin starts as before: `npx -y -p @nxtg/faultline faultline-mcp`, with `FAULTLINE_API_KEY` for the hosted API.
+
+### Fixed
+
+- **The search now reports what a page says, not only its names and figures** (GoPMO 1.18.11.36). The 0.12.5 request sometimes brought back a bare list of names, dates and numbers, and the judge could not tell whether the page confirms or refutes the claim. For "The Great Wall of China is visible from the Moon with the naked eye" that was so in 3 of 16 checks; the other 13 read contradicted, and now 24 of 24 do. On the 61 test claims, three runs, 156 checks (Google refused the other 27, with our project at 1,460 of its 1,500 searches a day): 4 of 135 true claims had no page, before 10 of 159.
+  - **Known limit, not better:** false claims read supported in 5 of 21 checks, in 0.12.5 6 of 24. "It stands in Boston Harbor." did so in 3 of 3, before 1 of 3: it does not say what stands there.
+  - **Known limit, new in that run:** one true sentence read contradicted in one of its three checks ("In it, 76% said ..."). It does not say which survey, and the search found a newer one. Name the subject and the year in the sentence.
+- **A refused search names Google's daily limit.** Google limits searches a day also with billing on (1,500 a day on our own Tier 2 project). The message said to run the scan again shortly.
+
 ## [v0.12.5] — 2026-12-24
 
 A repair release: with your own Gemini key, claims now get sources and verdicts. In 0.12.4 most read `unverified`. The `faultline-mcp` bin starts as before: `npx -y -p @nxtg/faultline faultline-mcp`, with `FAULTLINE_API_KEY` for the hosted API.
