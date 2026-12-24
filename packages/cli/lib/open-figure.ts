@@ -72,9 +72,6 @@ export function onlyRounded(claimText: string, explanation: string): boolean {
   return others.length > 0 && others.every((f) => own.some((o) => sameUnit(o, f) && roundsTo(o.value, f)));
 }
 
-/** Added to the judge's explanation when its source only rounds the text's figure. */
-export const ROUNDED_NOTE = 'The source gives the same figure, rounded.';
-
 /** The Gemini responseSchema for the open-figure question. */
 export const GEMINI_OPEN_FIGURE_SCHEMA = {
   type: 'OBJECT',

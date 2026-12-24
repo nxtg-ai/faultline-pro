@@ -269,15 +269,33 @@ export function splitSentences(text: string): string[] {
 /** Every sentence of the text in order, headings included and marked. */
 function sentencesOf(text: string): Array<{ text: string; heading: boolean }> {
   const blocks = blocksOf(text);
-  let listed = false;
-  return blocks.flatMap((block, i) => {
-    // Only under a heading that announces a source list: "Capital: [Munich](https://...)" elsewhere is a fact.
-    if (SOURCES_HEADING.test(block.text.trim())) listed = true;
-    else if (listed && isSourceListEntry(block.text)) return [];
-    else if (block.text.trim() !== '') listed = false;
-    return sentencesOfBlock(block.text).map((s) => ({ text: s, heading: blocks.length > 1 && isHeading(s, block, blocks[i + 1]) }));
+  const listed = new Set(sourceListOf(blocks));
+  return blocks.flatMap((block, i) => (listed.has(block) ? []
+    : sentencesOfBlock(block.text).map((s) => ({ text: s, heading: blocks.length > 1 && isHeading(s, block, blocks[i + 1]) }))));
+}
+
+/**
+ * The lines of the text's source lists. Only under a heading that announces one: "Capital:
+ * [Munich](https://...)" elsewhere is a fact. The list goes on to the first line that is neither
+ * an item nor an entry; an item in it that states something is no entry and is still checked.
+ */
+function sourceListOf(blocks: readonly Block[]): Block[] {
+  let under = false;
+  return blocks.filter((block) => {
+    const text = block.text.trim();
+    if (SOURCES_HEADING.test(text)) { under = true; return false; }
+    const entry = isSourceListEntry(text);
+    if (text !== '' && !entry && block.kind !== 'item') under = false;
+    return under && entry;
   });
 }
+
+/** True for a claim that only repeats a line of a source list, its address kept or left out. */
+function isListedSource(listed: readonly string[], claimText: string): boolean {
+  const claim = plainLine(claimText);
+  return claim !== '' && listed.some((line) => line === claim || line.startsWith(`${claim} (`));
+}
+const plainLine = (line: string): string => normaliseForMatch(withoutLinks(line).replace(LIST_MARK, '').replace(/[*_`]/g, '')).replace(/\.$/, '').toLowerCase();
 
 /** A line that announces a list of sources: "**Sources**", "## References:". */
 const SOURCES_HEADING = /^#{0,6}\s*[*_]{0,3}(?:sources?|references?|bibliography|further reading|quellen)[*_]{0,3}:?[*_]{0,3}$/iu;
@@ -427,7 +445,7 @@ const TITLE_SMALL_WORDS: ReadonlySet<string> = new Set(['a', 'an', 'the', 'of', 
 /** "Harbour Museum: [The raising](https://...) (divers, salvage)": who published it, its linked title, perhaps a note. */
 const SOURCE_LIST_ENTRY = /^(?:[-*+\u2022]\s+|\d{1,3}[.)]\s+)?([^:.!?[\]()\n]{1,60}):\s*\[([^[\]\n]{1,200})\]\([^()\s]{1,2048}\)\s*(?:\([^()\n]{0,120}\))?\.?$/u;
 
-/** True for a line of a source list (sentencesOf asks only under a heading that announces one). A title that states something (a verb, money, a share) is still checked. */
+/** True for a line of a source list (asked only under a heading that announces one, sourceListOf). A title that states something (a verb, money, a share) is still checked. */
 function isSourceListEntry(sentence: string): boolean {
   const m = SOURCE_LIST_ENTRY.exec(sentence.trim());
   return m !== null && m[1]!.trim().split(/\s+/).every((w) => /^[\p{Lu}\p{N}]/u.test(w) || TITLE_SMALL_WORDS.has(w)) && !/[$\u20ac\u00a3\u00a5%]/.test(m[2]!) && !HEADLINE_VERB.test(m[2]!);
@@ -1287,7 +1305,8 @@ async function claimsOfText(input: string, provider: Pick<LLMProvider, 'extractC
   try {
     // AI-tool leftovers (citation codes, invisible characters) are not the writer's words: no model and no sentence sees them.
     const text = stripAiMarkup(input);
-    const extracted = (await provider.extractClaims(text)).filter((c) => isCitationClaim(c) || !(isBareLink(c.text) || isInventedLabel(text, c.text)));
+    const listed = sourceListOf(blocksOf(text)).map((block) => plainLine(block.text));
+    const extracted = (await provider.extractClaims(text)).filter((c) => isCitationClaim(c) || !(isBareLink(c.text) || isInventedLabel(text, c.text) || isListedSource(listed, c.text)));
     const grounded = groundClaims(text, extracted, sentencesOf(text).map((s) => s.text)).filter((c) => !isNamedSourceOnly(text, c));
     const covered = guaranteeFactCoverage(text, inWritersWords(text, mergeRepeatedCitations(grounded)));
     return markSourceSentences(text, markFirstPersonSources(text, markOwnLinks(text, await addClaimContext(text, covered, provider))));

@@ -85,12 +85,25 @@ describe('2. citation codes an AI tool leaves behind are never checked', () => {
     for (const heading of ['**Sources**', '**Sources:**', '## References', 'Sources:']) expect(splitSentences(`The ship sank in 1628.\n\n${heading}\n\n${list.join('\n')}`)).toEqual(['The ship sank in 1628.']);
     const facts = ['- Population: [120 million](https://p.example)', '- Capital city: [Munich](https://c.example)', '- WHO: [Coffee causes cancer in adults](https://w.example)'];
     expect(splitSentences(`The country in short.\n\n${facts.join('\n')}`).filter((s) => s.includes(']('))).toHaveLength(3);
+    // A title that states something stays checked and does not end the list.
+    expect(splitSentences(`The ship sank in 1628.\n\n**Sources**\n\n- WHO: [Coffee is harmless](https://w.example)\n${list.join('\n')}`)).toEqual(['The ship sank in 1628.', expect.stringContaining('Coffee is harmless')]);
     // A linked statement and a line of prose after the list are still checked.
     const mixed = splitSentences(`The ship sank in 1628.\n\n**Sources**\n\n${list[0]}\n- Harbour Museum: [Visits rose in 2025](https://h.example/a)\n\nThe museum opened in 1990.`);
     expect(mixed).toHaveLength(3);
     const t = Date.now();
     splitSentences(`Sources\n\n- A: [${'x '.repeat(3000)}](https://h.example/${'a'.repeat(3000)}`);
     expect(Date.now() - t).toBeLessThan(500);
+  });
+
+  it('a line of the source list that the extraction returns, with or without its address, is no claim', async () => {
+    const line = 'Harbour Museum: [The raising](https://h.example/raising) (divers, salvage)';
+    const texts = ['The ship sank in 1628.', line, 'Harbour Museum: The raising (divers, salvage)', 'Harbour Museum: The raising', 'The museum opened in 1990.'];
+    registerProvider('source-list-fixture', () => ({ name: 'f', modelId: 'm', extractClaims: async () => texts.map((text, i) => ({ id: `c${i + 1}`, text, type: 'fact', importance: 3 })), verifyClaim: async (c: Claim) => ({ claimId: c.id, status: 'unverified', explanation: 'x', sources: [] }) }) as never);
+    const saved = process.env.GEMINI_API_KEY; process.env.GEMINI_API_KEY = 'k';
+    try {
+      const r = await scan(`The ship sank in 1628. The museum opened in 1990.\n\n**Sources**\n\n- ${line}\n- Harbour Herald: [Visits](https://h.example/v)`, 'source-list-fixture');
+      expect(r.claims.map((c) => c.text)).toEqual(['The ship sank in 1628.', 'The museum opened in 1990.']);
+    } finally { if (saved === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = saved; }
   });
 });
 

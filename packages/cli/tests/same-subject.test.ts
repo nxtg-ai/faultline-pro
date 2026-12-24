@@ -9,7 +9,7 @@ import { isInventedLabel, scan } from '../cli/scan';
 import { registerProvider } from '../providers/registry';
 import { sameSubjectAnswerOf, sameSubjectPrompt, claimQuestionOf, claimQuestionPrompt, secondOpinionOf, secondOpinionPrompt } from '../lib/claim-context';
 import { isBillableVerdict, OTHER_SUBJECT_EXPLANATION, SUBJECT_UNKNOWN_EXPLANATION, KNOWN_RIGHT_NOTE, SECOND_OPINION_NOTE } from '../lib/verdict-guard';
-import { ROUNDED_NOTE, onlyRounded } from '../lib/open-figure';
+import { onlyRounded } from '../lib/open-figure';
 import { askClaimQuestion, askSameSubject, askSecondOpinion } from '../services/geminiService';
 import { captureUsage } from '../lib/usage-sink';
 import type { Claim, Source, VerificationResult } from '../types';
@@ -193,11 +193,13 @@ describe('a source that only rounds the text\'s figure', () => {
     ['Fee revenue rose.', 'It fell.'],
   ])('is not made of another figure: %s / %s', (text, why) => expect(onlyRounded(text, why)).toBe(false));
 
-  it('reads supported, with a note, when the second opinion agrees; the figures alone never decide', async () => {
-    const run = (text: string, explanation: string, verdict: string) => retrieveThenVerify({ ...claim, text }, { name: 'judge', modelId: 'm', verifyClaimGrounded: async () => ({ claimId: 'c1', status: 'contradicted', explanation, sources: [SOURCE] }), askSameSubject: async () => 'yes', askClaimQuestion: async () => ({ question: 'q', queries: ['q'] }), askSecondOpinion: async () => ({ verdict, fact: 'f', sources: [SOURCE] }) } as never, 'gemini', { ...(retriever as object), lookUp: async () => [SOURCE] } as never);
-    expect(await run('Output rose 10.3%.', 'It rose 10%.', 'supported')).toMatchObject({ status: 'supported', explanation: `It rose 10%. ${ROUNDED_NOTE}` });
+  it('reads supported only on a page the second opinion found, with its fact; the figures alone never decide', async () => {
+    const PAGE: Source = { title: 'Annual report', uri: 'https://report.example', snippet: 'up 10.3%' };
+    const run = (text: string, explanation: string, verdict: string, pages: Source[]) => retrieveThenVerify({ ...claim, text }, { name: 'judge', modelId: 'm', verifyClaimGrounded: async () => ({ claimId: 'c1', status: 'contradicted', explanation, sources: [SOURCE] }), askSameSubject: async () => 'yes', askClaimQuestion: async () => ({ question: 'q', queries: ['q'] }), askSecondOpinion: async () => ({ verdict, fact: 'It rose 10.3%.', sources: pages }) } as never, 'gemini', { ...(retriever as object), lookUp: async () => [PAGE] } as never);
+    expect(await run('Output rose 10.3%.', 'It rose 10%.', 'supported', [PAGE])).toMatchObject({ status: 'supported', explanation: 'It rose 10.3%.', sources: [PAGE] });
+    expect((await run('Output rose 10.3%.', 'It fell 10%.', 'supported', [])).status).toBe('mixed');
     for (const [text, why] of [['Sales rose 10.3% in 2023.', 'Sales fell 10% in 2023.'], ['Net loss was $4.6 million.', 'It was a net profit of $5 million.'], ['Revenue was $1.4 billion.', 'Revenue was $1 billion.']]) {
-      for (const verdict of ['contradicted', 'unknown']) expect((await run(text!, why!, verdict)).status).toBe('contradicted');
+      for (const verdict of ['contradicted', 'unknown']) expect((await run(text!, why!, verdict, [PAGE])).status).toBe('contradicted');
     }
   });
 });
