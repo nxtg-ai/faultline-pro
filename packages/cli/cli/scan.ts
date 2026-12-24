@@ -505,12 +505,24 @@ const wordRun = (text: string): string => ` ${(text.replace(/%[0-9a-f]{2}/giu, '
 /**
  * True when a claim's words stand in the text only inside an address: a model read them out of a
  * link ("harbour trends 2026" from ".../harbour-trends-2026"), and the writer says nothing of the kind.
- * A claim that holds an address or a domain itself is not such a one. A sentence that loses its
- * only claim this way is still checked as written (guaranteeFactCoverage).
+ * A claim that holds an address or a domain itself is not such a one. An address ends at a table
+ * bar or a quote mark, so the next cell is the writer's. The sentence is still checked as written
+ * (guaranteeFactCoverage, or sentencesInstead when no other fact is left).
  */
 export function isReadFromAddress(text: string, claimText: string): boolean {
   const claim = wordRun(claimText);
-  return claim.trim() !== '' && claim === wordRun(withoutAddresses(claimText)) && wordRun(text).includes(claim) && !wordRun(withoutAddresses(text)).includes(claim);
+  return claim.trim() !== '' && claim === wordRun(withoutAddresses(claimText)) && wordRun(text).includes(claim)
+    && !wordRun(withoutAddresses(text.replace(/[|"]/g, ' '))).includes(claim);
+}
+
+/** The text's sentences in place of `count` facts read out of its addresses: that many are claims like any other, further ones free re-checks. */
+function sentencesInstead(text: string, claims: Claim[], count: number): Claim[] {
+  let left = count;
+  return guaranteeClaimPerSentence(text, claims).map((claim) => {
+    if (claim.coverageRecheck !== true || left-- <= 0) return claim;
+    const { coverageRecheck: _free, ...own } = claim;
+    return own;
+  });
 }
 
 /** True when a claim is a label a model made for a bare address: it only names a source, and the text does not hold it. */
@@ -1320,9 +1332,13 @@ async function claimsOfText(input: string, provider: Pick<LLMProvider, 'extractC
     // AI-tool leftovers (citation codes, invisible characters) are not the writer's words: no model and no sentence sees them.
     const text = stripAiMarkup(input);
     const listed = sourceListOf(blocksOf(text)).map((block) => plainLine(block.text));
-    const extracted = (await provider.extractClaims(text)).filter((c) => isCitationClaim(c) || !(isBareLink(c.text) || isInventedLabel(text, c.text) || isReadFromAddress(text, c.text) || isListedSource(listed, c.text)));
-    const grounded = groundClaims(text, extracted, sentencesOf(text).map((s) => s.text)).filter((c) => !isNamedSourceOnly(text, c));
-    const covered = guaranteeFactCoverage(text, inWritersWords(text, mergeRepeatedCitations(grounded)));
+    const extracted = (await provider.extractClaims(text)).filter((c) => isCitationClaim(c) || !(isBareLink(c.text) || isInventedLabel(text, c.text) || isListedSource(listed, c.text)));
+    const stated = extracted.filter((c) => isCitationClaim(c) || !isReadFromAddress(text, c.text));
+    const facts = (list: Claim[]): number => list.filter((c) => c.type === 'fact').length;
+    const grounded = groundClaims(text, stated, sentencesOf(text).map((s) => s.text)).filter((c) => !isNamedSourceOnly(text, c));
+    const own = inWritersWords(text, mergeRepeatedCitations(grounded));
+    // The reply did hold facts, all of them read out of addresses: that is no failed extraction.
+    const covered = facts(stated) === 0 && facts(extracted) > 0 ? sentencesInstead(text, own, facts(extracted)) : guaranteeFactCoverage(text, own);
     return markSourceSentences(text, markFirstPersonSources(text, markOwnLinks(text, await addClaimContext(text, covered, provider))));
   } finally {
     forgetTexts();

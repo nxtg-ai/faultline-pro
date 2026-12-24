@@ -275,6 +275,31 @@ describe('a bare address never becomes a claim with a label of ours', () => {
     expect(isReadFromAddress('Mooring fees rose 5%. https://example.org/mooring-fees-rose-5', 'Mooring fees rose 5%')).toBe(false);
   });
 
+  it('an address ends at a table bar and at a quote mark: the next cell is the writer\'s', () => {
+    for (const t of ['|https://example.org/a|Harbour fees rose 5% in Oslo|', '{"url":"https://example.org/a","text":"Harbour fees rose 5% in Oslo"}']) expect(isReadFromAddress(t, 'Harbour fees rose 5% in Oslo')).toBe(false);
+  });
+
+  it.each([
+    ['The company closed its Oslo office last year (https://example.org/northwind-closed-oslo-office).', ['Northwind closed Oslo office'], 1],
+    ['The company closed its Oslo office last year (https://example.org/northwind-closed-oslo-office). Its fleet grew to 40 ships in 2025.', ['Northwind closed Oslo office'], 1],
+    ['https://example.org/harbour-gift-trends-2026', ['harbour gift trends 2026'], 0],
+  ])('scan(): when that wording was the only fact, the text\'s own sentences are checked: %s', async (text, extracted, billed) => {
+    registerProvider('only-address-fixture', () => ({
+      name: 'Only address fixture', modelId: 'fixture-v1',
+      extractClaims: async (): Promise<Claim[]> => extracted.map((t, i) => ({ id: `c${i + 1}`, text: t, type: 'fact', importance: 2 })),
+      verifyClaim: async (c: Claim) => ({ claimId: c.id, status: 'supported', explanation: 'ok', sources: [] }),
+      generateCritiqueAndPrompt: async () => ({ critique: '', improvedPrompt: '' }),
+    }) as never);
+    const saved = process.env.GEMINI_API_KEY; process.env.GEMINI_API_KEY = 'fixture-unused';
+    try {
+      const { claims } = await scan(text, 'only-address-fixture');
+      expect(claims.map((c) => c.text)).not.toContain(extracted[0]);
+      expect(claims.filter((c) => c.coverageRecheck !== true)).toHaveLength(billed);
+      if (billed > 0) expect(claims[0]!.text).toContain('The company closed its Oslo office last year');
+      if (text.includes('fleet')) expect(claims.some((c) => c.text.includes('40 ships') && c.coverageRecheck === true)).toBe(true);
+    } finally { if (saved === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = saved; }
+  });
+
   it('scan(): the address wording is dropped; a sentence whose only claim it was is checked as written', async () => {
     registerProvider('address-fixture', () => ({
       name: 'Address fixture', modelId: 'fixture-v1',
