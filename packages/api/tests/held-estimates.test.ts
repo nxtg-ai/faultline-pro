@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import type { Claim } from '@nxtg/faultline/types.js';
 import { extractForFullScan, splitSentences } from '@nxtg/faultline/cli/scan.js';
 import { registerProvider } from '@nxtg/faultline/providers/registry.js';
-import { estimateBytes, getFullScanJobStore, MAX_ESTIMATE_BYTES, resetFullScanJobStore } from '../src/store/full-scan-jobs.js';
+import { ESTIMATE_TTL_MS, estimateBytes, getFullScanJobStore, MAX_ESTIMATE_BYTES, resetFullScanJobStore } from '../src/store/full-scan-jobs.js';
 
 const NAME = 'held-estimates-fixture';
 let said: Claim[] = [];
@@ -74,6 +74,43 @@ describe('held estimates', () => {
     expect(held.reduce((sum, e) => sum + estimateBytes(e), 0)).toBeLessThanOrEqual(MAX_ESTIMATE_BYTES);
   }, 20_000); // Thirty extractions.
 
+  // Sentences that stand 16 times are held as lists, 17 times are gathered (cli/scan.ts).
+  it.each([1, 2, 16, 17])('counts at least what an estimate takes when each sentence stands %i times', async (times) => {
+    const text = (n: number): string => {
+      let out = `Edition ${n} is out. `;
+      for (let i = 0; out.length < 20_000; i++) out += `Up a${i % 100}b${Math.floor(i / 100)}. `.repeat(times);
+      return out;
+    };
+    await hold(text(-1));
+    const before = await heap();
+    const start = getFullScanJobStore().estimateBytesHeld();
+    for (let i = 0; i < 6; i++) await hold(text(i));
+    said = [];
+    const taken = await heap() - before;
+    expect(taken).toBeGreaterThan(6 * 40_000);
+    expect(taken).toBeLessThanOrEqual(getFullScanJobStore().estimateBytesHeld() - start + 300_000);
+  }, 20_000); // Seven extractions.
+
+  it('an estimate counts the same when it is dropped as when it was added, also after a job took its claims', () => {
+    const store = getFullScanJobStore();
+    const text = 'Cranes rose in May. '.repeat(50);
+    const claims: Claim[] = [{ id: 'c1', text: 'Cranes rose in May.', type: 'fact', importance: 3 }];
+    const start = Date.now();
+    const make = () => store.createEstimate({ keyId: 'k', userRef: 'u', provider: NAME, claims: [...claims], text, factClaims: 1, notCheckable: 0, units: 1 }, start);
+    const one = make();
+    const each = store.estimateBytesHeld();
+    expect(each).toBe(estimateBytes({ text, claims }));
+    for (let i = 0; i < 20; i++) store.finish(store.startJob(make(), { idempotencyKey: `i${i}`, tier: 'pro', spendCapTier: 'pro' }, start), 'stopped');
+    one.claims!.push(...claims);
+    expect(store.estimateBytesHeld()).toBeGreaterThan(each);
+    expect(store.estimateBytesHeld()).toBeLessThan(2 * each + 20 * 20_000);
+    expect(store.getEstimate(one.estimateId, start + ESTIMATE_TTL_MS)).toBeUndefined();
+    make();
+    // Ten minutes after the last pruning, expired estimates go.
+    store.createEstimate({ keyId: 'k', userRef: 'u', provider: NAME, claims: [], text: '', factClaims: 0, notCheckable: 0, units: 0 }, start + 2 * ESTIMATE_TTL_MS);
+    expect(store.estimateBytesHeld()).toBe(estimateBytes({ text: '', claims: [] }));
+  });
+
   it('counts a claim that gathers its sentences without gathering them', () => {
     let gathered = 0;
     const claim = { id: 'c1', text: 'Up 5.', type: 'fact', importance: 3, get sourceSentences() { gathered++; return []; } } as Claim;
@@ -86,8 +123,9 @@ describe('held estimates', () => {
   it('counts context and citation', () => {
     const claim: Claim = { id: 'c1', text: 'It rose.', type: 'fact', importance: 3 };
     const bare = estimateBytes({ text: '', claims: [claim] });
-    expect(estimateBytes({ text: '', claims: [{ ...claim, context: { subject: 'x'.repeat(1000) } }] })).toBeGreaterThan(bare + 2000);
-    expect(estimateBytes({ text: '', claims: [{ ...claim, citation: { raw: 'x'.repeat(1000) } }] })).toBeGreaterThan(bare + 2000);
+    expect(estimateBytes({ text: '', claims: [{ ...claim, context: { subject: 'x'.repeat(1000) } }] })).toBeGreaterThan(bare + 1000);
+    expect(estimateBytes({ text: '', claims: [{ ...claim, citation: { raw: 'x'.repeat(1000) } }] })).toBeGreaterThan(bare + 1000);
+    expect(estimateBytes({ text: '', claims: [{ ...claim, text: 'М'.repeat(1000) }] })).toBeGreaterThan(bare + 1900);
     expect(estimateBytes({ text: undefined, claims: undefined })).toBeLessThan(20_000);
   });
 });

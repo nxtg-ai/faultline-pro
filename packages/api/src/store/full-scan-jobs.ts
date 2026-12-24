@@ -133,6 +133,8 @@ export interface FullScanEstimate {
   provider: string;
   createdAt: number;
   expiresAt: number;
+  /** What it counts towards MAX_ESTIMATE_BYTES: taken off again as it was added. */
+  heldBytes: number;
   factClaims: number;
   notCheckable: number;
   units: number;
@@ -585,31 +587,38 @@ function probeRow(): string {
 
 const scopeKey = (keyId: string, value: string): string => `${keyId}\u0000${value}`;
 
-/** What an estimate takes beside its text and claims, in bytes. */
+/** What an estimate takes beside its text and claims, in bytes; also one whose claims a job has taken. */
 const ESTIMATE_BYTES = 12_000;
-/** What an object, a claim's fields and its place in the text take beside their characters, in bytes. */
-const CLAIM_BYTES = 900;
+/** What a claim takes beside its characters: the object, its fields and one source sentence. */
+const CLAIM_BYTES = 650;
+/** What each further source sentence takes that a claim holds as a list. */
+const SENTENCE_BYTES = 320;
 /** What a claim takes that gathers its source sentences when asked (cli/scan.ts withSourceSentences), beside one bit for each sentence. */
-const GATHERED_BYTES = 1_200;
-/** What the sentences behind such claims take together, for each character of the text: none is shorter than a few. */
-const SENTENCES_BYTES_PER_CHAR = 50;
+const GATHERED_BYTES = 700;
+/** What the sentences behind such claims take together, for each character of the text: a sentence has five or more. */
+const SENTENCES_BYTES_PER_CHAR = 65;
 
-/** The memory an estimate takes at most, in bytes: two for each character it holds, and what is around them. */
+/** A string of Latin letters takes one byte for each character, any other two. */
+const stringBytes = (text: string): number => (/[^\x00-\xff]/.test(text) ? 2 : 1) * text.length;
+
+/** The memory an estimate takes at most, in bytes. */
 export function estimateBytes(estimate: Pick<FullScanEstimate, 'text' | 'claims'>): number {
-  const claims = estimate.claims ?? [];
-  let bytes = ESTIMATE_BYTES + 2 * (estimate.text?.length ?? 0);
+  const { text = '', claims = [] } = estimate;
+  // Twice: the sentences are read from a copy without the marks AI tools leave, where the text has any.
+  let bytes = ESTIMATE_BYTES + 2 * stringBytes(text);
   let gathers = false;
   for (const claim of claims) {
-    const { text, context, citation } = claim;
-    bytes += CLAIM_BYTES + 2 * text.length;
-    if (context) bytes += 100 + 2 * Object.values(context).reduce((sum, value) => sum + String(value).length, 0);
-    if (citation) bytes += 200 + 2 * Object.values(citation).reduce((sum, value) => sum + String(value).length, 0);
-    if (Object.getOwnPropertyDescriptor(claim, 'sourceSentences')?.get) {
+    bytes += CLAIM_BYTES + stringBytes(claim.text);
+    for (const fields of [claim.context, claim.citation]) {
+      if (fields) bytes += 200 + Object.values(fields).reduce((sum: number, value) => sum + 50 + stringBytes(String(value)), 0);
+    }
+    const sentences = Object.getOwnPropertyDescriptor(claim, 'sourceSentences');
+    if (sentences?.get) {
       gathers = true;
       bytes += GATHERED_BYTES + claims.length / 8;
-    }
+    } else if (Array.isArray(sentences?.value)) bytes += SENTENCE_BYTES * Math.max(0, sentences.value.length - 1);
   }
-  return gathers ? bytes + SENTENCES_BYTES_PER_CHAR * (estimate.text?.length ?? 0) : bytes;
+  return gathers ? bytes + SENTENCES_BYTES_PER_CHAR * text.length : bytes;
 }
 
 function emptyReasons(): Record<UnservedReason, number> {
@@ -671,11 +680,17 @@ class FullScanJobStore {
       estimateId: `fse_${hex32()}`,
       createdAt: now,
       expiresAt: now + ESTIMATE_TTL_MS,
+      heldBytes: estimateBytes(input),
     };
     this.estimates.set(estimate.estimateId, estimate);
-    this.heldEstimateBytes += estimateBytes(estimate);
+    this.heldEstimateBytes += estimate.heldBytes;
     this.evictEstimatesOverBudget();
     return estimate;
+  }
+
+  /** What all held estimates count together. */
+  estimateBytesHeld(): number {
+    return this.heldEstimateBytes;
   }
 
   /** The estimate, or undefined when unknown or past its 30 minutes. */
@@ -689,7 +704,7 @@ class FullScanJobStore {
   }
 
   private dropEstimate(estimate: FullScanEstimate): void {
-    this.heldEstimateBytes -= estimateBytes(estimate);
+    this.heldEstimateBytes -= estimate.heldBytes;
     this.estimates.delete(estimate.estimateId);
   }
 
@@ -761,9 +776,11 @@ class FullScanJobStore {
       status: 'queued',
       controller: new AbortController(),
     };
-    this.heldEstimateBytes -= estimateBytes(estimate);
     estimate.claims = undefined;
     estimate.text = undefined;
+    // The job has the claims now; the estimate itself is held on, to answer estimate_used.
+    this.heldEstimateBytes -= estimate.heldBytes - ESTIMATE_BYTES;
+    estimate.heldBytes = ESTIMATE_BYTES;
     estimate.startedBy = { idempotencyKey: opts.idempotencyKey, jobId: job.jobId };
     this.jobs.set(job.jobId, job);
     this.idempotency.set(scopeKey(job.keyId, job.idempotencyKey), job.jobId);

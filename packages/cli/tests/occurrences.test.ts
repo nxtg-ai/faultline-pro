@@ -4,6 +4,8 @@ import { describe, it, expect } from 'vitest';
 import * as fc from 'fast-check';
 import type { Claim } from '../types';
 import { distinct, highest, occurrencesOf, Places, sharedWords } from '../lib/occurrences';
+import { groundClaims } from '../lib/claim-grounding';
+import { holdsOwnLink, withoutAddresses, withoutLinks, withoutUrls } from '../lib/claim-context';
 import { guaranteeClaimPerSentence, markSourceSentences, publicClaims, sentenceIndexesOfClaim, sentenceIndexesOfClaimWithFallback, splitSentences } from '../cli/scan';
 
 const short = fc.string({ unit: fc.constantFrom('a', 'b', ' ', 'é', '\u{1F600}'), maxLength: 8 });
@@ -106,5 +108,29 @@ describe('claims matched to sentences', () => {
   it('a claim as callers see it has no source sentences, and its other fields in their order', () => {
     const [a] = markSourceSentences('It fell in May.', [{ ...claim('a', 'It fell in May.'), ownLink: true }]);
     expect(JSON.stringify(publicClaims([a!]))).toBe('[{"id":"a","text":"It fell in May.","type":"fact","importance":4,"ownLink":true}]');
+  });
+});
+
+describe('texts read the short way or in pieces', () => {
+  it('an address is taken out wherever one stands, and a text without one stays as it is', () => {
+    for (const plain of ['It fell 5%.', 'Port. Harbour. ', 'a: b [c] (d) www http', '']) {
+      expect([withoutUrls(plain), withoutAddresses(plain), withoutLinks(plain), holdsOwnLink(plain)]).toEqual([plain, plain, plain, false]);
+    }
+    expect(withoutUrls('See HTTPS://e.co/a now')).toBe('See   now');
+    expect(withoutLinks('[Port](x) rose')).toBe('Port rose');
+    expect(withoutAddresses('See e.co/ab now', true)).toBe('See e.co now');
+    expect(withoutUrls('gone](x) now')).toBe('gone  now');
+    expect(holdsOwnLink('at www.e.co')).toBe(true);
+  });
+
+  it('a claim with a name the text does not have becomes its sentence, also far into one long line', () => {
+    const line = Array.from({ length: 300 }, (_, i) => `Crane ${i} moved granite to the harbour of port ${i}.`);
+    const text = line.join(' ');
+    const [grounded] = groundClaims(text, [claim('a', 'Zanzibar crane 287 moved granite to port 287.')], line);
+    expect(grounded).toEqual(claim('a', line[287]!));
+    // A sentence in another script is found by the platform's own rules.
+    const russian = 'Москва приняла триста кораблей.';
+    const [other] = groundClaims(`${text} ${russian}`, [claim('b', 'Москва приняла триста кораблей Acme')], line);
+    expect(other).toEqual(claim('b', russian));
   });
 });

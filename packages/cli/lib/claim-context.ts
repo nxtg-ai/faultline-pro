@@ -164,6 +164,7 @@ export function namesNothing(value: string, claimText: string): boolean {
  * inside a URL ("/we-compared-eight-ai-search-engines") is not the writer's word.
  */
 export function withoutUrls(text: string): string {
+  if (!mayHoldAddress(text)) return text;
   return text.replace(MARKDOWN_LINK, '$1').replace(LINK_TARGET, ' ').replace(BARE_URL, ' ');
 }
 
@@ -525,9 +526,12 @@ const BARE_URL = /(?<![\p{L}\p{N}_])(?:https?:\/\/|www\.)[^\s<>()\u3000-\u303f\u
 /** A bare URL with any brackets inside it, to its last character. */
 const WHOLE_URL = /(?<![\p{L}\p{N}_])(?:https?:\/\/|www\.)[^\s<>\u3000-\u303f\uff00-\uffef]+/giu;
 
+/** False when no pattern for a link or an address can match: each needs "](", "://" or a full stop with something behind it. */
+const mayHoldAddress = (text: string): boolean => text.includes('](') || text.includes('://') || /\.\S/.test(text);
+
 /** True when `sentence` holds a markdown link or a bare URL. */
 export function holdsOwnLink(sentence: string): boolean {
-  if (typeof sentence !== 'string') return false;
+  if (typeof sentence !== 'string' || !mayHoldAddress(sentence)) return false;
   MARKDOWN_LINK.lastIndex = 0;
   BARE_URL.lastIndex = 0;
   return MARKDOWN_LINK.test(sentence) || BARE_URL.test(sentence);
@@ -535,6 +539,7 @@ export function holdsOwnLink(sentence: string): boolean {
 
 /** `sentence` with each markdown link read as its link text and each bare URL removed, for matching claims to it. */
 export function withoutLinks(sentence: string): string {
+  if (!mayHoldAddress(sentence)) return sentence;
   return sentence.replace(MARKDOWN_LINK, '$1').replace(BARE_URL, '');
 }
 
@@ -672,6 +677,7 @@ const PLAIN_ADDRESS = /(?<![\p{L}\p{N}@.])((?:[\p{L}\p{N}-]{1,63}\.){1,8}\p{Ll}{
  * `keepDomain`, since a reader sees it as a name; a title may never come from it.
  */
 export function withoutAddresses(text: string, keepDomain = false): string {
+  if (!mayHoldAddress(text)) return text;
   return withoutUrls(text.replace(MARKDOWN_LINK, '$1').replace(LINK_TARGET, ' ').replace(WHOLE_URL, ' '))
     .replace(PLAIN_ADDRESS, (_whole, domain: string) => (keepDomain ? domain : ' '));
 }

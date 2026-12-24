@@ -430,7 +430,7 @@ function withReferenceYears(text: string): string {
  * 2024, athletes won" do not: one name, no bracket and no "et al.".
  */
 function yearFollowsName({ text, startsOf }: InputText, names: readonly string[], year: string): boolean {
-  return names.some((name) => {
+  return [...new Set(names)].some((name) => {
     const words = name.split(' ');
     // The year stands within this many characters, whatever the pattern below lets between them.
     const reach = name.length + words.length * 30 + 60 + year.length;
