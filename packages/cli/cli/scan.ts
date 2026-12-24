@@ -1109,6 +1109,9 @@ function withoutEngineFields(claim: Claim): Claim {
   return rest;
 }
 
+/** A reply with a context for fewer than this share of its claims is thin: 1 of 16 once in 54 measured scans, all others 40% and more (2026-12-24). */
+const THIN_REPLY = { claims: 6, share: 1 / 3 };
+
 /**
  * Claim context from the second, separate context call. The claim extraction
  * request is not changed; this runs after it, on its claims:
@@ -1125,8 +1128,8 @@ function withoutEngineFields(claim: Claim): Claim {
  * 4. Each reply entry is matched to its claim by id, shape-checked
  *    (contextShapeOf), then checked against the text the call was given
  *    (checkExtractedContext): a field that is not an exact substring of it is dropped.
- * A call that failed, was cut off or could not be read is asked again as two halves,
- * once; claims still without an answer get no context and the scan goes on. Claim
+ * A call that failed, was cut off, could not be read or left most claims without an answer
+ * (THIN_REPLY) is asked again as two halves, once; claims still without an answer get no context and the scan goes on. Claim
  * text, ids and order are unchanged.
  */
 export async function addClaimContext(
@@ -1161,7 +1164,8 @@ export async function addClaimContext(
       const shaped = entries.length === 1 ? contextShapeOf(entries[0]) : undefined;
       if (shaped) withContext[i] = checkExtractedContext(call.text, [{ ...clean[i]!, context: shaped }])[0]!;
     }
-    return true;
+    const answered = call.indexes.filter((i) => withContext[i]!.context !== undefined).length;
+    return call.indexes.length < THIN_REPLY.claims || answered >= call.indexes.length * THIN_REPLY.share;
   };
   const pending = contextCalls(text, clean, indexes);
   // At most CONTEXT_CALL_CONCURRENCY context calls in flight at once.

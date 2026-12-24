@@ -298,6 +298,16 @@ describe('a scan asks for the context of every claim, from the whole text', () =
     }
   });
 
+  it('a nearly empty answer is asked again as two halves, once, and what the first gave is kept', async () => {
+    const text = `${P1}\n\n${Array.from({ length: 8 }, (_, i) => `Pump ${i + 1} ran for ${i + 11} hours.`).join(' ')}`;
+    const claims: Claim[] = Array.from({ length: 8 }, (_, i) => ({ id: `c${i + 1}`, text: `Pump ${i + 1} ran for ${i + 11} hours.`, type: 'fact', importance: 3 }));
+    const subject = P1.split(' ').slice(0, 3).join(' ');
+    const run = async (answered: number[]) => { const asked: number[] = []; const out = await addClaimContext(text, claims, { extractContext: async (_t: string, cs: ReadonlyArray<{ id: string }>) => { const n = answered[asked.length] ?? 0; asked.push(cs.length); return cs.slice(0, n).map((c) => ({ id: c.id, subject })); } }); return { asked, got: out.filter((c) => c.context).length }; };
+    expect(await run([1, 4, 4])).toEqual({ asked: [8, 4, 4], got: 8 });
+    expect(await run([1, 0, 0])).toEqual({ asked: [8, 4, 4], got: 1 });
+    expect(await run([3])).toEqual({ asked: [8], got: 3 });
+  });
+
   it('the same sentence once plain and once bold counts as said twice', async () => {
     const text = '## Northwind\n\nSales fell 10% in May.\n\n## Southwind\n\n**Sales fell 10% in May.**';
     const asked: string[] = [];
