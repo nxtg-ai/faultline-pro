@@ -225,12 +225,41 @@ describe('grounding — verdicts without evidence must not read as evidence', ()
 
   it('counts real verdicts that carry no source URL', async () => {
     const out = await verifyClaims({ text: 'x', provider: 'gemini' }, { scanFn: async () =>
-      scanResult({ provider: 'Google Gemini' }) },
+      scanResult({ provider: 'Google Gemini', verifications: {
+        c1: { claimId: 'c1', status: 'supported', explanation: 'ok', sources: [{ title: 'S', uri: 'https://s.example' }] },
+        c2: { claimId: 'c2', status: 'contradicted', explanation: 'no', sources: [] },
+      } }) },
     );
-    // Both fixture verdicts are real (VERIFIED, REFUTED) with empty sources.
     expect(out.grounded).toBe(true);
-    expect(out.unsourced_count).toBe(2);
+    expect(out.unsourced_count).toBe(1);
     expect(out.summary).toMatch(/no supporting source URL/);
+  });
+
+  // GoPMO 1.18.11.36: with an own key the newer Gemini models often answered without searching, and the reply still said grounded.
+  const NO_SEARCH = { status: 'unverified' as const, explanation: 'no source', sources: [], noSourceAbstain: true as const, provenance: { provider: 'gemini', model: 'm', verifiedAt: 't', retriever: 'gemini-grounding' } };
+  const scanWith = (over: Record<string, unknown>, provider = 'Google Gemini') => verifyClaims({ text: 'x', provider: provider === 'mock' ? 'mock' : 'gemini' }, { scanFn: async () =>
+    scanResult({ provider, verifications: { c1: { claimId: 'c1', ...NO_SEARCH, ...over }, c2: { claimId: 'c2', ...NO_SEARCH } } as never }) });
+
+  it('Gemini that answered without searching is not grounded, and the summary says so', async () => {
+    const out = await scanWith({});
+    expect(out.grounded).toBe(false);
+    expect(out.summary).toMatch(/NOT GROUNDED: no web search ran/);
+    expect(out.summary).not.toMatch(/Set GEMINI_API_KEY/);
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ['a page', { sources: [{ title: 'S', uri: 'https://s.example' }] }],
+    ['the search queries, when the search found nothing', { webSearchQueries: ['harbour office 2019'] }],
+    ['a retriever that always searches', { provenance: { provider: 'gemini', model: 'm', verifiedAt: 't', retriever: 'parallel-search' } }],
+  ])('grounded when one claim names %s', async (_name, over) => {
+    expect((await scanWith(over)).grounded).toBe(true);
+  });
+
+  it('a scan whose every search failed, and the mock provider, are not grounded', async () => {
+    expect((await verifyClaims({ text: 'x', provider: 'gemini' }, { scanFn: async () => scanResult({ provider: 'Google Gemini', degraded: true, verifications: {
+      c1: { claimId: 'c1', status: 'unverified', explanation: 'failed', sources: [], apiError: true }, c2: { claimId: 'c2', status: 'unverified', explanation: 'failed', sources: [], apiError: true },
+    } }) })).grounded).toBe(false);
+    expect((await scanWith({ sources: [{ title: 'S', uri: 'https://s.example' }] }, 'mock')).grounded).toBe(false);
   });
 
   it('does not count UNCHECKED claims as unsourced verdicts', async () => {

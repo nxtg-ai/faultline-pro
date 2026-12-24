@@ -26,7 +26,7 @@ vi.mock('@google/genai', () => ({
   },
 }));
 
-import { verifyClaim } from '../services/geminiService.js';
+import { SEARCH_REFUSED_EXPLANATION, verifyClaim } from '../services/geminiService.js';
 import { captureUsage } from '../lib/usage-sink.js';
 import { NO_SOURCE_EXPLANATION, isBillableVerdict } from '../lib/verdict-guard.js';
 
@@ -155,6 +155,27 @@ describe('a search Google blocked or stopped', () => {
   it('one search that ran and found nothing is a real "no source found"', async () => {
     sdk.searches = [search('from memory', [], 100), search('', [], 200, [], 'SAFETY')];
     expect((await run()).result).toMatchObject({ status: 'unverified', noSourceAbstain: true });
+  });
+});
+
+describe('a search Google refuses with a 429, as it does for every search on a free key', () => {
+  const quota = () => Object.assign(new Error('{"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details.","status":"RESOURCE_EXHAUSTED"}}'), { status: 429 });
+
+  it('not checked, one request, and the text names billing as well as the rate limit', async () => {
+    sdk.searches = [quota()];
+    const { result } = await run();
+    expect(kinds()).toEqual(['search']);
+    expect(result).toMatchObject({ status: 'unverified', apiError: true, apiErrorReason: 'rate_limited', explanation: SEARCH_REFUSED_EXPLANATION, sources: [] });
+    expect(SEARCH_REFUSED_EXPLANATION).toMatch(/not part of Google's free tier: turn on billing/);
+    expect(isBillableVerdict(result)).toBe(false);
+  });
+
+  it('a refused judge is an ordinary rate limit: the search did run', async () => {
+    sdk.searches = [search(FOUND, [PAGE], 100)];
+    sdk.judge = quota();
+    const { result } = await run();
+    expect(result.explanation).not.toBe(SEARCH_REFUSED_EXPLANATION);
+    expect(result.apiError).toBe(true);
   });
 });
 

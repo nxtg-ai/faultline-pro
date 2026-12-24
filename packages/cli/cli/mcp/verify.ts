@@ -13,6 +13,7 @@ import {
   resolveTransport,
   runScan,
   isGrounded,
+  searchRan,
   type Transport,
 } from '../transport.js';
 import { toClaimVerdict, toRiskScore, isRealVerdict, type ClaimVerdict } from '../verdict.js';
@@ -78,9 +79,9 @@ export interface VerifyClaimsOutput {
   overall_risk: string;
   provider: string;
   /**
-   * True when the provider retrieved live sources during verification. When
-   * false, verdicts reflect the model's own knowledge with no receipts behind
-   * them — usable as a signal, not as evidence.
+   * True when a web search really ran for at least one checked claim. False when
+   * the provider judged from its own knowledge, and also when a provider that can
+   * search did not: usable as a signal, not as evidence.
    */
   grounded: boolean;
   /** Whether the scan ran on the hosted API or the local engine. */
@@ -144,6 +145,10 @@ function buildSummary(o: Omit<VerifyClaimsOutput, 'summary'>, synthetic = false)
     out =
       'SYNTHETIC: the "mock" provider checked nothing, so these verdicts are made up for testing. ' +
       out;
+  } else if (!o.grounded && o.claims_total === 0) {
+    // Nothing to check: no verdict needs a source.
+  } else if (!o.grounded && isGrounded(o.provider)) {
+    out += ' · NOT GROUNDED: no web search ran for these claims, so nothing here rests on evidence. Run it again, or set FAULTLINE_API_KEY.';
   } else if (!o.grounded) {
     out +=
       ` · NOT GROUNDED: provider "${o.provider}" judged from model knowledge without retrieving` +
@@ -272,7 +277,8 @@ export async function verifyClaims(
     risk_score: realVerdictCount === 0 ? null : toRiskScore(result.overallRisk),
     overall_risk: result.overallRisk,
     provider: result.provider ?? provider ?? 'default',
-    grounded: isGrounded(provider),
+    // What the scan did, not what the provider could do.
+    grounded: provider !== 'mock' && searchRan(result),
     mode: transport.mode,
     unsourced_count: unsourcedCount,
     claims,

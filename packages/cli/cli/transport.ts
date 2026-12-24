@@ -194,10 +194,27 @@ export async function runScan(
 }
 
 /**
- * Whether verification on this configuration retrieves live sources.
+ * Whether a search really ran for `result`: at least one of its verdicts names a page a
+ * search gave, or the search queries, or a retriever that always searches. A Gemini
+ * verdict with neither page nor query means the model answered without searching, so a
+ * scan of only such verdicts is not grounded, whatever the provider could have done.
+ */
+export function searchRan(result: Pick<ScanResult, 'verifications'>): boolean {
+  return Object.values(result.verifications ?? {}).some((v) => {
+    if (!v || typeof v !== 'object') return false;
+    if (Array.isArray(v.sources) && v.sources.some((s) => typeof s?.uri === 'string' && s.uri !== '')) return true;
+    if (Array.isArray(v.webSearchQueries) && v.webSearchQueries.length > 0) return true;
+    const retriever = v.provenance?.retriever;
+    return typeof retriever === 'string' && retriever !== '' && retriever !== 'gemini-grounding';
+  });
+}
+
+/**
+ * Whether verification on this configuration can retrieve live sources. For what a
+ * finished scan did, ask searchRan.
  *
  * Only the gemini path calls a search tool during verify
- * (services/geminiService.ts:172 `tools: [{ googleSearch: {} }]`). Every other
+ * (services/geminiService.ts, `googleSearch`). Every other
  * provider judges from the model's own knowledge and returns verdicts with no
  * evidence behind them — a distinction invisible in the verdict itself, so it
  * has to be reported alongside.

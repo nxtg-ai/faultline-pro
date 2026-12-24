@@ -9,11 +9,22 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
-- **With your own Gemini key, Faultline now searches first and judges second** (GoPMO 1.18.11.36). One request asked Gemini to search and judge together, and the newer models then mostly answered without searching, which gives no source and so no verdict. Now one request only searches, a second wording is tried once when the first brings no source, and a separate request judges the claim on what was found, with no search tool. On the same 61 claims (2026-12-24, `gemini-3.5-flash-lite`): 4 of 61 checks had a source in 0.12.4, 163 of 183 (three runs) have one now. True claims that name their subject read supported in 86 of 96 checks, before in 2 of 32, and none read contradicted.
-  - **Cost to your key:** about 0.03 USD a claim in that run, before 0.016, nearly all of it Google's price for searches (0.014 USD each after 5,000 free a month).
-  - **Known limit:** a false sentence that does not say what or whom it is about ("Ninety percent said yes.", "It stands 300 metres tall.") can read supported, because the search finds something else it fits. That happened in 6 of the 24 checks of false claims in that run.
+- **With your own Gemini key, Faultline now searches first and judges second** (GoPMO 1.18.11.36). One request asked Gemini to search and judge together, and the newer models then mostly answered without searching, which gives no source and so no verdict. Now one request only searches, a second wording is tried once when the first brings no source, and a separate request judges the claim on what was found, with no search tool. On the same 61 claims, 53 true and 8 false (2026-12-24, `gemini-3.5-flash-lite`; 0.12.4 once, this version three times):
+
+  | | 0.12.4 | this version |
+  |---|---|---|
+  | checks with a source | 4 of 61 | 163 of 183 |
+  | true claims read supported | 2 of 53 | 133 of 159 |
+  | true claims read contradicted | 1 of 53 | 0 of 159 |
+  | false claims read contradicted | 1 of 8 | 14 of 24 |
+  | false claims read supported | 0 of 8 | 6 of 24 |
+
+  - **Known limit:** a false sentence that does not say what or whom it is about ("Ninety percent said yes.", "It stands 300 metres tall.") can read supported, because the search finds something else it fits. All 6 above are of that kind.
+  - **Cost to your key:** a text with 8 claims takes about 0.22 USD at list prices, before about 0.13 USD. Nearly all of it is Google's price for searches (0.014 USD each after 5,000 free a month).
+  - **With a free key no claim is checked.** Google refuses every request with web search on its free tier (61 of 61). Each claim now says so and names billing; it said "try again shortly".
+  - **The `grounded` field of `verify_claims` says whether a web search really ran.** It was true for every Gemini scan, also when the model had answered without searching.
   - A search that Google blocks or stops reads as not checked, never as "no source found". The three pages shown are the ones most of the findings rest on.
-  - The hosted API runs with `FAULTLINE_GROUNDING=parallel`, which does not use this path and is unchanged. A server without that setting uses it. A key on Google's free tier still gets no search, so its claims read `unverified`.
+  - The hosted API runs with `FAULTLINE_GROUNDING=parallel`, which does not use this path and is unchanged. A server without that setting uses it.
 
 ## [v0.12.4] — 2026-12-24
 

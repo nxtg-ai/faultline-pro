@@ -360,6 +360,17 @@ function groundedSourcesOf(response: any): Array<{ title: string; uri: string }>
 }
 
 /**
+ * What a claim says when Google refused its search with a 429. A key on Google's free tier
+ * always gets that for a request with web search (2026-12-24), so "try again shortly" alone
+ * would send such a user round in circles.
+ */
+export const SEARCH_REFUSED_EXPLANATION =
+  "Google refused the web search for this claim, so it was not checked. Web search is not part of Google's free tier: turn on billing for the key. If billing is on, this is a rate limit: run the scan again shortly.";
+
+/** The search of verifyClaim was refused with a rate or quota limit. */
+class SearchRefusedError extends Error {}
+
+/**
  * The search half of verifyClaim: Google Search through the judge model, asked
  * only to report what it finds. Asked to search and judge in one request, the
  * Gemini 3 models often answered from memory, which gives no source and so no
@@ -377,7 +388,7 @@ async function searchForClaim(claimText: string, ai: ReturnType<typeof getClient
       model,
       contents: ask(claimText),
       config: { ...geminiCeilingConfig('verify'), tools: [{ googleSearch: {} }] },
-    }), true);
+    }), true).catch((error: unknown) => { throw isRateLimitError(error) ? new SearchRefusedError() : error; });
     const reply = answered.response;
     last = { reply, model: servedModelOf(reply, answered.model), fallback: answered.fallback };
     recordGeminiUsage(reply, true, 'grounded-retrieve:gemini', answered.model);
@@ -486,6 +497,7 @@ export const verifyClaim = async (claim: Claim, apiKey: string): Promise<Verific
     });
 
   } catch (error) {
+    if (error instanceof SearchRefusedError) return { claimId: claim.id, status: 'unverified', explanation: SEARCH_REFUSED_EXPLANATION, sources: [], apiError: true, apiErrorReason: 'rate_limited' };
     if (error instanceof RetrievalError) return { claimId: claim.id, status: 'unverified', explanation: error.message, sources: [], apiError: true, apiErrorReason: error.reason };
     console.error(`Error verifying claim ${claim.id}:`, error);
     return {
