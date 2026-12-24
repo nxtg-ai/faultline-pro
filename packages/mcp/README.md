@@ -56,6 +56,8 @@ With no provider key and no `FAULTLINE_API_KEY`, and no provider named, `verify_
 
 ## Tool: `verify_claims`
 
+A very long text (from about 10 pages) can take longer than some assistants wait, often 60 seconds. Send a shorter text, or use `POST /scan`.
+
 **Input**
 
 | field | type | notes |

@@ -9,6 +9,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [v0.13.0] — 2026-12-24
 
+The `faultline-mcp` bin starts as before: `npx -y -p @nxtg/faultline faultline-mcp`, with `FAULTLINE_API_KEY` for the hosted API.
+
 **What changes for you**
 
 - A sentence is checked with the text around it: the heading, the year and the subject named earlier come along. Before, "Output rose 12%" could be judged against another company's or another year's figure.
@@ -21,6 +23,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - A true sentence can still read contradicted or mixed, most often when it does not say which survey, group or measure its figure belongs to. Open the source and compare before you act on it. Naming the survey and the year in the sentence helps.
 - A false sentence can still read supported.
+- A very long text (from about 10 pages) can take longer than some assistants wait for an MCP answer, often 60 seconds. Send a shorter text, or use `POST /scan`.
 - "Mixed" sometimes only means that the exact figure was not found.
 
 ### Changed (breaking for MCP verdict readers)

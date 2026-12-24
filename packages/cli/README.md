@@ -203,6 +203,8 @@ The key picks where the check runs:
 - Otherwise it runs in-process on your own provider key. Precedence: `FAULTLINE_PROVIDER`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `PERPLEXITY_API_KEY`. Gemini and Perplexity search the web. With only an OpenAI or Claude key, claims read unverified and the response says `grounded: false`.
 - With neither, and no provider named, `verify_claims` refuses: it returns an MCP tool error, "no key: nothing was verified", and checks nothing. Name `provider: "mock"` or set `FAULTLINE_PROVIDER=mock` for a demo; the `mock` result says `SYNTHETIC` and verifies nothing.
 
+A very long text (from about 10 pages) can take longer than some assistants wait, often 60 seconds. Send a shorter text, or use `POST /scan`.
+
 Input: `text` (required), `max_claims` (a limit on claims with a verdict; `UNCHECKED` claims and coverage re-checks are always returned), `provider` (`gemini`, `openai`, `claude`, `perplexity`, `mock`). Each claim comes back `SUPPORTED`, `CONTRADICTED`, `MIXED`, `UNVERIFIED` (the API's status words, upper-cased; before 2026-12 these were `VERIFIED`, `REFUTED`, `UNSUPPORTED`) or `UNCHECKED`. `UNCHECKED` is not a verdict. A claim the sources do not address reads `UNVERIFIED` with `unchecked_reason: "not_verifiable"` and has no verdict. `degraded: true` means some claims could not be checked. Audit records go to `.faultline/history` (`FAULTLINE_HISTORY_DIR` to move them, `FAULTLINE_MCP_NO_HISTORY=1` to switch them off).
 
 ---
