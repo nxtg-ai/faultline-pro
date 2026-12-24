@@ -133,7 +133,7 @@ Switch providers with `--provider <name>`. No code changes required. With no pro
 
 ## Quick Start (CLI)
 
-**Step 1:** Get a Gemini key: [aistudio.google.com/apikey](https://aistudio.google.com/apikey). Turn on billing for it: with a free key no claim is checked, because Google refuses every request with web search (2026-12-24, 61 of 61).
+**Step 1:** Get a Gemini key: [aistudio.google.com/apikey](https://aistudio.google.com/apikey). Turn on billing for it: without billing no claim is checked, because Google refuses every request with web search (2026-12-24, 61 of 61).
 
 Each claim takes one search request, a second one when the first finds no page, and one judge request: about 0.22 USD for a text with 8 claims at Google's list prices (0.028 USD a claim in a run of 183 checks, 2026-12-24, `gemini-3.5-flash-lite`), nearly all of it web searches past the 5,000 free ones a month.
 

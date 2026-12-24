@@ -193,19 +193,24 @@ export async function runScan(
   return run(text, provider, undefined, undefined, undefined, undefined, undefined, { verifyCap: Math.min(DEFAULT_VERIFY_CAP, limit) });
 }
 
+/** Retrievers that only look something up: a DOI register is no web search, and a Gemini verdict may have been given without one. */
+const NOT_A_SEARCH: ReadonlySet<string> = new Set(['gemini-grounding', 'doi-resolver']);
+
 /**
- * Whether a search really ran for `result`: at least one of its verdicts names a page a
- * search gave, or the search queries, or a retriever that always searches. A Gemini
- * verdict with neither page nor query means the model answered without searching, so a
- * scan of only such verdicts is not grounded, whatever the provider could have done.
+ * Whether a web search really ran for `result`: the engine says so for one of its claims
+ * (`searched`), or a claim names a retriever that always searches, or, on a reply from an
+ * older hosted API, the pages or queries of a search. A Gemini verdict with none of these
+ * was given without searching, whatever the provider could have done.
  */
 export function searchRan(result: Pick<ScanResult, 'verifications'>): boolean {
   return Object.values(result.verifications ?? {}).some((v) => {
     if (!v || typeof v !== 'object') return false;
-    if (Array.isArray(v.sources) && v.sources.some((s) => typeof s?.uri === 'string' && s.uri !== '')) return true;
-    if (Array.isArray(v.webSearchQueries) && v.webSearchQueries.length > 0) return true;
+    if (v.searched === true) return true;
     const retriever = v.provenance?.retriever;
-    return typeof retriever === 'string' && retriever !== '' && retriever !== 'gemini-grounding';
+    if (retriever === 'doi-resolver') return false;
+    if (typeof retriever === 'string' && retriever !== '' && !NOT_A_SEARCH.has(retriever)) return true;
+    return (Array.isArray(v.sources) && v.sources.some((s) => typeof s?.uri === 'string' && s.uri !== ''))
+      || (Array.isArray(v.webSearchQueries) && v.webSearchQueries.length > 0);
   });
 }
 

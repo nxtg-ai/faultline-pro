@@ -252,10 +252,16 @@ describe('grounding — verdicts without evidence must not read as evidence', ()
 
   it.each<[string, Record<string, unknown>]>([
     ['a page', { sources: [{ title: 'S', uri: 'https://s.example' }] }],
-    ['the search queries, when the search found nothing', { webSearchQueries: ['harbour office 2019'] }],
+    ['that a search ran, when nothing it found could count', { searched: true }],
+    ['the queries of a search, on a reply without that mark', { webSearchQueries: ['harbour office 2019'] }],
     ['a retriever that always searches', { provenance: { provider: 'gemini', model: 'm', verifiedAt: 't', retriever: 'parallel-search' } }],
   ])('grounded when one claim names %s', async (_name, over) => {
     expect((await scanWith(over)).grounded).toBe(true);
+  });
+
+  it('one DOI looked up in a register is no web search', async () => {
+    const out = await scanWith({ sources: [{ title: 'S', uri: 'https://doi.org/10.1/x' }], provenance: { provider: 'gemini', model: 'm', verifiedAt: 't', retriever: 'doi-resolver' } });
+    expect(out.grounded).toBe(false);
   });
 
   it('a scan whose every search failed, and the mock provider, are not grounded', async () => {

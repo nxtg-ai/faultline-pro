@@ -179,6 +179,26 @@ describe('a search Google refuses with a 429, as it does for every search on a f
   });
 });
 
+describe('the mark that a search ran', () => {
+  const OFF_TOPIC = '{"status":"supported","sourcesAddressClaim":false,"explanation":"Another office."}';
+  it.each<[string, () => void]>([
+    ['the findings were about something else', () => { sdk.searches = [search(FOUND, [PAGE], 100, ['q'])]; sdk.judge = judge(OFF_TOPIC); }],
+    ['the search found no page', () => { sdk.searches = [search('', [], 100, ['q']), search('', [], 200, ['q'])]; }],
+    ['the judge failed after it', () => { sdk.searches = [search(FOUND, [PAGE], 100)]; sdk.judge = new Error('503 overloaded'); }],
+    ['all went well', () => { sdk.searches = [search(FOUND, [PAGE], 100)]; }],
+  ])('stays when %s', async (_name, setUp) => {
+    setUp();
+    expect((await run()).result.searched).toBe(true);
+  });
+
+  it('is not there when the model answered from memory, or Google refused the search', async () => {
+    sdk.searches = [search('from memory', [], 100), search('from memory', [], 200)];
+    expect((await run()).result).not.toHaveProperty('searched');
+    sdk.searches = [Object.assign(new Error('{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}'), { status: 429 })];
+    expect((await run()).result).not.toHaveProperty('searched');
+  });
+});
+
 describe('the pages shown', () => {
   it('are the three most of the findings rest on, not the first three listed', async () => {
     const pages = ['a', 'b', 'c', 'd', 'e'].map((n) => ({ title: n, uri: `https://${n}.example/` }));

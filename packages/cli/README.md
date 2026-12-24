@@ -24,7 +24,7 @@ faultline scan --input report.txt
 
 Two things to know with your own Gemini key:
 
-- **Turn on billing for the key.** With a free key no claim is checked: Google refuses every request with web search (2026-12-24, 61 of 61). The scan still lists the claims and says why each was not checked.
+- **Turn on billing for the key.** Without billing no claim is checked: Google refuses every request with web search (2026-12-24, 61 of 61). The scan still lists the claims and says why each was not checked.
 - **What a check costs your key:** each claim takes one search request, a second one when the first finds no page, and one judge request. A text with 8 claims costs about 0.22 USD at Google's list prices (0.028 USD a claim in a run of 183 checks, 2026-12-24, `gemini-3.5-flash-lite`), nearly all of it web searches past the 5,000 free ones a month. A claim no search finds a source for reads `unverified`.
 
 With no provider key and no `FAULTLINE_API_KEY`, `scan` and `guard` say that nothing was checked and exit. They do not invent a verdict. `--provider mock` is the explicit, labelled-synthetic option for CI wiring.

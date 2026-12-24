@@ -379,7 +379,7 @@ class SearchRefusedError extends Error {}
  * pages and says nothing about them, is no answer: the second wording is tried, and
  * when no request finished, this throws RetrievalError and the claim is not checked.
  */
-async function searchForClaim(claimText: string, ai: ReturnType<typeof getClient>): Promise<{ reply: any; model: string; fallback: boolean; sources: Array<{ title: string; uri: string }>; truncated: boolean }> {
+async function searchForClaim(claimText: string, ai: ReturnType<typeof getClient>, seen: { searched: boolean }): Promise<{ reply: any; model: string; fallback: boolean; sources: Array<{ title: string; uri: string }>; truncated: boolean }> {
   let last: { reply: any; model: string; fallback: boolean } = { reply: undefined, model: GEMINI_MODEL, fallback: false };
   let finished = false;
   let failure = '';
@@ -388,10 +388,14 @@ async function searchForClaim(claimText: string, ai: ReturnType<typeof getClient
       model,
       contents: ask(claimText),
       config: { ...geminiCeilingConfig('verify'), tools: [{ googleSearch: {} }] },
-    }), true).catch((error: unknown) => { throw isRateLimitError(error) ? new SearchRefusedError() : error; });
+    }), true).catch((error: unknown) => { if (!isRateLimitError(error)) throw error;
+      console.error(`Google refused the web search of a claim: ${rateLimitQuotaOf(error)}`);
+      throw new SearchRefusedError();
+    });
     const reply = answered.response;
     last = { reply, model: servedModelOf(reply, answered.model), fallback: answered.fallback };
     recordGeminiUsage(reply, true, 'grounded-retrieve:gemini', answered.model);
+    if (groundedSourcesOf(reply).length > 0 || searchQueryCount(reply) > 0) seen.searched = true;
     if (isGeminiTruncated(reply)) return { ...last, sources: [], truncated: true };
     const blocked = retrievalBlockedReason(reply);
     const sources = groundedSourcesOf(reply);
@@ -413,11 +417,18 @@ async function searchForClaim(claimText: string, ai: ReturnType<typeof getClient
  * unverified (abstainWithoutSource).
  */
 export const verifyClaim = async (claim: Claim, apiKey: string): Promise<VerificationResult> => {
+  const seen = { searched: false };
+  const result = await searchThenJudge(claim, apiKey, seen);
+  return seen.searched ? { ...result, searched: true } : result;
+};
+
+/** The body of verifyClaim. `seen.searched` turns true once a reply shows that Google searched: a page or a query. */
+const searchThenJudge = async (claim: Claim, apiKey: string, seen: { searched: boolean }): Promise<VerificationResult> => {
   if (!apiKey) throw new Error("API Key required");
 
   try {
     const ai = getClient(apiKey);
-    const search = await searchForClaim(claim.text, ai);
+    const search = await searchForClaim(claim.text, ai, seen);
     // A search cut at its ceiling is not a search that found nothing.
     if (search.truncated) return truncatedVerdict(claim.id);
     const retrievedAt = new Date().toISOString();
