@@ -27,7 +27,7 @@ vi.mock('@google/genai', () => ({
   },
 }));
 
-import { scan } from '../cli/scan';
+import { guaranteeClaimPerSentence, scan } from '../cli/scan';
 import { toClaimVerdict } from '../cli/verdict';
 import { parseExtractedClaims } from '../providers/extraction-error';
 import { completeReferences, sanitizeCitation } from '../lib/citation';
@@ -41,7 +41,7 @@ describe('the year of a citation is a year', () => {
   it.each([
     ['2021IndexError: ', '2021'], ['2021String', '2021'], ['2021Of course, t', '2021'], ['2024To ensure yo', '2024'], ['2017Nintype', '2017'],
     ['2017-01-01', '2017'], ['2017", ', '2017'], ['2021 dakota update: wait no, let us keep it strictly to rules', '2021'],
-    ['2021a', '2021a'], [2021, '2021'], ['(2021)', '2021'], ['September 2021', '2021'], ['c. 1850', '1850'],
+    ['2021a', '2021a'], [2021, '2021'], ['(2021)', '2021'], ['September 2021', '2021'], ['c. 1850', '1850'], ['1998-2005', '1998-2005'], ['1967/1992', '1967/1992'],
   ])('%j reads %s', (year, expected) => {
     expect(sanitizeCitation({ title: 'T', authors: 'A', year })!.year).toBe(expected);
   });
@@ -72,6 +72,10 @@ describe('what the model leaves out is never guessed from the reference', () => 
     ['Vaswani et al., 2017', 'Vaswani et al.', 'A work by Vaswani et al. (2017) exists as cited.'],
     ['LeCun, Bengio and Hinton (2017)', 'LeCun, Bengio and Hinton', 'A work by LeCun, Bengio and Hinton (2017) exists as cited.'],
     ['Marlowe v. Trident Coastal Airways', 'Marlowe v. Trident Coastal Airways', 'The work "Marlowe v. Trident Coastal Airways" (2017) exists as cited.'],
+    ['In re Gault', 'In re Gault', 'The work "In re Gault" (2017) exists as cited.'],
+    ['Data Protection Act 2018', 'Data Protection Act 2018', 'The work "Data Protection Act 2018" (2017) exists as cited.'],
+    ['Vaswani et al.', 'Vaswani et al.', 'A work by Vaswani et al. (2017) exists as cited.'],
+    ['Magna Carta', 'Magna Carta', 'The work "Magna Carta" (2017) exists as cited.'],
     ['Obama', 'Barack Obama', 'The work "Obama" by Barack Obama (2017) exists as cited.'],
     ['1984', 'Orwell, G.', 'The work "1984" by Orwell, G. (2017) exists as cited.'],
   ])('a title that only repeats the authors is no title: %s by %s', (title, authors, text) => {
@@ -92,6 +96,15 @@ describe('a reference whose date is no year stays a reference', () => {
   it.each(['n.d.', 'in press', 'forthcoming'])('%j', (year) => {
     expect(claimOf({ authors: 'World Health Organization', year }).text).toBe('A work by World Health Organization exists as cited.');
     expect(claimOf({ authors: 'Roe, J.', year, doi: '10.1038/nature14539' }).citation).toEqual({ authors: 'Roe, J.', doi: '10.1038/nature14539' });
+  });
+
+  it('without raw, its own line is still read as the reference and not as statements', () => {
+    const line = 'World Health Organization. (n.d.). AI triage in small clinics. Geneva Press.';
+    const cited = claimOf({ title: 'AI triage in small clinics', authors: 'World Health Organization', year: 'n.d.' });
+    expect(guaranteeClaimPerSentence(`Clinics use AI triage.\n\nReferences\n${line}`, [cited]).filter((c) => c.coverageRecheck).map((c) => c.text)).toEqual(['Clinics use AI triage.']);
+    // A body sentence that only names the work is still checked.
+    const body = 'World Health Organization says AI triage in small clinics saves an hour a day.';
+    expect(guaranteeClaimPerSentence(body, [cited]).some((c) => c.text === body)).toBe(true);
   });
 
   it('a name with no date, title or DOI is still no reference', () => {

@@ -205,13 +205,13 @@ function referenceEntry(line: string, listed: boolean): ReferenceEntry | undefin
 
 /**
  * The year a `year` field gives: four digits standing alone near its start, with an
- * optional letter ("2021a"), or undefined. What follows them is cut, because a model
+ * optional letter ("2021a") or a second year ("1998-2005"), or undefined. What follows them is cut, because a model
  * can run on inside the field ("2021IndexError: ", "2017-01-01"); a value with no
  * such digits ("2021000", "n.d.") is no year.
  */
 function yearOf(value: unknown): string | undefined {
   const text = cleanField(value, YEAR_WITHIN_CHARS + 6);
-  const m = text === undefined ? null : /(?<!\d)\d{4}(?!\d)(?:[a-z](?![\p{L}\p{N}]))?/u.exec(text);
+  const m = text === undefined ? null : /(?<!\d)\d{4}(?!\d)(?:[a-z](?![\p{L}\p{N}])| ?[-\u2013/] ?\d{4}(?!\d))?/u.exec(text);
   return m !== null && m.index <= YEAR_WITHIN_CHARS ? m[0] : undefined;
 }
 
@@ -220,15 +220,14 @@ function nameWordsOf(value: string | undefined): string {
   return (value ?? '').toLowerCase().replace(/\b(?:et al|and|\d{4}[a-z]?|n\.?d)\b/g, ' ').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 }
 
-/**
- * True when `title` only repeats the authors, with or without the year: asked for a
- * title, the model gave "Vaswani et al., 2017" for that in-text citation in 2 of 16
- * replies (2026-12-24). No work is called that, so a true citation would read false.
- */
+/** True when `title` is the authors' names again, whatever else a reference adds to names ("Vaswani et al., 2017"). */
 function repeatsAuthors(title: string | undefined, authors: string | undefined): boolean {
   const names = nameWordsOf(authors);
   return names !== '' && nameWordsOf(title) === names;
 }
+
+/** What an in-text citation has and a title does not: "et al.", or a year at its end. */
+const CITED_BY_NAME = /\bet al\b|\b(?:\d{4}[a-z]?|n\.d\.?)\)?$/i;
 
 /**
  * The citation object a model returned, reduced to known string fields of
@@ -250,9 +249,12 @@ export function sanitizeCitation(value: unknown): CitationRef | undefined {
     raw,
   };
   if (repeatsAuthors(citation.title, citation.authors)) {
-    // A court case has no authors; anywhere else the names are not a title.
-    if (/\sv(?:s)?\.?\s/.test(citation.title!)) delete citation.authors;
-    else delete citation.title;
+    // Asked for a title, the model gave "Vaswani et al., 2017" for that in-text citation in
+    // 2 of 16 replies (2026-12-24): no work is called that. Otherwise the work has no
+    // authors ("In re Gault", "Data Protection Act 2018") and its title was copied there.
+    const copied = citation.title === citation.authors && !/\bet al\b/i.test(citation.title!);
+    if (!copied && CITED_BY_NAME.test(citation.title!)) delete citation.title;
+    else delete citation.authors;
   }
   const dated = cleanField(v.year, 1) !== undefined;
   if (!citation.title && !(citation.authors && (dated || citation.doi))) return undefined;
@@ -533,9 +535,13 @@ export function authorSurnames(authors: string | undefined): string[] {
     .filter((w) => !NOT_SURNAMES.has(w));
 }
 
+/** How a reference says it has no year. */
+const UNDATED = /\bn\.\s?d\b|\bno date\b|\bin press\b|\bforthcoming\b/i;
+
 /**
  * True when `line` is itself the reference entry for `c`: it names the work
  * (its DOI, or its title of at least 3 words) AND carries the citation's year
+ * (or says it has none: "n.d.", "in press")
  * AND at least one author surname. A body sentence that only mentions the
  * title is not a reference entry.
  */
@@ -543,7 +549,7 @@ function isReferenceLine(line: string, c: CitationRef): boolean {
   const lower = line.toLowerCase();
   const title = c.title && c.title.split(/\s+/).length >= 3 ? c.title.toLowerCase() : undefined;
   const namesWork = (c.doi !== undefined && lower.includes(c.doi)) || (title !== undefined && lower.includes(title));
-  if (!namesWork || !c.year || !lower.includes(c.year.toLowerCase())) return false;
+  if (!namesWork || !(c.year ? lower.includes(c.year.toLowerCase()) : UNDATED.test(line))) return false;
   const words = new Set(lower.match(/\p{L}[\p{L}'\u2019-]+/gu) ?? []);
   return authorSurnames(c.authors).some((surname) => words.has(surname));
 }
