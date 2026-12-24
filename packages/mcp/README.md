@@ -43,7 +43,7 @@ There are two ways to run a check, chosen by credential:
 export GEMINI_API_KEY="..."   # https://aistudio.google.com/apikey; web search needs billing turned on
 ```
 
-**Use Gemini.** It is the only provider that retrieves live sources during verification (via the `googleSearch` tool). The others judge from the model's own knowledge and return verdicts with **no evidence behind them**. The server tells you which mode you are in — `grounded: false` on the response, and a warning on startup:
+**On your own key, use Gemini**, with billing turned on at Google: claims are checked against web pages found with Google Search. Perplexity searches the web too. With only an OpenAI or Claude key, claims read unverified, because neither brings a page to check against. A cited DOI is still looked up. The server tells you which mode you are in — `grounded: false` on the response, and a warning on startup:
 
 ```
 faultline-mcp ready — provider: openai (NOT GROUNDED). This provider judges claims

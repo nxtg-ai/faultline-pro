@@ -7,6 +7,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **The readmes and the npm description say what each provider key gives.** Only Gemini and Perplexity search the web. With only an OpenAI or Claude key, claims read unverified (since no verdict is given without a page, 2026-10-31); the readmes still praised both for their reasoning.
+
 ## [v0.12.6] — 2026-12-24
 
 A repair of 0.12.5, for scans with your own Gemini key. The hosted API is unchanged. The `faultline-mcp` bin starts as before: `npx -y -p @nxtg/faultline faultline-mcp`, with `FAULTLINE_API_KEY` for the hosted API.

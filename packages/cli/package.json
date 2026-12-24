@@ -1,7 +1,7 @@
 {
   "name": "@nxtg/faultline",
   "version": "0.12.6",
-  "description": "AI claim verification CLI. Paste what an AI told you — Faultline extracts every claim, verifies against live sources, scores the risk, and generates audit evidence. Provider-agnostic: Gemini, OpenAI, Claude, Perplexity.",
+  "description": "AI claim verification CLI. Paste what an AI told you: Faultline pulls out the factual claims, checks up to 8 against web sources, shows the pages it found, and scores the risk.",
   "type": "module",
   "bin": {
     "faultline": "./bin/faultline.js",

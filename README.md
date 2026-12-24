@@ -79,12 +79,14 @@ The hosted API ships three governance records as code: a risk register export (`
 
 ### Providers
 
-| Provider | Requires | Best For |
+On your own key, use Gemini, with billing turned on at Google: claims are checked against web pages found with Google Search. With only an OpenAI or Claude key, claims read unverified, because neither brings a page to check against. A cited DOI is still looked up.
+
+| Provider | Requires | What it does |
 |---|---|---|
-| Gemini | `GEMINI_API_KEY` | Live web search. Needs a key with billing turned on: Google's search is not part of the free tier (its price page, read 2026-12-24) |
-| Perplexity | `PERPLEXITY_API_KEY` | Real-time search-native verification |
-| OpenAI | `OPENAI_API_KEY` | Training-data verification, GPT ecosystem |
-| Claude | `ANTHROPIC_API_KEY` | Training-data verification, reasoning-heavy docs |
+| Gemini | `GEMINI_API_KEY` | Searches the web with Google Search. Turn on billing for the key: Google's search is not part of the free tier (its price page, read 2026-12-24) |
+| Perplexity | `PERPLEXITY_API_KEY` | Searches the web |
+| OpenAI | `OPENAI_API_KEY` | No web search. With only this key, claims read unverified. A cited DOI is still looked up |
+| Claude | `ANTHROPIC_API_KEY` | No web search. With only this key, claims read unverified. A cited DOI is still looked up |
 | Mock | None | CI pipelines, unit tests, offline development. Returns synthetic verdicts and verifies nothing; the CLI never falls back to it silently |
 
 Switch providers with `--provider <name>`. No code changes required. With no provider key and no `FAULTLINE_API_KEY`, the CLI says nothing was checked and exits instead of inventing a verdict (since v0.10.1). With `FAULTLINE_API_KEY` set, `scan --input`, `scan --file`, `guard` and the MCP server run the scan on the hosted API with server-side provider keys (since v0.12.2 for `scan`). The batch modes `--dir` and `--templates` run on your own provider key.
