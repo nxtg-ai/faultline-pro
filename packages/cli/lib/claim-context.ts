@@ -135,15 +135,24 @@ export function mayBeFindingOf(paragraph: string, text: string): boolean {
   return FINDING.test(text) && !NAMED_STUDY.test(text) && NAMED_STUDY.test(paragraph);
 }
 
-/** Ordinary words a sentence may open with; their capital letter makes no name of them. */
-const OPENING_WORD = /^[\s"'\u201c]*(?:Most|Many|Some|All|Half|Few|Several|Only|Just|Nearly|Almost|About|Around|Over|Under|Roughly|Approximately|Overall|However|Today|Now|Later|Then|Still|Since|After|Before|During|While|When|Although|Because|If|Even|Each|Both|Every|None|One|Two|Three|Four|Five|Six|Seven|Eight|Nine|Ten|More|Less|Fewer|Another|Other|Others|No|Not|People|Experts|Researchers|Critics|Analysts|Users|Companies)(?![\p{L}])/u;
+const MONTH_OR_DAY = '(?:January|February|March|April|May|June|July|August|September|October|November|December|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|spring|summer|autumn|winter)';
+/** What may stand before the word that points back: an adverb or a short phrase without a name ("Additionally, ", "In March ", "Despite this, ", "On Monday, "). */
+const BEFORE_POINTER = new RegExp(`^[\\s"'\u201c\u2018*_-]*(?:(?:In|On|By|Since|During|Until|Last|This|Next)\\s+(?:(?:early|late|mid|the|last)[\\s-]+)?(?:${MONTH_OR_DAY}|\\d{4}s?|year|month|week|quarter)(?:\\s+\\d{4})?,?\\s+|\\p{Lu}\\p{Ll}*(?:\\s+[\\p{Ll}\\d%][\\p{L}\\d%'\u2019-]*){0,7},\\s+)?`, 'u');
+/** "It ...", "Their ...", "That was ...", "This plan ...", "The report ...". */
+const OPENS_WITH_POINTER = /^(?:(?:in|on|of|from|for|at|by|with|to|among|under)\s+)?(?:(?:it|its|he|him|his|she|her|they|them|their|that|this|these|those|both|such)(?:\s|,)|the\s+(?:same\s+)?(?:survey|report|study|paper)(?![\p{L}]))/iu;
 
-/** True when a claim names something before its first reference word: "K2 is the second-highest mountain — it was first climbed in 1954." The word then most likely stands for that name. */
-export function namesItsReferent(text: string): boolean {
+/**
+ * True when what a claim is about is most likely said in the sentence before it: it
+ * opens with a word that points back, or with a share or count whose group is left
+ * out and holds such a word later ("Only 12 percent have seen harm from it."). A
+ * claim with a subject of its own does not: "K2 is the second-highest mountain — it
+ * was first climbed in 1954", "The male seahorse carries its young".
+ */
+export function leansOnSentenceBefore(text: string): boolean {
   const plain = withoutUrls(text);
-  REFERENCE_PATTERN.lastIndex = 0;
-  const first = REFERENCE_PATTERN.exec(plain);
-  return first !== null && contentTokens(plain.slice(0, first.index).replace(OPENING_WORD, '')).some((t) => t.name);
+  if (OPENS_WITH_POINTER.test(plain.replace(BEFORE_POINTER, '')) || OPENS_WITH_POINTER.test(plain.trim())) return true;
+  const share = SHARE_WITHOUT_GROUP.exec(plain);
+  return share !== null && share.index === 0 && /\p{Ll}$/u.test(share[0]) && hasReferenceWord(plain);
 }
 
 /** True when a context value names nothing: it only points, with one common noun at most ("It", "That statue"), or only repeats the claim ("The report", "I think"). */

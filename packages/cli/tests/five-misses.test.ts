@@ -434,7 +434,7 @@ describe('1c. a sentence that opens with "that" or "it" is read with the sentenc
     extracted = claims();
     context = [{ id: 'c3', subject: 'cranes run by software' }];
     await scan(TEXT, NAME);
-    expect(judged('c3')).toEqual({ subject: 'cranes run by software', scope: "Harbour Institute's 2024 survey" });
+    expect(judged('c3')).toEqual({ subject: 'cranes run by software', scope: "The Harbour Institute's 2024 survey asked 420 port managers." });
   });
 
   it('a first-person sentence never gets one: the scope is not who is speaking', async () => {
@@ -634,7 +634,10 @@ describe('4b. a reference-list entry is one claim, whatever the model leaves out
   });
 
   it('a claim that leaves out only a cited author and year holds its sentence', async () => {
-    expect(await run([], 'Ports lose time to weather (Okafor et al., 2019).')).toEqual(['Ports lose time to weather.']);
+    const cited = fact('c2', 'x', { citation: { authors: 'Okafor et al.', year: '2019' } });
+    expect(await run([cited], 'Ports lose time to weather (Okafor et al., 2019).')).toEqual(['Ports lose time to weather.', 'A work by Okafor et al. (2019) exists as cited.']);
+    // Nobody checks the work: the sentence is checked with it.
+    expect(await run([], 'Ports lose time to weather (Okafor et al., 2019).')).toContain('Ports lose time to weather (Okafor et al., 2019).');
     // The bracket is part of what is said here.
     expect(await run([], 'Ports lose time to weather (up from 4% in 2019).')).toContain('Ports lose time to weather (up from 4% in 2019).');
   });
@@ -653,7 +656,7 @@ describe('1e. a claim that only says who "it" is does not double its sentence', 
     ['The city paid for it in 1988.', 'The city paid for the Harbour Bridge in 1988.'],
     ['That bridge is the widest of its kind.', 'The Harbour Bridge is the widest of its kind.'],
   ])('%s', async (sentence, claim) => {
-    expect(await run(`${FIRST} ${sentence}`, [FIRST, claim])).toEqual([FIRST, sentence]);
+    expect(await run(`${FIRST} ${sentence}`, [FIRST, claim])).toEqual([FIRST, claim]);
   });
 
   it.each([
@@ -662,6 +665,104 @@ describe('1e. a claim that only says who "it" is does not double its sentence', 
     ['an added statement', 'It is located in Sydney.', 'The Harbour Bridge was completed in 1932 and paid for by the city and is located in Sydney.'],
   ])('%s: the sentence is still checked as written', async (_name, sentence, claim) => {
     expect(await run(`${FIRST} ${sentence}`, [FIRST, claim])).toContain(sentence);
+  });
+});
+
+describe('second review, 2026-12-24: every input it broke', () => {
+  const texts = async (text: string, claims: Array<string | Claim>): Promise<string[]> => {
+    extracted = claims.map((c, i) => (typeof c === 'string' ? fact(`c${i + 1}`, c) : c));
+    return (await scan(text, NAME)).claims.map((c) => c.text);
+  };
+  const contextOf = (text: string) => seen.judged.find((c) => c.text === text)?.context;
+
+  it.each([
+    ['The bridge opened to traffic (March 1932).', 'The bridge opened to traffic.'],
+    ['Output rose 5% (Germany 2019; it fell 8% in 2020).', 'Output rose 5%.'],
+    ['The merger closed (May 2019, after regulators fined both firms $40 million).', 'The merger closed.'],
+    ['The treaty was signed (Paris, 2019).', 'The treaty was signed.'],
+  ])('a fact in brackets is not dropped: %s', async (sentence, claim) => {
+    expect(await texts(sentence, [claim])).toContain(sentence);
+  });
+
+  it('a claim that names who "it" is keeps the name, also across a paragraph or a heading', async () => {
+    const named = 'The Harbour Bridge is located in Sydney.';
+    expect(await texts('The Harbour Bridge was completed in 1932.\n\nIt is located in Sydney.', ['The Harbour Bridge was completed in 1932.', named])).toEqual(['The Harbour Bridge was completed in 1932.', named]);
+    expect(await texts('# Marie Curie\n\nShe won the Nobel Prize in Physics in 1903.', ['Marie Curie won the Nobel Prize in Physics in 1903.'])).toEqual(['Marie Curie won the Nobel Prize in Physics in 1903.']);
+  });
+
+  it('a name from far away does not stand for "it": the sentence is checked too', async () => {
+    const filler = Array.from({ length: 30 }, (_, i) => `Ferry ${i + 10} left the quay before noon.`);
+    const text = ['Oslo Harbour opened in 1932.', ...filler, 'It is located in Sydney.'].join(' ');
+    expect(await texts(text, ['Oslo Harbour opened in 1932.', ...filler, 'Oslo Harbour is located in Sydney.'])).toContain('It is located in Sydney.');
+  });
+
+  it('a report is not pushed onto a sentence about something else, nor the wrong one onto a later finding', async () => {
+    const s = "The Harbour Institute's 2024 survey asked 420 managers.";
+    context = [{ id: 'c3', subject: 'The Golden Gate Bridge' }];
+    await texts(`${s} The Golden Gate Bridge opened in 1937. It is 2.7 km long.`, [s, 'The Golden Gate Bridge opened in 1937.', 'It is 2.7 km long.']);
+    expect(contextOf('It is 2.7 km long.')).toEqual({ subject: 'The Golden Gate Bridge' });
+    context = [{ id: 'c3', subject: 'adoption' }];
+    const d = "Deloitte's 2023 survey put adoption at 40%.";
+    await texts(`${d} A later poll by Gallup found 55%. That was up from 30% in 2021.`, [d, 'A later poll by Gallup found 55%.', 'That was up from 30% in 2021.']);
+    expect(contextOf('That was up from 30% in 2021.')).toEqual({ subject: 'adoption' });
+  });
+
+  it('a sentence whose "its" is its own subject\'s gets no scope from the sentence before', async () => {
+    const seahorse = 'The male seahorse carries its young for up to 45 days.';
+    context = [];
+    await texts(`Rome fell in 476. ${seahorse}`, ['Rome fell in 476.', seahorse]);
+    expect(contextOf(seahorse)).toBeUndefined();
+  });
+
+  it.each(['Additionally, it employs 500 people.', 'In March it fell 5%.', 'Despite this, it lost 40 ships.', 'On Monday, they closed the quay.'])('an opening word is not a name: %s', async (claim) => {
+    const before = 'Northwind Rail reported a record season.';
+    context = [];
+    await texts(`${before} ${claim}`, [before, claim]);
+    expect(contextOf(claim)).toEqual({ scope: before });
+  });
+
+  it('a citation takes only its own entry', async () => {
+    const list = (...lines: string[]) => `Ports lose time.\n\nReferences\n${lines.join('\n')}`;
+    const cite = (authors: string, year = '2020') => fact('c2', 'x', { citation: { authors, year } });
+    expect(await texts(list('Lindqvist, P. (2020). Slow harbours. Quay Press.').replace('time.', 'time (Li, 2020).'), ['Ports lose time.', cite('Li')]))
+      .toEqual(expect.arrayContaining(['A work by Li (2020) exists as cited.', 'The work "Slow harbours" by Lindqvist, P. (2020) exists as cited.']));
+    const kims = list('Kim, J. (2020). Tides of trade. Quay Press.', 'Kim, S. (2020). Night cranes. Quay Press.');
+    const both = ['The work "Tides of trade" by Kim, J. (2020) exists as cited.', 'The work "Night cranes" by Kim, S. (2020) exists as cited.'];
+    expect((await texts(kims, ['Ports lose time.', cite('Kim, S.')])).slice(1).sort()).toEqual([...both].sort());
+    // "(Kim, 2020)" may be either: it gets no title.
+    expect(await texts(kims, ['Ports lose time.', cite('Kim')])).toEqual(expect.arrayContaining(['A work by Kim (2020) exists as cited.', ...both]));
+  });
+
+  it.each([
+    ['Reyes, M. (2020). The St. Louis fair. Quay Press.', 'The work "The St. Louis fair" by Reyes, M. (2020) exists as cited.'],
+    ['Reyes, M. (2020). U.S. monetary policy rules. Quay Press.', 'The work "U.S. monetary policy rules" by Reyes, M. (2020) exists as cited.'],
+    ['Reyes, M. (2020). What works? Evidence from six trials. Quay Press.', 'The work "What works? Evidence from six trials" by Reyes, M. (2020) exists as cited.'],
+    ['Reyes, M. (2020). How long do ships wait? Port Studies, 4(2), 88-104.', 'The work "How long do ships wait?" by Reyes, M. (2020) exists as cited.'],
+    // Where the title ends cannot be told: none is given, and no piece is checked alone.
+    ['Reyes, M. (2020). The state of AI. Quay Press.', 'A work by Reyes, M. (2020) exists as cited.'],
+    ['Reyes, M. (2020). What works? Quay Press.', 'A work by Reyes, M. (2020) exists as cited.'],
+  ])('a title is whole or not given: %s', async (entry, claim) => {
+    expect(await texts(`Ports lose time.\n\nReferences\n${entry}`, ['Ports lose time.'])).toEqual(['Ports lose time.', claim]);
+  });
+
+  it('a list of 1,000 short items is read in well under a second or two', async () => {
+    const lines = Array.from({ length: 1000 }, (_, i) => `It moved ${i % 90} crates through gate ${i % 7} in May.`);
+    extracted = lines.map((l, i) => fact(`c${i}`, l));
+    const started = performance.now();
+    await extractForFullScan(lines.map((l) => `- ${l}`).join('\n'), NAME);
+    expect(performance.now() - started).toBeLessThan(2500);
+  });
+
+  it('a line without a comma that states something is not a heading', () => {
+    for (const line of ['When rates rise demand falls', 'What leaders expect is growth']) expect(splitSentences(`${line}\n\nSales grew 40% in 2025.`)).toHaveLength(2);
+  });
+
+  it('a linked headline that states something, returned as a claim, is checked', async () => {
+    expect(await texts('Sales grew.\n\n[Elon Musk Founded SpaceX](https://example.com/s)', ['Sales grew.', '[Elon Musk Founded SpaceX](https://example.com/s)'])).toHaveLength(2);
+  });
+
+  it.each([['It cost \u20ac5 million in 2020 and opened late.', 'It cost $5 million in 2020 and opened late.'], ['Growth was -4% in 2020 for the port.', 'Growth was 4% in 2020 for the port.']])('another currency or a lost minus does not cover the sentence: %s', async (sentence, claim) => {
+    expect(await texts(sentence, [claim])).toContain(sentence);
   });
 });
 

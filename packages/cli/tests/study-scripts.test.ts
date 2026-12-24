@@ -138,7 +138,7 @@ describe('scripts/lib/sentence-map.mjs agrees with the engine', () => {
   it('a sentence guaranteeClaimPerSentence adds a claim for is mapped by that added claim', () => {
     const text = TEXTS[0];
     const sentences = splitSentences(text);
-    const claims: Claim[] = [{ id: 'c1', text: 'The museum holds more than 4,000 works on paper.', type: 'fact', importance: 3 }];
+    const claims: Claim[] = [{ id: 'c1', text: 'The museum keeps more than 4,000 works on paper.', type: 'fact', importance: 3 }];
     const all = guaranteeClaimPerSentence(text, claims);
     const i = sm.targetSentenceIndex(sentences, 'It holds more than 4,000 works on paper.');
     expect(i).toBe(1);

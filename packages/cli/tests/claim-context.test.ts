@@ -9,7 +9,7 @@ import { describe, it, expect } from 'vitest';
 import {
   CONTEXT_FIELDS, checkContextFields, contextJudgeBlock, contextSearchTerms, contextShapeOf, normaliseForMatch,
 } from '../lib/claim-context';
-import { addClaimContext, checkExtractedContext, claimParagraph, guaranteeClaimPerSentence, sentenceIndexesOfClaim, splitSentences } from '../cli/scan';
+import { addClaimContext, checkExtractedContext, claimParagraph, guaranteeClaimPerSentence, sentenceIndexesOfClaim, sentenceIndexesOfClaimWithFallback, splitSentences } from '../cli/scan';
 import { parseExtractedClaims, ExtractionError } from '../providers/extraction-error';
 import type { Claim } from '../types';
 
@@ -211,13 +211,13 @@ describe('claim to paragraph mapping', () => {
     const added = guaranteed.slice(claims.length).map((c) => c.text);
     expect(added.length).toBeGreaterThan(0);
     sentences.forEach((sentence, i) => {
-      const mapped = guaranteed.filter((c) => sentenceIndexesOfClaim(sentences, c.text).includes(i));
+      const mapped = guaranteed.filter((c) => sentenceIndexesOfClaimWithFallback(sentences, c.text).includes(i));
       expect(mapped.length).toBeGreaterThan(0);
-      if (!added.includes(sentence)) expect(claims.some((c) => sentenceIndexesOfClaim(sentences, c.text).includes(i))).toBe(true);
+      if (!added.includes(sentence)) expect(claims.some((c) => sentenceIndexesOfClaimWithFallback(sentences, c.text).includes(i))).toBe(true);
     });
-    // The rewritten "It holds" claim maps to no sentence; the added claim carries the sentence as written.
-    expect(sentenceIndexesOfClaim(sentences, claims[1].text)).toEqual([]);
-    expect(added).toContain('It holds more than 4,000 works on paper.');
+    // "The museum holds ..." says all of "It holds ...", with the name from the sentence before: nothing is added for it (2026-12-24).
+    expect(added).toEqual(['Visitors rose to 210,000 last year.']);
+    expect(sentenceIndexesOfClaimWithFallback(sentences, claims[1].text)).toEqual([1]);
   });
 });
 
