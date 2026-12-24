@@ -9,7 +9,7 @@ const TELEMETRY_WORKER = 'https://faultline-telemetry.nxtg-ai.workers.dev';
 
 /** Default model ID per provider family (auditable — rates tied to these models). */
 export const PROVIDER_MODEL_IDS: Record<string, string> = {
-  gemini:     'gemini-2.5-flash',
+  gemini:     'gemini-3.5-flash-lite',
   claude:     'claude-haiku-4-5-20251001',
   openai:     'gpt-4o-mini',
   perplexity: 'sonar-pro',

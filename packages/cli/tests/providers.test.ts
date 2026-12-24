@@ -39,7 +39,7 @@ describe('Provider Abstraction Layer', () => {
 
     it('should expose correct model ID', () => {
       const provider = createGeminiProvider('test-key');
-      expect(provider.modelId).toBe('gemini-2.5-flash');
+      expect(provider.modelId).toBe('gemini-3.5-flash-lite');
     });
 
     it('name and modelId should be string properties', () => {

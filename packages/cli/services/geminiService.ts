@@ -12,7 +12,15 @@ import type { RetrievalOutcome } from '../providers/base_provider';
 import { RetrievalError } from '../providers/retrieval-error';
 import { abstainWithoutSource, notCheckableVerdict } from '../lib/verdict-guard';
 
-const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
+/**
+ * The model used when FAULTLINE_GEMINI_MODEL is unset, and the one taken when
+ * Google refuses it because it is gone. gemini-2.5-flash was the default until
+ * 0.12.3: newer keys get a 404 for it, and its last day was 2026-12-01 (GoPMO
+ * 1.18.11.35). The second name is Google's own pointer to its newest model of
+ * the same size, so an installed copy keeps working after the first is retired.
+ */
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+export const NEXT_GEMINI_MODEL = 'gemini-flash-lite-latest';
 
 /** Resolved Gemini model ID, overridable via FAULTLINE_GEMINI_MODEL env var. */
 export const GEMINI_MODEL: string =
@@ -140,7 +148,7 @@ function recordGeminiUsage(response: any, isGrounding: boolean, callType: string
   const u = response?.usageMetadata ?? {};
   recordUsage({
     provider: 'gemini',
-    model,
+    model: answeringModel(model),
     callType,
     // Google bills tool-use prompt tokens as input and thinking tokens as output; neither is in
     // promptTokenCount or candidatesTokenCount. One grounded call on 2026-10-21 reported 25/79 there
@@ -195,11 +203,47 @@ const cleanJson = (text: string): string => {
   return text.replace(/```json\n?|```/g, '').trim();
 };
 
+/** True when the user chose no model, so the built-in default may be replaced. A model named in the environment never is. */
+const usesBuiltInModel = !(typeof process !== 'undefined' && process.env?.FAULTLINE_GEMINI_MODEL);
+/** Set once Google has refused the built-in default as gone; every later call goes straight to NEXT_GEMINI_MODEL. */
+let builtInModelGone = false;
+const warnedGone = new Set<string>();
+
+/** The model that answers a request for `model`: the same one, unless the built-in default was refused as gone. */
+const answeringModel = (model: string): string => (builtInModelGone && usesBuiltInModel && model === DEFAULT_GEMINI_MODEL ? NEXT_GEMINI_MODEL : model);
+
+/** True when Google says the model does not exist (any more): a 404, never a rate limit, a bad key or an outage. */
+export function isModelGoneError(error: unknown): boolean {
+  if ((error as { status?: unknown } | null)?.status === 404) return true;
+  return /"code"\s*:\s*404\b/.test(String((error as { message?: unknown } | null)?.message ?? ''));
+}
+
 const getClient = (apiKey: string) => {
   if (typeof GoogleGenAI === 'undefined') {
     throw new Error("GoogleGenAI SDK failed to load.");
   }
-  return new GoogleGenAI({ apiKey });
+  const ai = new GoogleGenAI({ apiKey });
+  type Request = Parameters<typeof ai.models.generateContent>[0];
+  /** One call, repeated on the next model when the built-in one is gone. stderr says which model runs. */
+  const generateContent = async (request: Request) => {
+    const model = answeringModel(request.model);
+    try {
+      return await ai.models.generateContent({ ...request, model });
+    } catch (error) {
+      if (!isModelGoneError(error)) throw error;
+      const replace = usesBuiltInModel && model === DEFAULT_GEMINI_MODEL;
+      if (!warnedGone.has(model)) {
+        warnedGone.add(model);
+        console.warn(replace
+          ? `faultline: Google no longer offers ${model} to this key. Using ${NEXT_GEMINI_MODEL} instead. Set FAULTLINE_GEMINI_MODEL to choose a model.`
+          : `faultline: Google does not offer the model ${model} to this key. Set FAULTLINE_GEMINI_MODEL (and FAULTLINE_GEMINI_EXTRACTION_MODEL, if you set it) to another model.`);
+      }
+      if (!replace) throw error;
+      builtInModelGone = true;
+      return ai.models.generateContent({ ...request, model: NEXT_GEMINI_MODEL });
+    }
+  };
+  return { models: { generateContent } };
 };
 
 export const extractClaims = async (text: string, apiKey: string, image?: { data: string, mimeType: string }): Promise<Claim[]> => {
@@ -329,7 +373,7 @@ export const verifyClaim = async (claim: Claim, apiKey: string): Promise<Verific
     const servedModel = typeof (response as { modelVersion?: unknown }).modelVersion === 'string'
       && (response as { modelVersion: string }).modelVersion.length > 0
       ? (response as { modelVersion: string }).modelVersion
-      : model;
+      : answeringModel(model);
     const verdict = readVerdictReply(cleanJson(response.text || ''));
     if (!verdict) {
       // Length only: the reply can quote the submitted claim, and stdout is kept
@@ -660,7 +704,9 @@ ${sourcesRule ? `
       // Only a fallback verdict names its model here, so the parallel mode does
       // not attribute it to GEMINI_MODEL (retrieveThenVerify keeps this model).
       // A primary verdict is left as before: the caller names the configured model.
-      ...(fallback ? { provenance: { provider: 'gemini', model, verifiedAt: new Date().toISOString(), judgeFallback: true } } : {}),
+      ...(fallback || answeringModel(model) !== model
+        ? { provenance: { provider: 'gemini', model: answeringModel(model), verifiedAt: new Date().toISOString(), ...(fallback ? { judgeFallback: true } : {}) } }
+        : {}),
     };
     // The judge said these sources are not about the claim: not checkable, no sources kept.
     return sourcesRule && verdict.sourcesAddressClaim === false ? notCheckableVerdict(result) : result;
