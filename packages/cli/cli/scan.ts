@@ -815,7 +815,7 @@ function namesReferents(shape: NamedShape | undefined, sentenceNegations: number
   let near: Set<string> | undefined;
   const given = (word: string): boolean => near!.has(word) || word === 's' || REFERENTS.has(word) || POINTING.has(word);
   return (claim) => {
-    if (shape === undefined || claim.negations !== sentenceNegations || !claim.padded.includes(shape.run)) return false;
+    if (shape === undefined || claim.negations !== sentenceNegations || !holdsFixedWords(claim, shape)) return false;
     near ??= new Set(coverageText(before).split(' '));
     // Each word of such a claim is the sentence's own or one of a name given before it.
     for (const word of paddedWords(claim)) if (!shape.kept.has(word) && !given(word)) return false;
@@ -832,6 +832,15 @@ function rarestWords(forms: Iterable<CoverageForm>): (shape: NamedShape) => stri
   const holders = new Map<string, number>();
   for (const form of forms) for (const word of new Set(paddedWords(form))) holders.set(word, (holders.get(word) ?? 0) + 1);
   return (shape) => shape.fixed.reduce((rarest, word) => (rarest === '' || (holders.get(word) ?? 0) < (holders.get(rarest) ?? 0) ? word : rarest), '');
+}
+
+/** True when the claim has every fixed word of `shape`, in order: what its pattern asks first, without trying it. */
+function holdsFixedWords(claim: CoverageForm, shape: NamedShape): boolean {
+  const { fixed } = shape;
+  let found = 0;
+  const words = paddedWords(claim);
+  for (let i = 0; i < words.length && found < fixed.length; i++) if (words[i] === fixed[found]) found++;
+  return found === fixed.length && claim.padded.includes(shape.run);
 }
 
 /** The words of a claim's form, cut once: a claim is compared with many sentences. */
@@ -1185,7 +1194,7 @@ function bestSentence(sentences: readonly string[]): (claimText: string) => numb
     const said = form.padded.trim();
     const named: number[] = [];
     for (const word of new Set(['', ...paddedWords(form)])) {
-      for (const { shape, places } of shapesWith.get(word) ?? []) if (form.padded.includes(shape.run) && shape.pattern().test(said)) named.push(...places.slice(0, 2));
+      for (const { shape, places } of shapesWith.get(word) ?? []) if (holdsFixedWords(form, shape) && shape.pattern().test(said)) named.push(...places.slice(0, 2));
       if (named.length > 1) break;
     }
     if (named.length === 1) return named;
@@ -1660,10 +1669,21 @@ export function markSourceSentences(text: string, claims: Claim[]): Claim[] {
   }));
   return claims.map((claim) => {
     const at = places.placesOrBest(claim.text);
-    if (at.length === 0) return claim;
-    // Gathered when asked for: an estimate holds its claims for a while, and few are ever asked.
-    return { ...claim, get sourceSentences() { return at.map((i) => probes[i]!); } };
+    return at.length === 0 ? claim : withSourceSentences(claim, at, probes);
   });
+}
+
+/** The most source sentences a claim holds as a list. */
+const LISTED_SENTENCES = 16;
+
+/**
+ * `claim` with its source sentences. More than LISTED_SENTENCES are gathered when they are
+ * asked for: an estimate holds its claims for a while, and few are ever asked. A function of
+ * its own, so that a held claim keeps these three and nothing else that was read to find them.
+ */
+function withSourceSentences(claim: Claim, at: Places, probes: ReadonlyArray<{ sentence: string; neighbours: string[] }>): Claim {
+  if (at.length <= LISTED_SENTENCES) return { ...claim, sourceSentences: at.map((i) => probes[i]!) };
+  return { ...claim, get sourceSentences() { return at.map((i) => probes[i]!); } };
 }
 
 /** The per-claim callback, given each claim as callers may see it (publicClaims): a stream sends that object as it is. */

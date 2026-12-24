@@ -92,13 +92,15 @@ describe('claims matched to sentences', () => {
     expect(guaranteeClaimPerSentence(text, parts('opinion'))).toHaveLength(3);
   });
 
-  it('a claim gives its source sentences each time it is asked, and a change to them stays with the one who asked', () => {
-    const [a, b] = markSourceSentences('It fell in May. It fell in May. Boats left.', [claim('a', 'It fell in May.'), claim('b', 'It fell in May.')]);
-    const both = [{ sentence: 'It fell in May.', neighbours: ['It fell in May.'] }, { sentence: 'It fell in May.', neighbours: ['It fell in May.', 'Boats left.'] }];
+  // Up to 16 are held as a list, more are gathered when asked for.
+  it.each([2, 16, 17, 40])('a claim that stands %i times has a source sentence for each, and a change to them never reaches another claim', (times) => {
+    const [a, b] = markSourceSentences(`${'It fell in May. '.repeat(times)}Boats left.`, [claim('a', 'It fell in May.'), claim('b', 'It fell in May.')]);
+    const all = Array.from({ length: times }, (_, i) => ({ sentence: 'It fell in May.', neighbours: [...(i > 0 ? ['It fell in May.'] : []), i < times - 1 ? 'It fell in May.' : 'Boats left.'] }));
+    expect(a!.sourceSentences).toEqual(all);
     a!.sourceSentences!.pop();
-    expect(a!.sourceSentences).toEqual(both);
-    expect({ ...b! }.sourceSentences).toEqual(both);
-    expect(JSON.parse(JSON.stringify(b))).toEqual({ ...claim('b', 'It fell in May.'), sourceSentences: both });
+    expect(b!.sourceSentences).toEqual(all);
+    expect({ ...b! }.sourceSentences).toEqual(all);
+    expect(JSON.parse(JSON.stringify(b))).toEqual({ ...claim('b', 'It fell in May.'), sourceSentences: all });
   });
 
   it('a claim as callers see it has no source sentences, and its other fields in their order', () => {

@@ -74,10 +74,10 @@ export const REFUND_ALERT_RATE = 0.10;
 /**
  * Memory bound on held estimates. Each holds up to 50,000 characters of input plus
  * the claims extracted from it, on a 512 MB Fly machine, so both the count and the
- * held characters are capped; the oldest estimate is evicted first.
+ * memory they take (estimateBytes) are capped; the oldest estimate is evicted first.
  */
 export const MAX_ESTIMATES = 1_000;
-export const MAX_ESTIMATE_CHARS = 10_000_000;
+export const MAX_ESTIMATE_BYTES = 80_000_000;
 
 const DEFAULT_MAX_RUNNING = 4;
 const DEFAULT_LEDGER_PATH = '/var/log/faultline/full-scan-jobs.jsonl';
@@ -585,8 +585,32 @@ function probeRow(): string {
 
 const scopeKey = (keyId: string, value: string): string => `${keyId}\u0000${value}`;
 
-const estimateChars = (estimate: FullScanEstimate): number =>
-  (estimate.text?.length ?? 0) + (estimate.claims ?? []).reduce((sum, c) => sum + c.text.length, 0);
+/** What an estimate takes beside its text and claims, in bytes. */
+const ESTIMATE_BYTES = 12_000;
+/** What an object, a claim's fields and its place in the text take beside their characters, in bytes. */
+const CLAIM_BYTES = 900;
+/** What a claim takes that gathers its source sentences when asked (cli/scan.ts withSourceSentences), beside one bit for each sentence. */
+const GATHERED_BYTES = 1_200;
+/** What the sentences behind such claims take together, for each character of the text: none is shorter than a few. */
+const SENTENCES_BYTES_PER_CHAR = 50;
+
+/** The memory an estimate takes at most, in bytes: two for each character it holds, and what is around them. */
+export function estimateBytes(estimate: Pick<FullScanEstimate, 'text' | 'claims'>): number {
+  const claims = estimate.claims ?? [];
+  let bytes = ESTIMATE_BYTES + 2 * (estimate.text?.length ?? 0);
+  let gathers = false;
+  for (const claim of claims) {
+    const { text, context, citation } = claim;
+    bytes += CLAIM_BYTES + 2 * text.length;
+    if (context) bytes += 100 + 2 * Object.values(context).reduce((sum, value) => sum + String(value).length, 0);
+    if (citation) bytes += 200 + 2 * Object.values(citation).reduce((sum, value) => sum + String(value).length, 0);
+    if (Object.getOwnPropertyDescriptor(claim, 'sourceSentences')?.get) {
+      gathers = true;
+      bytes += GATHERED_BYTES + claims.length / 8;
+    }
+  }
+  return gathers ? bytes + SENTENCES_BYTES_PER_CHAR * (estimate.text?.length ?? 0) : bytes;
+}
 
 function emptyReasons(): Record<UnservedReason, number> {
   return Object.fromEntries(UNSERVED_REASONS.map((r) => [r, 0])) as Record<UnservedReason, number>;
@@ -605,7 +629,7 @@ export interface NewEstimate {
 
 class FullScanJobStore {
   private estimates = new Map<string, FullScanEstimate>();
-  private heldEstimateChars = 0;
+  private heldEstimateBytes = 0;
   private jobs = new Map<string, FullScanJob>();
   /** (keyId, Idempotency-Key) → jobId, for jobs in memory and ledger rows issued under JOB_RETENTION_MS. */
   private idempotency = new Map<string, string>();
@@ -649,7 +673,7 @@ class FullScanJobStore {
       expiresAt: now + ESTIMATE_TTL_MS,
     };
     this.estimates.set(estimate.estimateId, estimate);
-    this.heldEstimateChars += estimateChars(estimate);
+    this.heldEstimateBytes += estimateBytes(estimate);
     this.evictEstimatesOverBudget();
     return estimate;
   }
@@ -665,12 +689,12 @@ class FullScanJobStore {
   }
 
   private dropEstimate(estimate: FullScanEstimate): void {
-    this.heldEstimateChars -= estimateChars(estimate);
+    this.heldEstimateBytes -= estimateBytes(estimate);
     this.estimates.delete(estimate.estimateId);
   }
 
   private evictEstimatesOverBudget(): void {
-    while (this.estimates.size > MAX_ESTIMATES || this.heldEstimateChars > MAX_ESTIMATE_CHARS) {
+    while (this.estimates.size > MAX_ESTIMATES || this.heldEstimateBytes > MAX_ESTIMATE_BYTES) {
       const oldest = this.estimates.values().next().value;
       if (!oldest) return;
       this.dropEstimate(oldest);
@@ -737,7 +761,7 @@ class FullScanJobStore {
       status: 'queued',
       controller: new AbortController(),
     };
-    this.heldEstimateChars -= estimateChars(estimate);
+    this.heldEstimateBytes -= estimateBytes(estimate);
     estimate.claims = undefined;
     estimate.text = undefined;
     estimate.startedBy = { idempotencyKey: opts.idempotencyKey, jobId: job.jobId };
