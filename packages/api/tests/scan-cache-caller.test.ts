@@ -121,7 +121,7 @@ describe('JSON /scan cache', () => {
       expect(other.cache).toBe('MISS');
       expect(other.body.cache).toBeUndefined();
     });
-  }, 30_000);
+  });
 
   it('behind the server key, two users (x-faultline-user-ref) never share an entry', async () => {
     await withServer(async (post) => {
@@ -129,7 +129,7 @@ describe('JSON /scan cache', () => {
       expect((await post(SERVER_KEY, 'mock', { 'x-faultline-user-ref': 'user_aaaaaaaa' })).cache).toBe('HIT');
       expect((await post(SERVER_KEY, 'mock', { 'x-faultline-user-ref': 'user_bbbbbbbb' })).cache).toBe('MISS');
     });
-  }, 30_000);
+  });
 
   it('a forwarded user ref from a key that is not the server key is ignored (the key is one caller)', async () => {
     const a = getKeyStore().create('A', ['pro', 'scan']).key;
@@ -137,7 +137,7 @@ describe('JSON /scan cache', () => {
       expect((await post(a, 'mock', { 'x-faultline-user-ref': 'user_aaaaaaaa' })).cache).toBe('MISS');
       expect((await post(a, 'mock', { 'x-faultline-user-ref': 'user_cccccccc' })).cache).toBe('HIT');
     });
-  }, 30_000);
+  });
 
   it('a Gemini-grounded scan is never cached, not even for its own caller', async () => {
     const a = getKeyStore().create('A', ['pro', 'scan']).key;
@@ -147,7 +147,7 @@ describe('JSON /scan cache', () => {
       expect((await post(a, 'gemini')).cache).toBe('MISS');
       expect(getScanCache().stats().size).toBe(0);
     });
-  }, 30_000);
+  });
 });
 
 describe('holdsGroundedResults', () => {
@@ -170,7 +170,7 @@ describe('item 7 Fable seat findings, pinned', () => {
       expect((await post(SERVER_KEY, 'mock', { 'x-faultline-user-ref': 'bad ref!' })).cache).toBe('MISS');
       expect(getScanCache().stats().size).toBe(0);
     });
-  }, 30_000);
+  });
 
   it('/scan/deep: a hit goes back only to the same key and carries cache.checkedAt', async () => {
     setUrlFetcher(async () => ({ status: 200, headers: {} }));
@@ -196,7 +196,7 @@ describe('item 7 Fable seat findings, pinned', () => {
       await server.close();
       resetUrlFetcher();
     }
-  }, 30_000);
+  });
 
   it('the cache warmer is retired: it scans nothing and says why', async () => {
     const target = getWarmupStore().create({ name: 't', text: 'The Eiffel Tower was completed in 1889.', provider: 'mock' } as never, 'admin');

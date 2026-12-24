@@ -131,7 +131,7 @@ describe('abstained grounded verdicts carry no Google grounded field', () => {
       for (const v of verifications) expectAbstainedWithoutGroundedFields(v);
       expect(res.body).not.toContain('tallowfinch8830');
     });
-  }, 30_000);
+  });
 
   it('GET /scan/stream: each abstained claim_verified verdict has none of them', async () => {
     await withServer(async (server, apiKey) => {
@@ -146,5 +146,5 @@ describe('abstained grounded verdicts carry no Google grounded field', () => {
       for (const e of verified) expectAbstainedWithoutGroundedFields(e.verdict);
       expect(res.body).not.toContain('tallowfinch8830');
     });
-  }, 30_000);
+  });
 });

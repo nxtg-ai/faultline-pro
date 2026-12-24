@@ -7,7 +7,7 @@
  *   - Key post-v0.3.0 features are described in CHANGELOG.md
  *   - Changelog API endpoint serves all three expected version blocks
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { buildServer } from '../src/server.js';
@@ -128,12 +128,15 @@ describe('CHANGELOG.md — release-prep validation', () => {
 describe('Changelog API — release-prep version coverage', () => {
   let server: FastifyInstance;
 
-  beforeEach(() => {
+  // One server for these tests: the routes only read, and the changelog is built from git once.
+  beforeAll(async () => {
     resetChangelogCache();
     server = buildServer();
-  });
+    await server.inject({ method: 'GET', url: '/changelog.json' });
+    // Starts git, which reads the whole history from a disk that may be busy.
+  }, 30_000);
 
-  afterEach(async () => {
+  afterAll(async () => {
     await server.close();
   });
 

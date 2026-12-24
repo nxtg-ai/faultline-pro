@@ -57,7 +57,7 @@ Faultline decomposes AI-generated text into atomic claims, then runs a four-phas
 ### Core Forensics
 
 - Atomic claim extraction with type classification (fact / interpretation / opinion)
-- Per-claim verification against live web sources
+- Checks up to 8 claims a scan against web sources
 - Confidence calibration (0--100)
 - Weakest-link detection — find the claim that most undermines the argument
 - Claim dependency graph (Mermaid output)
@@ -84,10 +84,10 @@ Faultline decomposes AI-generated text into atomic claims, then runs a four-phas
 
 ### Providers
 
-- **Gemini** (Google AI Studio) — live web grounding
-- **OpenAI** (GPT-4) — complex reasoning
-- **Claude** (Anthropic) — nuanced analysis
-- **Perplexity** — search-native, real-time grounding
+- **Gemini** (Google AI Studio): searches the web with Google Search. Turn on billing for the key
+- **OpenAI**: no web search. With only this key, claims read unverified. A cited DOI is still looked up
+- **Claude** (Anthropic): no web search. With only this key, claims read unverified. A cited DOI is still looked up
+- **Perplexity**: searches the web
 - **Mock** — testing and CI, zero latency
 - Provider circuit breaker on the hosted API (5-failure threshold, 5-min cooldown); a hosted scan never falls back to another provider
 - Custom provider plugin interface
@@ -200,7 +200,7 @@ claude mcp add faultline -e FAULTLINE_API_KEY=your-key -- npx -y -p @nxtg/faultl
 The key picks where the check runs:
 
 - `FAULTLINE_API_KEY` set: the scan runs on the hosted API (`https://faultline-api.fly.dev`, override with `FAULTLINE_API_URL`) on Faultline's server-side provider keys, grounded by default.
-- Otherwise it runs in-process on your own provider key. Precedence: `FAULTLINE_PROVIDER`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `PERPLEXITY_API_KEY`. Gemini and Perplexity search the web; OpenAI and Claude answer from what the model already knows, and the response says `grounded: false` for them.
+- Otherwise it runs in-process on your own provider key. Precedence: `FAULTLINE_PROVIDER`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `PERPLEXITY_API_KEY`. Gemini and Perplexity search the web. With only an OpenAI or Claude key, claims read unverified and the response says `grounded: false`.
 - With neither, and no provider named, `verify_claims` refuses: it returns an MCP tool error, "no key: nothing was verified", and checks nothing. Name `provider: "mock"` or set `FAULTLINE_PROVIDER=mock` for a demo; the `mock` result says `SYNTHETIC` and verifies nothing.
 
 Input: `text` (required), `max_claims` (a limit on claims with a verdict; `UNCHECKED` claims and coverage re-checks are always returned), `provider` (`gemini`, `openai`, `claude`, `perplexity`, `mock`). Each claim comes back `SUPPORTED`, `CONTRADICTED`, `MIXED`, `UNVERIFIED` (the API's status words, upper-cased; before 2026-12 these were `VERIFIED`, `REFUTED`, `UNSUPPORTED`) or `UNCHECKED`. `UNCHECKED` is not a verdict. A claim the sources do not address reads `UNVERIFIED` with `unchecked_reason: "not_verifiable"` and has no verdict. `degraded: true` means some claims could not be checked. Audit records go to `.faultline/history` (`FAULTLINE_HISTORY_DIR` to move them, `FAULTLINE_MCP_NO_HISTORY=1` to switch them off).

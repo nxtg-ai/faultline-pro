@@ -193,6 +193,9 @@ describe('Webhook CRUD routes', () => {
 // ─── Dispatch Tests ────────────────────────────────────────────────────────
 
 describe('Webhook dispatch', () => {
+  /** Dispatch runs after the call returns. Wait for the deliveries themselves, not for a fixed time. */
+  const delivered = (n = 1) => vi.waitFor(() => expect(vi.mocked(fetch).mock.calls.length).toBeGreaterThanOrEqual(n), { timeout: 4_000 });
+
   // The server key plus a faultline-web user: the owner every webhook here is registered under.
   const USER_REF = 'fptestuser0001';
   const OWNER = { keyId: 'admin', caller: `admin\u0000${USER_REF}` };
@@ -215,8 +218,7 @@ describe('Webhook dispatch', () => {
   it('D1. fireWebhookEvent calls fetch for matching webhook', async () => {
     getWebhookStore().create('https://example.com/hook', ['scan.complete'], 'secret', undefined, 3, 500, OWNER);
     fireWebhookEvent('scan.complete', {}, OWNER);
-    // allow microtask queue to flush
-    await new Promise((r) => setTimeout(r, 10));
+    await delivered();
     expect(vi.mocked(fetch).mock.calls.length).toBeGreaterThan(0);
   });
 
@@ -230,7 +232,7 @@ describe('Webhook dispatch', () => {
   it('D3. fetch called with POST method and Content-Type application/json', async () => {
     getWebhookStore().create('https://example.com/hook', ['scan.complete'], 'secret', undefined, 3, 500, OWNER);
     fireWebhookEvent('scan.complete', {}, OWNER);
-    await new Promise((r) => setTimeout(r, 10));
+    await delivered();
     const [_url, init] = vi.mocked(fetch).mock.calls[0] as [string, RequestInit];
     expect(init.method).toBe('POST');
     expect((init.headers as Record<string, string>)['Content-Type']).toBe('application/json');
@@ -239,7 +241,7 @@ describe('Webhook dispatch', () => {
   it('D4. X-Faultline-Signature header present and starts with sha256=', async () => {
     getWebhookStore().create('https://example.com/hook', ['scan.complete'], 'secret', undefined, 3, 500, OWNER);
     fireWebhookEvent('scan.complete', {}, OWNER);
-    await new Promise((r) => setTimeout(r, 10));
+    await delivered();
     const [, init] = vi.mocked(fetch).mock.calls[0] as [string, RequestInit];
     const sig = (init.headers as Record<string, string>)['X-Faultline-Signature'];
     expect(sig).toMatch(/^sha256=[0-9a-f]{64}$/);
@@ -265,7 +267,7 @@ describe('Webhook dispatch', () => {
       headers: { 'x-api-key': 'admin-secret', 'content-type': 'application/json', 'x-faultline-user-ref': USER_REF },
       body: JSON.stringify({ text: 'Some claim text.' }),
     });
-    await new Promise((r) => setTimeout(r, 20));
+    await delivered();
     expect(vi.mocked(fetch)).toHaveBeenCalled();
     const [, init] = vi.mocked(fetch).mock.calls[0] as [string, RequestInit];
     const payload = JSON.parse(init.body as string);
@@ -283,7 +285,7 @@ describe('Webhook dispatch', () => {
       headers: { 'x-api-key': 'admin-secret', 'content-type': 'application/json', 'x-faultline-user-ref': USER_REF },
       body: JSON.stringify({ text: 'Some claim text.' }),
     });
-    await new Promise((r) => setTimeout(r, 20));
+    await delivered();
     expect(vi.mocked(fetch)).toHaveBeenCalled();
     const [, init] = vi.mocked(fetch).mock.calls[0] as [string, RequestInit];
     expect(JSON.parse(init.body as string).event).toBe('scan.failed');
@@ -306,7 +308,8 @@ describe('Webhook dispatch', () => {
     getWebhookStore().create('https://example.com/hook1', ['scan.complete'], 'secret1', undefined, 3, 500, OWNER);
     getWebhookStore().create('https://example.com/hook2', ['scan.complete'], 'secret2', undefined, 3, 500, OWNER);
     fireWebhookEvent('scan.complete', {}, OWNER);
-    await new Promise((r) => setTimeout(r, 20));
+    await delivered(2);
+    await new Promise((r) => setTimeout(r, 20)); // a third one would show here
     expect(vi.mocked(fetch).mock.calls.length).toBe(2);
   });
 

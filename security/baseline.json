@@ -1021,6 +1021,38 @@
       "fp": "8d8c7203106947a94088a7357d07359a_0",
       "disposition": "false-positive",
       "reason": "false-positive, triaged 2026-12-23 (fp): the path is a repository checkout or a file the local operator names on the command line of a study script run by hand; it is not part of the API or the published CLI, and no remote input reaches it"
+    },
+    {
+      "tool": "bearer",
+      "ruleId": "javascript_lang_path_traversal",
+      "uri": "scripts/test-changed.mjs",
+      "fp": "88a53796948015c5c9f2f84f7c583ce3_0",
+      "disposition": "false-positive",
+      "reason": "false-positive, triaged 2026-12-24 (fp): a developer script on our own clone; every path is one `git diff` or `git ls-files` lists in the same checkout, or a file under node_modules; no remote input reaches a path"
+    },
+    {
+      "tool": "bearer",
+      "ruleId": "javascript_lang_path_traversal",
+      "uri": "scripts/test-changed.mjs",
+      "fp": "88a53796948015c5c9f2f84f7c583ce3_1",
+      "disposition": "false-positive",
+      "reason": "false-positive, triaged 2026-12-24 (fp): a developer script on our own clone; every path is one `git diff` or `git ls-files` lists in the same checkout, or a file under node_modules; no remote input reaches a path"
+    },
+    {
+      "tool": "bearer",
+      "ruleId": "javascript_lang_path_traversal",
+      "uri": "scripts/test-changed.mjs",
+      "fp": "88a53796948015c5c9f2f84f7c583ce3_2",
+      "disposition": "false-positive",
+      "reason": "false-positive, triaged 2026-12-24 (fp): a developer script on our own clone; every path is one `git diff` or `git ls-files` lists in the same checkout, or a file under node_modules; no remote input reaches a path"
+    },
+    {
+      "tool": "bearer",
+      "ruleId": "javascript_lang_path_traversal",
+      "uri": "scripts/test-changed.mjs",
+      "fp": "88a53796948015c5c9f2f84f7c583ce3_3",
+      "disposition": "false-positive",
+      "reason": "false-positive, triaged 2026-12-24 (fp): a developer script on our own clone; every path is one `git diff` or `git ls-files` lists in the same checkout, or a file under node_modules; no remote input reaches a path"
     }
   ]
 }

@@ -121,7 +121,8 @@ describe('real sockets (loopback listeners only)', () => {
     setOutboundResolver(async () => [{ address: '127.0.0.1', family: 4 }]);
     const k = getKeyStore().create('A', ['scan']);
     await getScheduleRunner().runSchedule(sched(`http://hook.rebind.test:${aPort}/`, k.id));
-    await new Promise((r) => setTimeout(r, 100));
+    await vi.waitFor(() => expect(aConn).toBeGreaterThan(0), { timeout: 4_000 });
+    await new Promise((r) => setTimeout(r, 100)); // a call to B would show here
     expect(aConn).toBe(1);
     expect(bConn).toBe(0);
   });

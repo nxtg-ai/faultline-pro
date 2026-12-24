@@ -100,6 +100,11 @@ const authHeaders = () => ({
   'content-type': `multipart/form-data; boundary=${BOUNDARY}`,
 });
 
+/** The archive is scanned after the reply. Ask until the job is done, not for a fixed time. */
+async function untilDone(jobId: string): Promise<void> {
+  await vi.waitFor(() => expect(getBulkJobStore().get(jobId)?.status).toBe('done'), { timeout: 4_000 });
+}
+
 // ─── HTTP endpoint tests ───────────────────────────────────────────────────
 
 describe('POST /scan/bulk', () => {
@@ -172,8 +177,7 @@ describe('POST /scan/bulk', () => {
     expect(res.statusCode).toBe(202);
     const { jobId } = res.json<{ jobId: string }>();
 
-    // Wait for any background work to settle
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await untilDone(jobId);
 
     const progressRes = await server.inject({
       method: 'GET',
@@ -201,7 +205,7 @@ describe('GET /jobs/:id/progress', () => {
     });
     const { jobId } = postRes.json<{ jobId: string }>();
 
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await untilDone(jobId);
 
     const res = await server.inject({
       method: 'GET',
@@ -258,7 +262,7 @@ describe('GET /jobs/:id/progress', () => {
     });
     const { jobId } = postRes.json<{ jobId: string }>();
 
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await untilDone(jobId);
 
     const res = await server.inject({
       method: 'GET',
@@ -274,8 +278,8 @@ describe('GET /jobs/:id/progress', () => {
       { name: 'doc1.txt', content: 'The moon landing happened in 1969.' },
       { name: 'doc2.txt', content: 'Chocolate improves cognition.' },
     ]);
-    await server.inject({ method: 'POST', url: '/scan/bulk', headers: authHeaders(), payload: makeMultipartBody(BOUNDARY, zipBuffer) });
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    const postRes = await server.inject({ method: 'POST', url: '/scan/bulk', headers: authHeaders(), payload: makeMultipartBody(BOUNDARY, zipBuffer) });
+    await untilDone(postRes.json<{ jobId: string }>().jobId);
 
     const providers = vi.mocked(scan).mock.calls.map(c => c[1]);
     expect(providers.length).toBe(2);
@@ -297,7 +301,7 @@ describe('GET /jobs/:id/progress', () => {
     });
     const { jobId } = postRes.json<{ jobId: string }>();
 
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await untilDone(jobId);
 
     const res = await server.inject({
       method: 'GET',
@@ -320,7 +324,7 @@ describe('GET /jobs/:id/progress', () => {
     });
     const { jobId } = postRes.json<{ jobId: string }>();
 
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await untilDone(jobId);
 
     const res = await server.inject({
       method: 'GET',
@@ -344,7 +348,7 @@ describe('GET /jobs/:id/progress', () => {
     });
     const { jobId } = postRes.json<{ jobId: string }>();
 
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await untilDone(jobId);
 
     const res = await server.inject({
       method: 'GET',
@@ -373,7 +377,7 @@ describe('GET /jobs/:id/progress', () => {
     });
     const { jobId } = postRes.json<{ jobId: string }>();
 
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await untilDone(jobId);
 
     const res = await server.inject({
       method: 'GET',
@@ -396,7 +400,7 @@ describe('GET /jobs/:id/progress', () => {
     });
     const { jobId } = postRes.json<{ jobId: string }>();
 
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await untilDone(jobId);
 
     const res = await server.inject({
       method: 'GET',
@@ -423,7 +427,7 @@ describe('GET /jobs/:id/progress', () => {
     });
     const { jobId } = postRes.json<{ jobId: string }>();
 
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await untilDone(jobId);
 
     const res = await server.inject({
       method: 'GET',

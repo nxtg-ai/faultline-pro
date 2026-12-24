@@ -31,8 +31,8 @@ vi.mock('@google/genai', () => ({
   },
 }));
 
-// Every test here spawns the runner as a real child process. Under machine load (load avg 35-39,
-// 2026-10-05 and 2026-10-07) the 5 s default timed out and blocked the pre-push gate.
+// Every test here starts the runner as a program of its own, some of them six times, which on a busy
+// machine can take longer than the default 5 seconds.
 vi.setConfig({ testTimeout: 30_000 });
 
 const REPO_ROOT = resolve(__dirname, '../../..');
@@ -168,11 +168,26 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
 
 interface RunResult { code: number | null; out: string }
 
+/**
+ * The run ends by starting python with numpy to write a summary, which on a busy disk has taken 20
+ * seconds. Only the tests that read the summary need it. The others get a python3 that stops at
+ * once, and the run then says the summary was not written and still ends with exit 0.
+ */
+function pathWithoutPython(): string {
+  const bin = join(dir, 'bin');
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, 'python3'), '#!/bin/sh\nexit 3\n', { mode: 0o755 });
+  return `${bin}:${process.env.PATH ?? ''}`;
+}
+
+/** The environment of a run whose summary the test reads: the real python3. */
+const WITH_SCORER = { FAULTLINE_ADMIN_KEY: KEY, PATH: process.env.PATH ?? '' };
+
 function run(args: string[], env: Record<string, string> = { FAULTLINE_ADMIN_KEY: KEY }): Promise<RunResult> {
   state.runStartCalls = state.verifyCalls;
   return new Promise((resolvePromise) => {
     const child = spawn(process.execPath, [SCRIPT, '--api', api, '--retry-base-ms', '1', ...args], {
-      env: { PATH: process.env.PATH ?? '', HOME: dir, ...env },
+      env: { PATH: pathWithoutPython(), HOME: dir, ...env },
     });
     let out = '';
     child.stdout.on('data', (d) => { out += d; });
@@ -272,21 +287,30 @@ describe('accuracy-g0 runner: a complete run', () => {
 });
 
 describe('accuracy-g0 runner: pacing (GoPMO 1.18.11.7.138)', () => {
-  it('--batch-size sends smaller batches and --pause-ms waits between them, never after the last', async () => {
+  it('--batch-size sends smaller batches and --pause-ms waits between them', async () => {
     const out = join(dir, 'sub.jsonl');
-    const r = await run(['--set', 'verify-subsample', '--out', out, '--batch-size', '20', '--pause-ms', '1500']);
-    const ended = Date.now();
+    const r = await run(['--set', 'verify-subsample', '--out', out, '--batch-size', '20', '--pause-ms', '500']);
     expect(r.code).toBe(0);
     expect(rows(out)).toHaveLength(100);
     // 5 batches of 20 instead of 4 of 25.
     expect(state.verifyCalls).toBe(5);
     expect(state.verifyAt).toHaveLength(5);
-    // A pause of at least 1,500 ms before each of batches 2 to 5.
-    for (let i = 1; i < state.verifyAt.length; i += 1) expect(state.verifyAt[i] - state.verifyAt[i - 1]).toBeGreaterThanOrEqual(1500);
-    // No pause after the last batch: the run ends inside one pause of the last request.
-    // The pause is long so that scoring and process exit under a loaded suite stay well inside it.
-    expect(ended - state.verifyAt[4]).toBeLessThan(1500);
-  }, 20_000);
+    // A pause of at least 500 ms before each of batches 2 to 5.
+    for (let i = 1; i < state.verifyAt.length; i += 1) expect(state.verifyAt[i] - state.verifyAt[i - 1]).toBeGreaterThanOrEqual(500);
+  });
+
+  it('--pause-ms never waits after the last batch', async () => {
+    // One batch, so the only pause there could be is the one after it. The pause is far longer than a
+    // busy machine needs to score one batch and exit, and the test does not wait for it.
+    const PAUSE_MS = 20_000;
+    const out = join(dir, 'one.jsonl');
+    const r = await run(['--set', 'full', '--arm', 'parallel', '--sample', '20', '--seed', '7', '--out', out, '--pause-ms', String(PAUSE_MS)]);
+    const ended = Date.now();
+    expect(r.code).toBe(0);
+    expect(rows(out)).toHaveLength(20);
+    expect(state.verifyAt).toHaveLength(1);
+    expect(ended - state.verifyAt[0]).toBeLessThan(PAUSE_MS);
+  });
 
   it('refuses a batch size outside 1 to 25 and a negative pause, before anything is sent', async () => {
     for (const args of [['--batch-size', '0'], ['--batch-size', '26'], ['--batch-size', '2.5'], ['--pause-ms', '-1'], ['--pause-ms', '2147483648'], ['--pause-ms', '1.5']]) {
@@ -692,7 +716,7 @@ describe('accuracy-g0 runner: against the real API server with the measurement k
       const out = join(dir, 'real.jsonl');
       const r = await new Promise<RunResult>((resolvePromise) => {
         const child = spawn(process.execPath, [SCRIPT, '--api', realApi, '--retry-base-ms', '1', '--set', 'verify-subsample', '--out', out], {
-          env: { PATH: process.env.PATH ?? '', HOME: dir, FAULTLINE_MEASUREMENT_KEY: MEASUREMENT },
+          env: { PATH: pathWithoutPython(), HOME: dir, FAULTLINE_MEASUREMENT_KEY: MEASUREMENT },
         });
         let text = '';
         child.stdout.on('data', (d) => { text += d; });
@@ -726,7 +750,7 @@ describe('accuracy-g0 runner: grounding arms and a seeded subsample (GoPMO 1.18.
   it('a not-checkable answer is written as notCheckable, not retried, and its share is in the arm summary', async () => {
     state.notCheckableEvenOnParallel = true;
     const out = join(dir, 'nc.jsonl');
-    const r = await run(['--set', 'full', '--arm', 'parallel', '--sample', '20', '--seed', '7', '--out', out]);
+    const r = await run(['--set', 'full', '--arm', 'parallel', '--sample', '20', '--seed', '7', '--out', out], WITH_SCORER);
     expect(r.code).toBe(0);
     const written = rows(out);
     expect(written).toHaveLength(20);
@@ -744,7 +768,7 @@ describe('accuracy-g0 runner: grounding arms and a seeded subsample (GoPMO 1.18.
 
   it('--arm both --sample 20 --seed 7: the same 20 items on each arm, one file per arm, the arm sent to the route', async () => {
     const out = join(dir, 'arms.jsonl');
-    const r = await run(['--set', 'full', '--arm', 'both', '--sample', '20', '--seed', '7', '--out', out]);
+    const r = await run(['--set', 'full', '--arm', 'both', '--sample', '20', '--seed', '7', '--out', out], WITH_SCORER);
     expect(r.code).toBe(0);
     const google = rows(join(dir, 'arms.google.jsonl'));
     const parallel = rows(join(dir, 'arms.parallel.jsonl'));

@@ -124,7 +124,7 @@ describe('Search Suggestions on grounded verdicts', () => {
       expect(bytes.length).toBeGreaterThan(0);
       expect(bytes).not.toContain('quillbeacon5521');
     });
-  }, 30_000);
+  });
 
   it('POST /scan: every grounded verification carries them unaltered', async () => {
     await withServer(async (server, apiKey) => {
@@ -146,5 +146,5 @@ describe('Search Suggestions on grounded verdicts', () => {
       expect(bytes.length).toBeGreaterThan(0);
       expect(bytes).not.toContain('quillbeacon5521');
     });
-  }, 30_000);
+  });
 });

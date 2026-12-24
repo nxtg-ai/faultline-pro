@@ -138,7 +138,7 @@ describe('evidenceCoverage on the hosted API', () => {
     } finally {
       await server.close();
     }
-  }, 30_000);
+  });
 
   it('the leg off: no evidenceCoverage on /scan or the complete event', async () => {
     delete process.env.FAULTLINE_PASSAGE_LEG;
@@ -160,5 +160,5 @@ describe('evidenceCoverage on the hosted API', () => {
     } finally {
       await server.close();
     }
-  }, 30_000);
+  });
 });

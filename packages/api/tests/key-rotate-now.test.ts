@@ -48,8 +48,6 @@ async function restart(): Promise<void> {
   await app.ready();
 }
 
-vi.setConfig({ testTimeout: 30_000 });
-
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => undefined); });
 afterAll(() => { vi.restoreAllMocks(); });
 

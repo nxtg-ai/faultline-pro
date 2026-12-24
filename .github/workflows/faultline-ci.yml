@@ -16,19 +16,9 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      # Example 1: Red-team template scan (no API key needed)
-      # continue-on-error: these are demo scans on sample text — findings are expected
-      - name: Red-team scan (injection + bias)
-        continue-on-error: true
-        uses: ./.github/actions/faultline-scan
-        with:
-          templates: 'injection,bias'
-          provider: 'mock'
-          threshold: 'high'
-          output-format: 'sarif'
-
-      # Example 2: Scan a specific file
-      - name: Scan sample text
+      # The rules engine (personal data, bias, toxicity) on a sample text. The 'mock' provider checks no
+      # claim, so nothing here says anything about facts; findings are expected and do not fail the job.
+      - name: Rules on the sample text
         if: hashFiles('examples/sample.txt') != ''
         continue-on-error: true
         uses: ./.github/actions/faultline-scan
@@ -37,14 +27,3 @@ jobs:
           provider: 'mock'
           threshold: 'critical'
           rules: 'pii,bias,toxicity'
-
-      # Example 3: Scan a directory
-      - name: Scan examples directory
-        if: hashFiles('examples/') != ''
-        continue-on-error: true
-        uses: ./.github/actions/faultline-scan
-        with:
-          dir: 'examples'
-          provider: 'mock'
-          threshold: 'critical'
-          output-format: 'json'

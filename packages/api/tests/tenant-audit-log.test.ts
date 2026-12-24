@@ -14,6 +14,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import '../src/server.js'; // loaded here, so no test pays for it inside its time limit
 import { getAuditLogger, resetAuditLogger } from '../src/store/audit.js';
 import { getTenantStore, resetTenantStore } from '../src/store/tenants.js';
 import { getKeyStore, resetKeyStore } from '../src/store/keys.js';

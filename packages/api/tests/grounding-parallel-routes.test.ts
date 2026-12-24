@@ -235,7 +235,7 @@ describe('FAULTLINE_GROUNDING=parallel: Parallel then Gemini, no googleSearch, o
       expect(judgePrompts).toHaveLength(2);
       expect(judgePrompts[0]).toContain('Excerpt: Completed in March 1889.');
     });
-  }, 30_000);
+  });
 
   it('sends the v1 request: objective, keyword search_queries, advanced mode, the ceiling, the key in x-api-key', async () => {
     await withServer(async (server, key) => {
@@ -250,7 +250,7 @@ describe('FAULTLINE_GROUNDING=parallel: Parallel then Gemini, no googleSearch, o
       expect(body.advanced_settings).toEqual({ max_results: 8, excerpt_settings: { max_chars_per_result: 1500 } });
       expect(parallelHeaders[0]['x-api-key']).toBe('test-parallel');
     });
-  }, 30_000);
+  });
 
   it('server-key POST /scan (faultline-web) also runs Parallel: zero googleSearch calls', async () => {
     await withServer(async (server) => {
@@ -263,7 +263,7 @@ describe('FAULTLINE_GROUNDING=parallel: Parallel then Gemini, no googleSearch, o
       expect(googleSearchCalls()).toBe(0);
       expect(parallelBodies).toHaveLength(2);
     });
-  }, 30_000);
+  });
 
   it('GET /scan/stream: every claim_verified verdict is Parallel-grounded, zero googleSearch calls', async () => {
     await withServer(async (server, key) => {
@@ -280,7 +280,7 @@ describe('FAULTLINE_GROUNDING=parallel: Parallel then Gemini, no googleSearch, o
       expect(googleSearchCalls()).toBe(0);
       expect(parallelBodies.length).toBe(verdicts.length);
     });
-  }, 30_000);
+  });
 
   it('POST /scan/deep and POST /scan/batch: zero googleSearch calls', async () => {
     await withServer(async (server, key) => {
@@ -292,7 +292,7 @@ describe('FAULTLINE_GROUNDING=parallel: Parallel then Gemini, no googleSearch, o
       expect(parallelBodies.length).toBeGreaterThan(0);
       expect(googleSearchCalls()).toBe(0);
     });
-  }, 30_000);
+  });
 
   it('a full-scan job (POST /scan/full) verifies on Parallel: zero googleSearch calls, the verify row priced with the searches', async () => {
     await withServer(async (server, key) => {
@@ -319,7 +319,7 @@ describe('FAULTLINE_GROUNDING=parallel: Parallel then Gemini, no googleSearch, o
       expect(rows.length).toBeGreaterThan(0);
       expect(rows.at(-1)!.provider).toContain('parallel-search');
     });
-  }, 30_000);
+  });
 
   it('the hosted /mcp route follows the customer path: Parallel searches, zero googleSearch calls', async () => {
     await withServer(async (server, key) => {
@@ -341,7 +341,7 @@ describe('FAULTLINE_GROUNDING=parallel: Parallel then Gemini, no googleSearch, o
       expect(googleSearchCalls()).toBe(0);
       expect(parallelBodies).toHaveLength(2);
     });
-  }, 30_000);
+  });
 
   it.each([[500, 'provider_error'], [429, 'rate_limited'], [503, 'provider_unavailable']] as const)(
     'a Parallel %s is a not-checked claim (%s), never a Google search',
@@ -379,7 +379,7 @@ describe('FAULTLINE_GROUNDING=parallel: Parallel then Gemini, no googleSearch, o
       expect(parallelBodies).toHaveLength(0);
       expect(googleSearchCalls()).toBe(0);
     });
-  }, 30_000);
+  });
 
   it('ledgers: one spend row priced with the Parallel searches plus the Gemini tokens; no grounded-prompt row', async () => {
     await withServer(async (server, key) => {
@@ -401,7 +401,7 @@ describe('FAULTLINE_GROUNDING=parallel: Parallel then Gemini, no googleSearch, o
       expect(usage.statusCode).toBe(200);
       expect(usage.json().groundingAllowance.groundedPrompts).toBe(0);
     });
-  }, 30_000);
+  });
 
   it('FAULTLINE_PARALLEL_MODE=fast is sent and priced at $0.001 per search', async () => {
     process.env.FAULTLINE_PARALLEL_MODE = 'fast';
@@ -414,7 +414,7 @@ describe('FAULTLINE_GROUNDING=parallel: Parallel then Gemini, no googleSearch, o
       const geminiTokens = (150 * 0.30 + 40 * 2.50 + 60 * 0.30 + 10 * 2.50 + 2 * (80 * 0.30 + 20 * 2.50)) / 1_000_000;
       expect(rows[0].costUsd).toBeCloseTo(2 * 0.001 + geminiTokens, 10);
     });
-  }, 30_000);
+  });
 
   it('a Parallel-plus-Gemini verdict stays out of the scan cache and the claim index (no rule loosened)', async () => {
     await withServer(async (server, key) => {
@@ -427,7 +427,7 @@ describe('FAULTLINE_GROUNDING=parallel: Parallel then Gemini, no googleSearch, o
       expect(second.headers['x-cache']).toBe('MISS');
       expect(parallelBodies).toHaveLength(4);
     });
-  }, 30_000);
+  });
 
   it('POST /admin/verify-claims follows the server mode, and a body grounding picks the arm', async () => {
     await withServer(async (server) => {
@@ -450,7 +450,7 @@ describe('FAULTLINE_GROUNDING=parallel: Parallel then Gemini, no googleSearch, o
       expect(googleSearchCalls()).toBe(1);
       expect(parallelBodies).toHaveLength(1);
     });
-  }, 30_000);
+  });
 });
 
 describe('FAULTLINE_GROUNDING unset: Google grounding everywhere, as before', () => {
@@ -472,7 +472,7 @@ describe('FAULTLINE_GROUNDING unset: Google grounding everywhere, as before', ()
       expect(fetchStub).not.toHaveBeenCalledWith(PARALLEL_URL, expect.anything());
       expect(groundedLedgerRows()).toBe(2);
     });
-  }, 30_000);
+  });
 
   it('POST /admin/verify-claims with grounding parallel runs the Parallel arm on the same claims', async () => {
     await withServer(async (server) => {
@@ -489,7 +489,7 @@ describe('FAULTLINE_GROUNDING unset: Google grounding everywhere, as before', ()
       expect(parallelBodies[0].mode).toBe('fast');
       expect(googleSearchCalls()).toBe(0);
     });
-  }, 30_000);
+  });
   // Validates: GoPMO 1.18.11.7.127 (judge model A/B prereg sections 2 and 4).
   it('POST /admin/verify-claims names the judge model, and a local retrieval cache lets a later arm make no Parallel call', async () => {
     const cacheDir = join(dir, 'retrieval-cache');
@@ -512,7 +512,7 @@ describe('FAULTLINE_GROUNDING unset: Google grounding everywhere, as before', ()
       expect(second.json().results[0].usage.groundingCalls).toBe(0);
       expect(googleSearchCalls()).toBe(0);
     });
-  }, 30_000);
+  });
 
   it('the retrieval cache is ignored in production: every request searches', async () => {
     process.env.FAULTLINE_RETRIEVAL_CACHE_DIR = join(dir, 'prod-cache');
@@ -530,7 +530,7 @@ describe('FAULTLINE_GROUNDING unset: Google grounding everywhere, as before', ()
     } finally {
       process.env.NODE_ENV = savedNodeEnv;
     }
-  }, 30_000);
+  });
 });
 
 describe('fly-ops.yml: the Parallel key and the grounding switch', () => {

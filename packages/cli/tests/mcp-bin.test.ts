@@ -28,6 +28,9 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 
+// The limits of 30 and 60 seconds below are for tests that start the real bin, npm or a whole API as
+// a program of their own, which on a busy machine can take longer than the default 5 seconds.
+
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PKG_DIR = join(__dirname, '..');
 const BIN = join(PKG_DIR, 'bin', 'faultline-mcp.js');

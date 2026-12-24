@@ -26,6 +26,12 @@ function agoMs(ms: number): string {
 
 const DAY_MS = 24 * 3_600_000;
 
+/** The record is written after check() returns. Wait for it, then long enough for one too many to show. */
+async function recorded(n = 1): Promise<void> {
+  await vi.waitFor(() => expect(getNotificationStore().getHistory().length).toBeGreaterThanOrEqual(n), { timeout: 4_000 });
+  await new Promise(r => setTimeout(r, 10));
+}
+
 // ── Unit tests (spy on dispatch) ─────────────────────────────────────────────
 
 describe('KeyExpiryNotifier — unit', () => {
@@ -145,7 +151,7 @@ describe('key.expiring_soon — NotificationStore integration', () => {
     const entry = getKeyStore().create('Key', ['scan'], inMs(2 * DAY_MS));
     getNotificationStore().setPrefs(entry.id, ['key.expiring_soon'], null, null);
     notifier.check();
-    await new Promise(r => setTimeout(r, 10));
+    await recorded();
     const records = getNotificationStore().getHistory();
     expect(records).toHaveLength(1);
     expect(records[0].eventType).toBe('key.expiring_soon');
@@ -155,7 +161,7 @@ describe('key.expiring_soon — NotificationStore integration', () => {
     const entry = getKeyStore().create('Key', ['scan'], inMs(5 * DAY_MS));
     getNotificationStore().setPrefs(entry.id, ['key.expiring_soon'], null, null);
     notifier.check();
-    await new Promise(r => setTimeout(r, 10));
+    await recorded();
     const record = getNotificationStore().getHistory()[0];
     expect(Number.isInteger(record.payload.hoursRemaining)).toBe(true);
     expect(record.payload.hoursRemaining as number).toBeGreaterThan(0);
@@ -165,7 +171,7 @@ describe('key.expiring_soon — NotificationStore integration', () => {
     const entry = getKeyStore().create('Key', ['scan'], inMs(5 * DAY_MS));
     getNotificationStore().setPrefs(entry.id, ['key.expiring_soon'], null, null);
     getKeyExpiryNotifier().check();
-    await new Promise(r => setTimeout(r, 10));
+    await recorded();
     getKeyExpiryNotifier().check();
     await new Promise(r => setTimeout(r, 10));
     expect(getNotificationStore().getHistory()).toHaveLength(1);
@@ -175,7 +181,7 @@ describe('key.expiring_soon — NotificationStore integration', () => {
     const entry = getKeyStore().create('Almost-gone Key', ['scan'], inMs(20 * 3_600_000));
     getNotificationStore().setPrefs(entry.id, ['key.expiring_soon'], null, null);
     notifier.check();
-    await new Promise(r => setTimeout(r, 10));
+    await recorded(2);
     const thresholds = getNotificationStore().getHistory().map(h => h.payload.threshold as string);
     expect(thresholds).toContain('7d');
     expect(thresholds).toContain('1d');

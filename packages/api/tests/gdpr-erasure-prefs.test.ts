@@ -16,7 +16,7 @@
  *   - Empty tenant (no keys) returns 0 notificationPrefs
  *   - deletePrefsForKeys() unit behaviour
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import { buildServer } from '../src/server.js';
 import { resetTenantStore, getTenantStore } from '../src/store/tenants.js';
 import { resetKeyStore, getKeyStore } from '../src/store/keys.js';
@@ -30,6 +30,10 @@ import type { FastifyInstance } from 'fastify';
 function adminHeaders() {
   return { 'x-api-key': 'admin-test-key' };
 }
+
+// Nothing here is about another host's answer, and a slow network would fail the test.
+beforeAll(() => { vi.stubGlobal('fetch', async () => { throw new TypeError('no network in this test'); }); });
+afterAll(() => { vi.unstubAllGlobals(); });
 
 describe('GDPR erasure — notification prefs completeness (EP1–EP15)', () => {
   let server: FastifyInstance;

@@ -263,7 +263,7 @@ beforeAll(async () => {
     if (saved === undefined) delete process.env.FAULTLINE_GRAPHQL;
     else process.env.FAULTLINE_GRAPHQL = saved;
   }
-}, 60_000);
+});
 
 afterAll(() => {
   scanRoutes = [];
@@ -361,7 +361,7 @@ describe('monthly-cap coverage of every route that can run a scan', () => {
       .filter((key) => !fromFiles.has(key))
       .filter((key) => !SERVER_LEVEL.some(([pattern]) => pattern.test(key)));
     expect(unnamed).toEqual([]);
-  }, 60_000);
+  });
 });
 
 describe('the coverage rule itself', () => {

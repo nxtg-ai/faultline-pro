@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
 import { buildServer } from '../src/server.js';
 import {
   getRuleStore,
@@ -167,12 +167,21 @@ describe('RuleStore.applyAll', () => {
   });
 });
 
+// One server for the file. What a test changes is in the rule store and the key, and setup() resets both.
+let server: FastifyInstance;
+
+beforeAll(async () => {
+  server = buildServer();
+  await server.ready();
+});
+
+afterAll(async () => { await server.close(); });
+
 // ── HTTP: POST /rules ─────────────────────────────────────────────────────────
 
 describe('POST /rules', () => {
-  let server: FastifyInstance;
-  beforeEach(() => { setup(); server = buildServer(); });
-  afterEach(async () => { await server.close(); delete process.env.FAULTLINE_API_KEY; });
+  beforeEach(setup);
+  afterEach(() => { delete process.env.FAULTLINE_API_KEY; });
 
   it('returns 403/401 without auth', async () => {
     const res = await server.inject({
@@ -208,9 +217,8 @@ describe('POST /rules', () => {
 // ── HTTP: GET /rules ──────────────────────────────────────────────────────────
 
 describe('GET /rules', () => {
-  let server: FastifyInstance;
-  beforeEach(() => { setup(); server = buildServer(); });
-  afterEach(async () => { await server.close(); delete process.env.FAULTLINE_API_KEY; });
+  beforeEach(setup);
+  afterEach(() => { delete process.env.FAULTLINE_API_KEY; });
 
   it('returns empty list initially', async () => {
     const res = await server.inject({
@@ -237,9 +245,8 @@ describe('GET /rules', () => {
 // ── HTTP: PATCH /rules/:id ────────────────────────────────────────────────────
 
 describe('PATCH /rules/:id', () => {
-  let server: FastifyInstance;
-  beforeEach(() => { setup(); server = buildServer(); });
-  afterEach(async () => { await server.close(); delete process.env.FAULTLINE_API_KEY; });
+  beforeEach(setup);
+  afterEach(() => { delete process.env.FAULTLINE_API_KEY; });
 
   it('returns 404 for unknown id', async () => {
     const res = await server.inject({
@@ -265,9 +272,8 @@ describe('PATCH /rules/:id', () => {
 // ── HTTP: DELETE /rules/:id ───────────────────────────────────────────────────
 
 describe('DELETE /rules/:id', () => {
-  let server: FastifyInstance;
-  beforeEach(() => { setup(); server = buildServer(); });
-  afterEach(async () => { await server.close(); delete process.env.FAULTLINE_API_KEY; });
+  beforeEach(setup);
+  afterEach(() => { delete process.env.FAULTLINE_API_KEY; });
 
   it('returns 404 for unknown id', async () => {
     const res = await server.inject({
@@ -291,9 +297,8 @@ describe('DELETE /rules/:id', () => {
 // ── HTTP: POST /rules/:id/test ────────────────────────────────────────────────
 
 describe('POST /rules/:id/test', () => {
-  let server: FastifyInstance;
-  beforeEach(() => { setup(); server = buildServer(); });
-  afterEach(async () => { await server.close(); delete process.env.FAULTLINE_API_KEY; });
+  beforeEach(setup);
+  afterEach(() => { delete process.env.FAULTLINE_API_KEY; });
 
   it('returns 404 for unknown rule id', async () => {
     const res = await server.inject({
@@ -328,9 +333,8 @@ describe('POST /rules/:id/test', () => {
 // ── HTTP: POST /rules/apply ───────────────────────────────────────────────────
 
 describe('POST /rules/apply', () => {
-  let server: FastifyInstance;
-  beforeEach(() => { setup(); server = buildServer(); });
-  afterEach(async () => { await server.close(); delete process.env.FAULTLINE_API_KEY; });
+  beforeEach(setup);
+  afterEach(() => { delete process.env.FAULTLINE_API_KEY; });
 
   it('returns summary and violations for all enabled rules', async () => {
     getRuleStore().create({
@@ -353,9 +357,8 @@ describe('POST /rules/apply', () => {
 // ── HTTP: GET /rules/examples ─────────────────────────────────────────────────
 
 describe('GET /rules/examples', () => {
-  let server: FastifyInstance;
-  beforeEach(() => { setup(); server = buildServer(); });
-  afterEach(async () => { await server.close(); delete process.env.FAULTLINE_API_KEY; });
+  beforeEach(setup);
+  afterEach(() => { delete process.env.FAULTLINE_API_KEY; });
 
   it('returns 200 without auth', async () => {
     const res = await server.inject({ method: 'GET', url: '/rules/examples' });

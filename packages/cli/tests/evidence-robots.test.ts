@@ -240,7 +240,7 @@ describe('Fable seat findings (2026-10-14), pinned', () => {
     const never: EvidenceFetch = (u, init) => new Promise((_r, reject) => {
       init.signal?.addEventListener('abort', () => reject(new DOMException('timeout', 'TimeoutError')));
     });
-    const first = fetchSourceEvidence({ title: 'a', uri: 'https://slow.example/a' }, CLAIM_TEXT, { fetch: never, timeoutMs: 3000 });
+    const first = fetchSourceEvidence({ title: 'a', uri: 'https://slow.example/a' }, CLAIM_TEXT, { fetch: never, timeoutMs: 2000 });
     const t0 = performance.now();
     const second = await fetchSourceEvidence({ title: 'b', uri: 'https://slow.example/b' }, CLAIM_TEXT, { fetch: never, timeoutMs: 60 });
     expect(second.status).toBe('fetch_failed');

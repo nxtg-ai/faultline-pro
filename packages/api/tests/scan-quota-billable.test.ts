@@ -138,7 +138,7 @@ describe.each(['/scan', '/scan?x=1', '/scan/stream'])('POST %s monthly scan quot
     expect(verdicts.length).toBeGreaterThan(0);
     expect(verdicts.every((v) => v.apiError === true)).toBe(true);
     expect(getUsageMeter().getMonthlyCount(id)).toBe(0);
-  }, 30_000);
+  });
 
   it('the search answered but the judge failed: an API error, counted 0', async () => {
     sdk.mode = 'judge-error' satisfies Mode;
@@ -158,7 +158,7 @@ describe.each(['/scan', '/scan?x=1', '/scan/stream'])('POST %s monthly scan quot
     expect(verdicts.length).toBeGreaterThan(0);
     expect(verdicts.every((v) => v.status === 'unverified' && v.apiError !== true)).toBe(true);
     expect(getUsageMeter().getMonthlyCount(id)).toBe(0);
-  }, 30_000);
+  });
 
   it('the model said supported but the search returned no source: 200, counted 0', async () => {
     sdk.mode = 'no-sources' satisfies Mode;
@@ -169,7 +169,7 @@ describe.each(['/scan', '/scan?x=1', '/scan/stream'])('POST %s monthly scan quot
     // The sourceless supported verdict is reported as unverified, so the scan quota does not count it.
     expect(verdicts.every((v) => v.status === 'unverified' && v.noSourceAbstain === true && Array.isArray(v.sources) && v.sources.length === 0)).toBe(true);
     expect(getUsageMeter().getMonthlyCount(id)).toBe(0);
-  }, 30_000);
+  });
 
   it('a sourced supported verdict: counted 1, and at the cap the next request is 402', async () => {
     process.env.FAULTLINE_USAGE_CAP = 'on';
@@ -187,7 +187,7 @@ describe.each(['/scan', '/scan?x=1', '/scan/stream'])('POST %s monthly scan quot
     expect(second.status).toBe(402);
     expect(sdk.calls).toBe(callsBefore);
     expect(getUsageMeter().getMonthlyCount(id)).toBe(1);
-  }, 30_000);
+  });
 
   it('scans with nothing billable never reach the cap', async () => {
     process.env.FAULTLINE_USAGE_CAP = 'on';
@@ -197,7 +197,7 @@ describe.each(['/scan', '/scan?x=1', '/scan/stream'])('POST %s monthly scan quot
     expect((await runScan(url, key)).status).toBe(200);
     expect((await runScan(url, key)).status).toBe(200);
     expect(getUsageMeter().getMonthlyCount(id)).toBe(0);
-  }, 30_000);
+  });
 });
 
 function multipart(boundary: string, buffer: Buffer, mimetype: string): Buffer {
@@ -232,7 +232,7 @@ describe('POST /scan/upload monthly scan quota', () => {
     expect(extractTextFromBuffer).not.toHaveBeenCalled();
     expect(sdk.calls).toBe(0);
     expect(getUsageMeter().getMonthlyCount(id)).toBe(1);
-  }, 30_000);
+  });
 
   it('below the cap, an upload with a sourced verdict counts 1 and one with only API errors counts 0', async () => {
     vi.mocked(extractTextFromBuffer).mockResolvedValueOnce(CLAIM_TEXT).mockResolvedValueOnce(CLAIM_TEXT);
@@ -246,7 +246,7 @@ describe('POST /scan/upload monthly scan quota', () => {
     expect((await upload(key)).statusCode).toBe(200);
     expect(getUsageMeter().getMonthlyCount(id)).toBe(1);
     expect(sdk.calls).toBeGreaterThan(0);
-  }, 30_000);
+  });
 });
 
 async function batch(key: string, texts: string[]): Promise<{ statusCode: number; json: Record<string, any> }> {
@@ -277,7 +277,7 @@ describe('POST /scan/batch monthly scan quota', () => {
     expect(res.json).toEqual(single.json());
     expect(sdk.calls).toBe(0);
     expect(getUsageMeter().getMonthlyCount(id)).toBe(1);
-  }, 30_000);
+  });
 
   it('a batch larger than what is left is refused whole, never part-served', async () => {
     process.env.FAULTLINE_USAGE_CAP = 'on';
@@ -290,7 +290,7 @@ describe('POST /scan/batch monthly scan quota', () => {
     expect(res.json).toMatchObject({ limit: 2, used: 1, remaining: 1 });
     expect(sdk.calls).toBe(0);
     expect(getUsageMeter().getMonthlyCount(id)).toBe(1);
-  }, 30_000);
+  });
 
   it('a batch that fits is served, and each text with a sourced verdict counts one scan', async () => {
     process.env.FAULTLINE_USAGE_CAP = 'on';
@@ -302,7 +302,7 @@ describe('POST /scan/batch monthly scan quota', () => {
     expect(res.statusCode).toBe(200);
     expect(res.json.succeeded).toBe(2);
     expect(getUsageMeter().getMonthlyCount(id)).toBe(3);
-  }, 30_000);
+  });
 });
 
 async function deep(key: string): Promise<{ statusCode: number; cache?: string; verdicts: Verdict[] }> {
@@ -323,7 +323,7 @@ describe('POST /scan/deep monthly scan quota', () => {
     expect(res.cache).toBe('MISS');
     expect(res.verdicts.some((v) => v.status === 'supported' && (v.sources?.length ?? 0) > 0)).toBe(true);
     expect(getUsageMeter().getMonthlyCount(id)).toBe(1);
-  }, 30_000);
+  });
 
   it('a deep scan with only API errors counts 0', async () => {
     sdk.mode = 'error' satisfies Mode;
@@ -333,7 +333,7 @@ describe('POST /scan/deep monthly scan quota', () => {
     expect(res.verdicts.length).toBeGreaterThan(0);
     expect(res.verdicts.every((v) => v.apiError === true)).toBe(true);
     expect(getUsageMeter().getMonthlyCount(id)).toBe(0);
-  }, 30_000);
+  });
 
   it('a key at its cap gets 402 before any provider call', async () => {
     process.env.FAULTLINE_USAGE_CAP = 'on';
@@ -344,7 +344,7 @@ describe('POST /scan/deep monthly scan quota', () => {
     expect(res.statusCode).toBe(402);
     expect(sdk.calls).toBe(0);
     expect(getUsageMeter().getMonthlyCount(id)).toBe(1);
-  }, 30_000);
+  });
 });
 
 /**
@@ -384,7 +384,7 @@ describe.each(SYNC_ROUTES)('POST $url monthly scan quota', ({ url, payload, serv
     expect(second.json()).toMatchObject({ error: 'Monthly scan quota exceeded.', limit: 1, used: 1, remaining: 0 });
     expect(sdk.calls).toBe(callsBefore);
     expect(getUsageMeter().getMonthlyCount(id)).toBe(1);
-  }, 30_000);
+  });
 
   it('a result with only API errors is served and counted 0', async () => {
     sdk.mode = 'error' satisfies Mode;
@@ -393,7 +393,7 @@ describe.each(SYNC_ROUTES)('POST $url monthly scan quota', ({ url, payload, serv
     expect(served).toContain(res.statusCode);
     expect(sdk.calls).toBeGreaterThan(0);
     expect(getUsageMeter().getMonthlyCount(id)).toBe(0);
-  }, 30_000);
+  });
 
   it('a scan that fails is not counted', async () => {
     delete process.env.GEMINI_API_KEY;
@@ -402,5 +402,5 @@ describe.each(SYNC_ROUTES)('POST $url monthly scan quota', ({ url, payload, serv
     expect(served).not.toContain(res.statusCode);
     expect(res.statusCode).toBeGreaterThanOrEqual(400);
     expect(getUsageMeter().getMonthlyCount(id)).toBe(0);
-  }, 30_000);
+  });
 });

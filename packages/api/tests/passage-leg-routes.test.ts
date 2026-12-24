@@ -132,13 +132,13 @@ describe('passage leg', () => {
     expect(openaiBodies).toHaveLength(1);
     expect(openaiBodies[0].model).toBe('gpt-4o-mini');
     expect(openaiBodies[0].tools).toEqual([{ type: 'web_search' }]);
-  }, 30_000);
+  });
 
   it('off by default: OpenAI is never called and no independentEvidence appears', async () => {
     const body = await postScan();
     expect(body.verifications.c1.independentEvidence).toBeUndefined();
     expect(openaiBodies).toHaveLength(0);
-  }, 30_000);
+  });
 
   it('on without an OpenAI key: stays off', async () => {
     process.env.FAULTLINE_PASSAGE_LEG = 'on';
@@ -146,7 +146,7 @@ describe('passage leg', () => {
     const body = await postScan();
     expect(body.verifications.c1.independentEvidence).toBeUndefined();
     expect(openaiBodies).toHaveLength(0);
-  }, 30_000);
+  });
 });
 
 describe('passage leg guards (Fable review findings)', () => {
@@ -170,7 +170,7 @@ describe('passage leg guards (Fable review findings)', () => {
     const body = await postAs('gemini');
     expect(body.verifications.c1.independentEvidence).toBeUndefined();
     expect(openaiBodies).toHaveLength(0);
-  }, 30_000);
+  });
 
   it('a model not measured under the cap leaves the leg off (L2)', async () => {
     process.env.FAULTLINE_PASSAGE_LEG = 'on';
@@ -178,14 +178,14 @@ describe('passage leg guards (Fable review findings)', () => {
     const body = await postAs('gemini');
     expect(body.verifications.c1.independentEvidence).toBeUndefined();
     expect(openaiBodies).toHaveLength(0);
-  }, 30_000);
+  });
 
   it('a verdict that is not Gemini-grounded gets no search, so a mock scan spends nothing (L3)', async () => {
     process.env.FAULTLINE_PASSAGE_LEG = 'on';
     const body = await postAs('mock');
     for (const v of Object.values(body.verifications as Record<string, any>)) expect(v.independentEvidence).toBeUndefined();
     expect(openaiBodies).toHaveLength(0);
-  }, 30_000);
+  });
 
   it('item 5 seat: a non-Gemini verdict citing only Google grounding Links still gets the leg, so it never ships with no evidence', () => {
     process.env.FAULTLINE_PASSAGE_LEG = 'on';
@@ -202,7 +202,7 @@ describe('passage leg guards (Fable review findings)', () => {
     const call = (globalThis.fetch as unknown as ReturnType<typeof vi.fn>).mock.calls.find((c) => String(c[0]).startsWith('https://api.openai.com/'));
     expect(call).toBeDefined();
     expect((call![1] as RequestInit).signal).toBeInstanceOf(AbortSignal);
-  }, 30_000);
+  });
 });
 
 describe('price of the passage leg', () => {

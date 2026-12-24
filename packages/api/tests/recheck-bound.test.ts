@@ -473,5 +473,5 @@ describe('property: on one key, sequential scans never get more free re-checks t
         expect(control.recheckCalls).toBe(Math.min(asked, cap));
       },
     ), { numRuns: 25 });
-  }, 120_000);
+  });
 });

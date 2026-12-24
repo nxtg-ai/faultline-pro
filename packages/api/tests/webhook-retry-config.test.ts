@@ -16,6 +16,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import '../src/server.js'; // loaded here, so no test pays for it inside its time limit
 import {
   getWebhookStore,
   resetWebhookStore,
