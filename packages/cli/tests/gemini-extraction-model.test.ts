@@ -54,12 +54,12 @@ describe('the Gemini extraction model setting', () => {
     expect(service.GEMINI_EXTRACTION_MODEL).toBe('gemini-3.1-pro-preview');
   });
 
-  it('both unset: the 2.5-flash default for both', async () => {
+  it('both unset: the built-in default for both', async () => {
     delete process.env.FAULTLINE_GEMINI_MODEL;
     delete process.env.FAULTLINE_GEMINI_EXTRACTION_MODEL;
     const { service } = await load();
-    expect(service.GEMINI_MODEL).toBe('gemini-2.5-flash');
-    expect(service.GEMINI_EXTRACTION_MODEL).toBe('gemini-2.5-flash');
+    expect(service.GEMINI_MODEL).toBe('gemini-3.5-flash-lite');
+    expect(service.GEMINI_EXTRACTION_MODEL).toBe('gemini-3.5-flash-lite');
   });
 
   it('set: extraction calls and records the extraction model; the judge keeps FAULTLINE_GEMINI_MODEL', async () => {

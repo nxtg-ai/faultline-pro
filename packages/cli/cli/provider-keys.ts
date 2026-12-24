@@ -26,7 +26,7 @@ export function resolveApiKey(name: string): string {
   const key = process.env[envVar] || '';
   if (!key) {
     const hint = name === 'gemini'
-      ? `Get a free key at https://aistudio.google.com/apikey → export GEMINI_API_KEY=your-key`
+      ? `Get a key at https://aistudio.google.com/apikey (web search needs billing turned on) → export GEMINI_API_KEY=your-key`
       : `Set ${envVar} in your environment`;
     throw new Error(`No API key found for "${name}". ${hint}`);
   }

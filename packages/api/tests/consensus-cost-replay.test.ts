@@ -176,7 +176,7 @@ describe('consensus-cost replay (BLG-005 verify-gate)', () => {
     const geminiUrlLegs = recs.filter((r) => r.model === '?');
     expect(geminiUrlLegs.length).toBeGreaterThan(0);
     for (const r of geminiUrlLegs) {
-      expect(resolveLegModel(toLeg(r))).toBe('gemini-2.5-flash');
+      expect(resolveLegModel(toLeg(r))).toBe('gemini-3.5-flash-lite');
     }
   });
 });

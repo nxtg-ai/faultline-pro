@@ -24,11 +24,11 @@ The hosted API ships three governance records as code: a risk register export (`
 | Item | State | How checked |
 |---|---|---|
 | Release stage | **Alpha.** Limits and features may change; no SLA | `GET /health` reports `stage: alpha` |
-| CLI on npm | `@nxtg/faultline` 0.12.3 | `npm view @nxtg/faultline version` |
-| Hosted API | `https://faultline-api.fly.dev`, version 0.12.3 | `curl https://faultline-api.fly.dev/health` |
+| CLI on npm | `@nxtg/faultline` 0.12.4 | `npm view @nxtg/faultline version` |
+| Hosted API | `https://faultline-api.fly.dev`, version 0.12.4 | `curl https://faultline-api.fly.dev/health` |
 | Hosted MCP endpoint | `https://faultline-api.fly.dev/mcp` (streamable HTTP, header `X-API-Key`, tool `verify_claims`); listed in the official MCP Registry as `io.github.nxtg-ai/faultline`. A request without a key gets `401` | `server.json`; live `initialize` 2026-11-20 |
 | Web app | https://faultline.nxtg.ai (separate repo, `faultline-web`, on Vercel) | live pricing page read 2026-11-20 |
-| Plans | Free 5 scans/month (3 without an account). Personal $19/mo, 100 scans. Pro $49/mo, 500 scans, with an API key that includes 100 billed claims a month. Enterprise: custom, scan allowance set in the contract | https://faultline.nxtg.ai/pricing |
+| Plans | Free 5 scans/month (3 without an account). Personal $19/mo, 100 scans. Pro $49/mo, 500 scans. No plan includes an API key today. Enterprise: custom, scan allowance set in the contract | https://faultline.nxtg.ai/pricing |
 | API key | $10 a month with 100 billed claims included, then $0.10 per billed claim; a key stops at 1,000 billed claims a month. A claim is billed only when it gets a verdict backed by a source | https://faultline.nxtg.ai/pricing; live claim-cap check 2026-11-20 (402 `claim_cap_reached` at the cap) |
 | Judge and extraction models | Judge `gemini-3.1-pro-preview` (rate-limit fallback `gemini-4-carbon` from the fly-ops switch after the argon deprecation; `gemini-4-argon` before), extraction `gemini-3.5-flash-lite` | `GET /health` `models` |
 | Multi-model consensus | **Enterprise only.** The API returns `403 consensus_not_in_plan` to any caller below Enterprise, before the stream opens | `packages/api/src/plugins/consensus-entitlement.ts`; live Enterprise consensus scan 2026-11-20: OpenAI, Gemini and Claude voted |
@@ -81,7 +81,7 @@ The hosted API ships three governance records as code: a risk register export (`
 
 | Provider | Requires | Best For |
 |---|---|---|
-| Gemini | `GEMINI_API_KEY` | Live web grounding (free key available) |
+| Gemini | `GEMINI_API_KEY` | Live web search. Needs a key with billing turned on: Google's search is not part of the free tier (its price page, read 2026-12-24) |
 | Perplexity | `PERPLEXITY_API_KEY` | Real-time search-native verification |
 | OpenAI | `OPENAI_API_KEY` | Training-data verification, GPT ecosystem |
 | Claude | `ANTHROPIC_API_KEY` | Training-data verification, reasoning-heavy docs |
@@ -133,7 +133,9 @@ Switch providers with `--provider <name>`. No code changes required. With no pro
 
 ## Quick Start (CLI)
 
-**Step 1:** Get a free Gemini key (no credit card): [aistudio.google.com/apikey](https://aistudio.google.com/apikey)
+**Step 1:** Get a Gemini key: [aistudio.google.com/apikey](https://aistudio.google.com/apikey). Turn on billing for it: Google's web search is not part of the free tier, and without a search no claim gets a verdict.
+
+With a Gemini key alone, most claims read `unverified` in 0.12.4: the newer Gemini models often answer without searching, and Faultline gives no verdict without a source. The next release changes how it searches. Two ways give sources today: a hosted key (`FAULTLINE_API_KEY`), or `FAULTLINE_GROUNDING=parallel` with your own `PARALLEL_API_KEY` beside the Gemini key.
 
 **Step 2:**
 
@@ -290,7 +292,7 @@ Input: AI-generated text / PDF / image
 
 ```
 packages/
-├── cli/                  # @nxtg/faultline (npm 0.12.3): CLI + scan engine
+├── cli/                  # @nxtg/faultline (npm 0.12.4): CLI + scan engine
 │   ├── cli/              # Commands: scan, guard, report, watch, critique, graph, weakest, compare…
 │   ├── providers/        # Gemini, Claude, OpenAI, Perplexity, Mock adapters
 │   ├── compliance/       # EU AI Act risk categories

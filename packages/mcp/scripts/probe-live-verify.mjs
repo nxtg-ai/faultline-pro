@@ -58,7 +58,7 @@ if (!hosted && (!resolvedProvider || resolvedProvider === 'mock')) {
   fail(
     'no FAULTLINE_API_KEY and no real provider key in the environment. This probe requires ' +
       'live verification; mock returns synthetic results and cannot satisfy the DoD. ' +
-      'Set FAULTLINE_API_KEY for the hosted path, or GEMINI_API_KEY (free: ' +
+      'Set FAULTLINE_API_KEY for the hosted path, or GEMINI_API_KEY (billing turned on: ' +
       'https://aistudio.google.com/apikey) for the local path.',
   );
 }

@@ -7,6 +7,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [v0.12.4] — 2026-12-24
+
+A repair release: your own Gemini key works again. The `faultline-mcp` bin starts as before: `npx -y -p @nxtg/faultline faultline-mcp`, with `FAULTLINE_API_KEY` for the hosted API.
+
 ### Added
 
 - Admin `GET /usage` reports `customerKeys`: `"open"` when a customer (non-admin) key would be issued now, `"closed"` when not (`FAULTLINE_CUSTOMER_KEYS`). It runs the same issuance check as `POST /keys`, so for a well-formed request the two cannot disagree, and it mints and writes nothing. Other keys do not get the field. A caller that sells keys can refuse payment while issuance is closed.
@@ -22,6 +26,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- **Running on your own Gemini key works again** (GoPMO 1.18.11.35). 0.12.3 asked for `gemini-2.5-flash`, which Google no longer offers to newer keys (404), so nothing was checked. The built-in model is now `gemini-3.5-flash-lite`. If Google refuses that one as gone, `gemini-flash-lite-latest` is used and stderr says so; a model you name in `FAULTLINE_GEMINI_MODEL` is never replaced. The hosted API and the website name their models themselves and were not affected.
+  - **Cost to your key:** a text with 8 checked claims took 0.02 USD of tokens (2026-12-24, list prices, the same per token as `gemini-2.5-flash`). Google bills each web search on top: 0.014 USD after 5,000 free a month. On `gemini-3.1-pro-preview`, the judge of the hosted API, the same text took 0.12 USD plus searches.
+  - **Known limit:** the newer Gemini models often answer without searching. Faultline gives no verdict without a source, so such a claim reads `unverified`: all 8 in that run. Until the next release changes how it searches, use a hosted key (`FAULTLINE_API_KEY`), or `FAULTLINE_GROUNDING=parallel` with your own `PARALLEL_API_KEY`.
+- **A free Gemini key is not enough, and the README and help text no longer say it is.** Google's web search is not part of the free tier (its price page, read 2026-12-24). The README also no longer says that Pro includes an API key.
 - **Garbled references** (GoPMO 1.18.11.7.169). A cited work could be shown as "A work by Hartwell, J. and Osei, P. (2021IndexError: ) exists as cited.": the extraction model ran on inside the `year` field and left out the title and DOI after it, so the DOI was never looked up. Gemini is now asked for the reference as written before its fields, and must give the title or say that none is printed. On 60 extractions of three texts with references, junk in the year went from 36 to 0 and a lost DOI from 27 to 0; with the title required, 90 of 90 printed titles came back (2026-12-24, `gemini-3.5-flash-lite`). A "title" that is only the authors and the year ("Vaswani et al., 2017") is dropped, and authors that only repeat the title ("Magna Carta") are too, and a web address is never a title. A `year` is only ever a year, and a reference dated "n.d." or "in press" stays a reference. Some `output_truncated` and `invalid_output` extraction failures had the same cause.
 - **A reference with no title and no DOI is no longer called supported.** "A work by World Health Organization (2024) exists" is true whatever was cited, so support for it now reads `unverified` with `notCheckable: true` and an explanation that asks for the title or DOI: no risk, never billed. When the search finds nothing by those authors it still reads `referenceNotFound`.
 

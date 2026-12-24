@@ -56,7 +56,7 @@ describe('gemini SDK usage propagation (e2e through scan())', () => {
     expect(legs.every((l) => l.provider === 'gemini')).toBe(true);
     // the REAL SDK-reported usageMetadata (150/40), not a text-length estimate
     // input = prompt 150 + tool-use prompt 30; output = candidates 40 + thoughts 60 (both billed by Google)
-    expect(legs.some((l) => l.model === 'gemini-2.5-flash' && l.inputTokens === 180 && l.outputTokens === 100)).toBe(true);
+    expect(legs.some((l) => l.model === 'gemini-3.5-flash-lite' && l.inputTokens === 180 && l.outputTokens === 100)).toBe(true);
   });
 
   it('GUE-02: thinking and tool-use prompt tokens are counted on every gemini leg, never dropped', async () => {

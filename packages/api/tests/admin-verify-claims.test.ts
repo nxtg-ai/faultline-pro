@@ -97,7 +97,7 @@ type ClaimInput = { id: string; text: string };
 
 /** One mocked grounded Gemini call: 100 in, 20 out, one grounded prompt. */
 const GEMINI_LEG = {
-  provider: 'gemini', model: 'gemini-2.5-flash', callType: 'grounded-verify:gemini',
+  provider: 'gemini', model: 'gemini-3.5-flash-lite', callType: 'grounded-verify:gemini',
   inputTokens: 100, outputTokens: 20, isGrounding: true,
 };
 const GEMINI_USAGE = {
@@ -275,8 +275,8 @@ describe('POST /admin/verify-claims — verdicts, flags, and nothing grounded on
     const body = res.json();
     expect(body.provider).toBe('gemini');
     expect(body.results).toEqual([
-      { id: '10', status: 'contradicted', apiError: false, parseFallback: false, noSourceAbstain: false, notCheckable: false, apiErrorReason: null, model: 'gemini-2.5-flash', judgeModel: 'gemini-2.5-flash', judgeFallback: false, sourcesCount: 1, usage: GEMINI_USAGE },
-      { id: '11', status: 'supported', apiError: false, parseFallback: false, noSourceAbstain: false, notCheckable: false, apiErrorReason: null, model: 'gemini-2.5-flash', judgeModel: 'gemini-2.5-flash', judgeFallback: false, sourcesCount: 1, usage: GEMINI_USAGE },
+      { id: '10', status: 'contradicted', apiError: false, parseFallback: false, noSourceAbstain: false, notCheckable: false, apiErrorReason: null, model: 'gemini-3.5-flash-lite', judgeModel: 'gemini-3.5-flash-lite', judgeFallback: false, sourcesCount: 1, usage: GEMINI_USAGE },
+      { id: '11', status: 'supported', apiError: false, parseFallback: false, noSourceAbstain: false, notCheckable: false, apiErrorReason: null, model: 'gemini-3.5-flash-lite', judgeModel: 'gemini-3.5-flash-lite', judgeFallback: false, sourcesCount: 1, usage: GEMINI_USAGE },
     ]);
     expect(sdk.calls).toBe(2);
   });
@@ -418,7 +418,7 @@ describe('POST /admin/verify-claims — the ledgers a scan writes', () => {
     const rows = spendRows();
     expect(rows).toHaveLength(1);
     const leg = {
-      provider: 'gemini', model: 'gemini-2.5-flash', callType: 'grounded-verify:gemini',
+      provider: 'gemini', model: 'gemini-3.5-flash-lite', callType: 'grounded-verify:gemini',
       inputTokens: 100, outputTokens: 20, isGrounding: true,
     };
     const expected = buildManagedCostEvent([leg, leg, leg], {
@@ -426,7 +426,7 @@ describe('POST /admin/verify-claims — the ledgers a scan writes', () => {
       claims: { extracted: 3, verified: 3 },
     });
     expect(expected.costUsd).toBeGreaterThan(0);
-    expect(rows[0]).toMatchObject({ provider: 'gemini', modelId: 'gemini-2.5-flash', tier: 'enterprise' });
+    expect(rows[0]).toMatchObject({ provider: 'gemini', modelId: 'gemini-3.5-flash-lite', tier: 'enterprise' });
     expect(rows[0].costUsd as number).toBeCloseTo(expected.costUsd, 10);
   });
 
@@ -503,7 +503,7 @@ describe('POST /admin/verify-claims — the ledgers a scan writes', () => {
     process.env.FAULTLINE_PROVIDER_SPEND_CAP = 'on';
     recordProviderSpend({
       scanId: 'prior', ts: new Date().toISOString(), tier: 'pro', keyMode: 'managed',
-      provider: 'gemini', modelId: 'gemini-2.5-flash', inputTokens: 1, outputTokens: 1,
+      provider: 'gemini', modelId: 'gemini-3.5-flash-lite', inputTokens: 1, outputTokens: 1,
       groundingCalls: 0, costUsd: 1.5, latencyMs: 1,
     }, 'customer');
     const res = await server.inject({
@@ -524,7 +524,7 @@ describe('POST /admin/verify-claims — the ledgers a scan writes', () => {
     process.env.FAULTLINE_PROVIDER_SPEND_CAP = 'on';
     recordProviderSpend({
       scanId: 'prior', ts: new Date().toISOString(), tier: 'pro', keyMode: 'managed',
-      provider: 'gemini', modelId: 'gemini-2.5-flash', inputTokens: 1, outputTokens: 1,
+      provider: 'gemini', modelId: 'gemini-3.5-flash-lite', inputTokens: 1, outputTokens: 1,
       groundingCalls: 0, costUsd: 1.5, latencyMs: 1,
     }, 'customer');
     // No plan header: the caller cannot be told apart from free traffic.
