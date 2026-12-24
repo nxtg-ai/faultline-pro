@@ -117,7 +117,7 @@ describe('contextSearchTerms and contextJudgeBlock', () => {
   it('are empty for a claim with no context', () => {
     expect(contextSearchTerms(claim())).toBe('');
     expect(contextJudgeBlock(claim(), '    ')).toBe('');
-    expect(contextJudgeBlock(claim(), '    ', true)).toBe('');
+    expect(contextJudgeBlock(claim(), '    ')).toBe('');
     expect(contextJudgeBlock(claim({}), '    ')).toBe('');
   });
 
@@ -136,9 +136,16 @@ describe('contextSearchTerms and contextJudgeBlock', () => {
     expect(block).not.toContain('When you search');
   });
 
-  it('the search hint lists only the terms the claim text lacks, and is left out when it lacks none', () => {
-    expect(contextJudgeBlock(claim({ subject: 'the fastest adopters' }), '', true)).toContain('\nWhen you search, include: the fastest adopters');
-    expect(contextJudgeBlock(claim({ time: '2025' }), '', true)).not.toContain('When you search');
+  // The judge has no search tool, so its block says nothing of searching: the terms go into the search request
+  // (tests/search-first.test.ts), only those the claim text lacks, and none when it lacks none.
+  it('the search terms are only what the claim text lacks, empty when it lacks none, and never in the judge block as a search hint', () => {
+    expect(contextSearchTerms(claim({ subject: 'the fastest adopters' }))).toBe('the fastest adopters');
+    expect(contextSearchTerms(claim({ time: '2025' }))).toBe('');
+    for (const context of [{ subject: 'the fastest adopters' }, { time: '2025' }]) {
+      const block = contextJudgeBlock(claim(context), '');
+      expect(block).toContain('CONTEXT RULE');
+      expect(block).not.toMatch(/when you search/i);
+    }
   });
 });
 

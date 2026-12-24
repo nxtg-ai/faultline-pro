@@ -60,9 +60,13 @@ describe('request-identity.mjs', () => {
       expect(rows).toHaveLength(3);
       for (const r of rows) {
         expect(r.judgeSha).toMatch(/^[0-9a-f]{64}$/);
-        if (grounding === 'parallel') expect(r.searchSha).toMatch(/^[0-9a-f]{64}$/);
-        else expect(r.searchSha).toBeNull();
+        expect(r.searchSha).toMatch(/^[0-9a-f]{64}$/);
+        // The own-key search is asked a second time in other words when it brings no page.
+        if (grounding === 'google') expect(r.searchAgainSha).toMatch(/^[0-9a-f]{64}$/);
+        else expect('searchAgainSha' in r).toBe(false);
+        expect(new Set([r.searchSha, r.searchAgainSha, r.judgeSha]).size).toBe(3);
       }
+      expect(new Set(rows.map((r) => r.searchSha)).size).toBe(3);
       expect(new Set(rows.map((r) => r.judgeSha)).size).toBe(3);
       const log: string[] = [];
       expect(await ri.main(['compare', a, b], (l: string) => log.push(l))).toBe(0);
@@ -83,6 +87,25 @@ describe('request-identity.mjs', () => {
     expect(r.mismatches.map((m) => m.id)).toEqual(['0', '1', '2']);
     expect(r.mismatches.every((m) => m.why.includes('search request differs') && m.why.includes('judge request differs'))).toBe(true);
     expect(await ri.main(['compare', a, b], silent)).toBe(1);
+  });
+
+  it('google: context changes both searches and the judge, and a change to any one of the three is a mismatch', async () => {
+    const plain = path.join(dir, 'a-google.jsonl');
+    const ctx = path.join(dir, 'c-google.jsonl');
+    expect(await ri.main(['capture', '--claims', path.join(dir, 'g0-ctx.jsonl'), '--out', ctx, '--grounding', 'google'], silent)).toBe(0);
+    const why = 'search request differs, second search request differs, judge request differs';
+    expect(ri.compareFiles(plain, ctx)).toEqual({ matches: 0, mismatches: ['0', '1', '2'].map((id) => ({ id, why })) });
+
+    const rows = readRows(plain);
+    const other = readRows(ctx);
+    const one = path.join(dir, 'one-google.jsonl');
+    for (const [key, reason] of [['searchSha', 'search request differs'], ['searchAgainSha', 'second search request differs'], ['judgeSha', 'judge request differs']]) {
+      writeFileSync(one, jsonl([rows[0], { ...rows[1], [key]: other[1][key] }, rows[2]]));
+      expect(ri.compareFiles(plain, one)).toEqual({ matches: 2, mismatches: [{ id: '1', why: reason }] });
+    }
+    // A checkout whose google path is one call has no search hash: never equal to one that has.
+    writeFileSync(one, jsonl(rows.map(({ searchAgainSha: _again, ...r }) => ({ ...r, searchSha: null }))));
+    expect(ri.compareFiles(plain, one).matches).toBe(0);
   });
 
   it('one changed byte of one hash, a missing id, a missing hash, a repeated id and an empty pair all fail', async () => {

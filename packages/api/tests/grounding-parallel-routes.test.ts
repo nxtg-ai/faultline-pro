@@ -14,7 +14,7 @@
  * grounding. A Parallel failure is a not-checked claim, never a Google search.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { requestKind, searchThenJudge } from '../../cli/tests/gemini-search-judge.js';
+import { isContextCall, requestKind, searchThenJudge } from '../../cli/tests/gemini-search-judge.js';
 import { mkdtempSync, readFileSync, existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -44,6 +44,8 @@ vi.mock('@google/genai', () => ({
             candidates: [{ finishReason: 'STOP' }],
           };
         }
+        // Its own token counts, so a missing or doubled context call shows in the price.
+        if (isContextCall(params)) return { text: '[]', usageMetadata: { promptTokenCount: 60, candidatesTokenCount: 10 }, candidates: [{ finishReason: 'STOP' }] };
         return {
           text: JSON.stringify([
             { id: 'c1', text: 'The Eiffel Tower was completed in 1889.', type: 'fact', importance: 4 },
@@ -386,9 +388,9 @@ describe('FAULTLINE_GROUNDING=parallel: Parallel then Gemini, no googleSearch, o
       expect(rows.length).toBeGreaterThan(0);
       expect(rows).toHaveLength(1);
       const row = rows[0];
-      // Extraction 150 in / 40 out, two judges 80 in / 20 out, gemini-3.5-flash-lite $0.30/$2.50 per 1M;
+      // Extraction 150 in / 40 out, the context call 60 in / 10 out, two judges 80 in / 20 out, gemini-3.5-flash-lite $0.30/$2.50 per 1M;
       // two Parallel searches at $0.005 (advanced). No grounding surcharge on any Gemini call.
-      const geminiTokens = (150 * 0.30 + 40 * 2.50 + 2 * (80 * 0.30 + 20 * 2.50)) / 1_000_000;
+      const geminiTokens = (150 * 0.30 + 40 * 2.50 + 60 * 0.30 + 10 * 2.50 + 2 * (80 * 0.30 + 20 * 2.50)) / 1_000_000;
       expect(row.costUsd).toBeCloseTo(2 * 0.005 + geminiTokens, 10);
       expect(row.provider).toBe('gemini+parallel-search');
       expect(row.modelId).toBe('parallel-search-advanced');
@@ -409,7 +411,7 @@ describe('FAULTLINE_GROUNDING=parallel: Parallel then Gemini, no googleSearch, o
       expect(parallelBodies.every((b) => b.mode === 'fast')).toBe(true);
       const rows = spendRows();
       expect(rows).toHaveLength(1);
-      const geminiTokens = (150 * 0.30 + 40 * 2.50 + 2 * (80 * 0.30 + 20 * 2.50)) / 1_000_000;
+      const geminiTokens = (150 * 0.30 + 40 * 2.50 + 60 * 0.30 + 10 * 2.50 + 2 * (80 * 0.30 + 20 * 2.50)) / 1_000_000;
       expect(rows[0].costUsd).toBeCloseTo(2 * 0.001 + geminiTokens, 10);
     });
   }, 30_000);

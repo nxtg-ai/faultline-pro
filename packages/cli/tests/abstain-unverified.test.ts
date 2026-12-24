@@ -206,28 +206,37 @@ describe('verify prompts are the G0-measured wording (47b72f0)', () => {
   // The context-fields change (docs/research/2026-11-25-context-fields/PREREG.md): a claim
   // with context gets a context block in the two Gemini judge prompts it reaches; the
   // consensus vote, which does not ask for it, stays on its fingerprint. The no-context
-  // fingerprints above are unchanged. These pin the context wording measured by that study.
-  it('a claim with context: the grounded and parallel prompts carry the block; consensus is unchanged', async () => {
-    sdk.reply = { text: reply, candidates: [] };
+  // fingerprints above are unchanged. geminiParallel pins the context wording measured by that study.
+  // The own-key check was one request there (48be68bc39ae0284); it is now a search, its second
+  // wording and a judge, and those three fingerprints pin the wording as written, not a measured one.
+  it('a claim with context: both judge prompts carry the block and both searches the terms; consensus is unchanged', async () => {
+    const findings = 'court.example: the complaint cited 32 cases.';
+    sdk.reply = { text: reply, candidates: ONE_SOURCE, findings };
     const withContext: Claim = { ...CLAIM, context: { subject: 'the plaintiff', time: 'in 2022' } };
     await verifyClaim(withContext, 'k');
     await verifyClaimGrounded(withContext, [], 'k');
     await verifyClaimGrounded(withContext, [{ title: 'T', uri: 'https://t.example', snippet: 'An excerpt.' }], 'k', { withExcerpts: true, sourcesRule: true, claimContext: true });
-    const [grounded, consensus, parallel] = sdk.prompts;
+    sdk.reply = { text: reply, candidates: [] };
+    await verifyClaim(withContext, 'k');
+    expect(sdk.kinds).toEqual(['search', 'judge', 'judge', 'judge', 'search', 'search']);
+    const [search, grounded, consensus, parallel, , searchAgain] = sdk.prompts;
     expect(sha(consensus)).toBe(FINGERPRINTS.geminiConsensus);
     for (const p of [grounded, parallel]) {
       expect(p).toContain('CONTEXT RULE');
       expect(p).toContain('- Subject: the plaintiff');
       expect(p).toContain('- Time: in 2022');
     }
-    expect(grounded).toContain('When you search, include: the plaintiff in 2022');
-    expect(parallel).not.toContain('When you search');
-    expect({ geminiGrounded: sha(grounded), geminiParallel: sha(parallel) }).toEqual(CONTEXT_FINGERPRINTS);
+    // The terms are in the two search requests; neither judge can search, so neither is told to.
+    for (const p of [search, searchAgain]) expect(p).toContain('the plaintiff in 2022');
+    for (const p of [grounded, parallel]) expect(p).not.toContain('When you search');
+    expect({ geminiSearch: sha(search), geminiSearchAgain: sha(searchAgain), geminiGrounded: sha(grounded), geminiParallel: sha(parallel) }).toEqual(CONTEXT_FINGERPRINTS);
   });
 });
 
-/** sha256 (first 16 hex) of the two Gemini judge prompts for CLAIM with context { subject, time }. */
+/** sha256 (first 16 hex) of the Gemini search and judge prompts for CLAIM with context { subject, time }. */
 const CONTEXT_FINGERPRINTS = {
-  geminiGrounded: '48be68bc39ae0284',
+  geminiSearch: 'f105147115410df0',
+  geminiSearchAgain: '3dc80548a09dabb6',
+  geminiGrounded: '51a7b00e6fb29b71',
   geminiParallel: '7250795006ea44b2',
 };

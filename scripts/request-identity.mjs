@@ -19,7 +19,9 @@
  * An optional `context` object is passed through (for checking the change itself).
  *
  * Output: one line per claim, {id, grounding, searchSha, judgeSha}. On the google
- * path one call searches and judges, so searchSha is null there.
+ * path there is a searchAgainSha too: the same search in other words, sent when the
+ * first brings no page. For a checkout whose google path is one call that searches
+ * and judges, both search hashes are null.
  *
  * Run it with the same environment for both arms: the Gemini model id is read from
  * FAULTLINE_GEMINI_MODEL when the engine loads and is part of the judge request.
@@ -27,6 +29,7 @@
  *
  * Compare: every id must be in both files once, with the same grounding, a
  * judgeSha on both sides (a searchSha too on the parallel path) and equal hashes.
+ * On the google path a search hash on one side only is a difference.
  * Anything else is a mismatch. Exit 0 only when every claim matches and there
  * is at least one; exit 1 on any mismatch; exit 2 on a usage or input error.
  */
@@ -73,7 +76,7 @@ export async function captureFile({ claimsFile, out, engineRoot = REPO_ROOT, gro
   writeFileSync(out, '');
   for (const claim of claims) {
     const r = await captureClaimRequests(engine, claim, { grounding, parallelMode });
-    appendFileSync(out, `${JSON.stringify({ id: claim.id, grounding, searchSha: r.searchSha, judgeSha: r.judgeSha })}\n`);
+    appendFileSync(out, `${JSON.stringify({ id: claim.id, grounding, searchSha: r.searchSha, ...(grounding === 'google' ? { searchAgainSha: r.searchAgainSha } : {}), judgeSha: r.judgeSha })}\n`);
   }
   log(`captured ${claims.length} claims -> ${out}`);
   return claims.length;
@@ -112,6 +115,7 @@ export function compareFiles(fileA, fileB) {
     if (x.grounding === 'parallel' && (!isHash(x.searchSha) || !isHash(y.searchSha))) { mismatches.push({ id, why: 'no search request captured' }); continue; }
     const why = [];
     if (x.searchSha !== y.searchSha) why.push('search request differs');
+    if ((x.searchAgainSha ?? null) !== (y.searchAgainSha ?? null)) why.push('second search request differs');
     if (x.judgeSha !== y.judgeSha) why.push('judge request differs');
     if (why.length > 0) mismatches.push({ id, why: why.join(', ') });
     else matches += 1;

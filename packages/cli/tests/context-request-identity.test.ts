@@ -5,9 +5,12 @@
  * tests/fixtures/main-verify-requests.json was captured from main (e370fa4),
  * which has no context code, through scripts/lib/request-capture.mjs:
  * the exact Parallel search request and Gemini judge request the engine sends
- * for three claims, on the parallel and the google grounding paths. A claim
- * without context must still produce exactly those bytes. The context case must
- * not: its search carries the context terms and its judge prompt the context block.
+ * for three claims on the parallel grounding path. Its google cases were captured
+ * the same way from feat/search-first (94fb00b), which has no context code either:
+ * there a check is a Google search, the same search in other words when the first
+ * brings no page, and a judge request. A claim without context must still produce
+ * exactly those bytes. The context case must not: each search carries the context
+ * terms and the judge prompt the context block, and nothing else moves.
  *
  * Also: the Parallel search cache keys a search with context terms apart from
  * the claim text alone, and keys a search without them exactly as on main.
@@ -50,38 +53,56 @@ beforeAll(async () => {
 const bodyOf = (serialised: string) => JSON.parse(serialised.slice(serialised.indexOf('\n') + 1));
 const promptOf = (serialised: string): string => bodyOf(serialised).contents[0].parts[0].text;
 
-describe('a claim without context sends the bytes main sent', () => {
-  it('the fixture holds both requests for every parallel case and the judge for every google case', () => {
-    expect(fixture.cases.length).toBe(6);
+describe('a claim without context sends the bytes the engine sent before there was context', () => {
+  it('the fixture holds the search and the judge for every parallel case, and both searches and the judge for every google case', () => {
+    expect(fixture.capturedFrom).toBe('main e370fa4');
+    expect(fixture.googleCapturedFrom).toMatch(/^feat\/search-first [0-9a-f]{7}$/);
+    expect(fixture.cases.map((c) => c.grounding)).toEqual(['parallel', 'google', 'parallel', 'google', 'parallel', 'google']);
+    const gemini = new RegExp(`^POST https://generativelanguage\\.googleapis\\.com/v1beta/models/${fixture.geminiModel}:generateContent\\n`);
     for (const c of fixture.cases) {
-      expect(c.judge).toMatch(new RegExp(`^POST https://generativelanguage\\.googleapis\\.com/v1beta/models/${fixture.geminiModel}:generateContent\\n`));
-      if (c.grounding === 'parallel') expect(c.search).toMatch(/^POST https:\/\/api\.parallel\.ai\/v1\/search\n/);
-      else expect(c.search).toBeNull();
+      expect(c.judge).toMatch(gemini);
+      expect(bodyOf(c.judge).tools).toBeUndefined();
+      if (c.grounding === 'parallel') {
+        expect(c.search).toMatch(/^POST https:\/\/api\.parallel\.ai\/v1\/search\n/);
+        continue;
+      }
+      expect(c.searchAgain).not.toBe(c.search);
+      for (const search of [c.search, c.searchAgain!]) {
+        expect(search).toMatch(gemini);
+        expect(bodyOf(search).tools).toEqual([{ googleSearch: {} }]);
+        expect(promptOf(search)).toContain(c.claim.text);
+      }
     }
   });
 
   for (const c of fixture.cases) {
-    it(`${c.claim.id} on ${c.grounding}: search and judge request are byte-identical to main`, async () => {
+    it(`${c.claim.id} on ${c.grounding}: ${c.grounding === 'google' ? 'both searches and the judge request are byte-identical to feat/search-first' : 'search and judge request are byte-identical to main'}`, async () => {
       const got = await capture.captureClaimRequests(engine, c.claim, { grounding: c.grounding, parallelMode: 'advanced' });
+      expect(got.requests).toBe(c.grounding === 'google' ? 3 : 2);
       expect(got.search).toBe(c.search);
+      expect(got.searchAgain).toBe(c.searchAgain ?? null);
       expect(got.judge).toBe(c.judge);
       expect(got.judgeSha).toBe(capture.sha256(c.judge));
     });
   }
 
   it('an empty context object is no context', async () => {
-    const c = fixture.cases[0];
-    const got = await capture.captureClaimRequests(engine, { ...c.claim, context: {} }, { grounding: 'parallel' });
-    expect(got.search).toBe(c.search);
-    expect(got.judge).toBe(c.judge);
+    for (const c of fixture.cases.slice(0, 2)) {
+      const got = await capture.captureClaimRequests(engine, { ...c.claim, context: {} }, { grounding: c.grounding });
+      expect(got.search).toBe(c.search);
+      expect(got.searchAgain).toBe(c.searchAgain ?? null);
+      expect(got.judge).toBe(c.judge);
+    }
   });
 
   it('a context whose every field the claim text already holds changes the judge prompt but not the search', async () => {
-    const c = fixture.cases[0]; // "The harbour bridge opened to traffic in 1932."
-    const got = await capture.captureClaimRequests(engine, { ...c.claim, context: { time: '1932' } }, { grounding: 'parallel' });
-    expect(got.search).toBe(c.search);
-    expect(got.judge).not.toBe(c.judge);
-    expect(promptOf(got.judge!)).toContain('- Time: 1932');
+    for (const c of fixture.cases.slice(0, 2)) { // "The harbour bridge opened to traffic in 1932."
+      const got = await capture.captureClaimRequests(engine, { ...c.claim, context: { time: '1932' } }, { grounding: c.grounding });
+      expect(got.search).toBe(c.search);
+      expect(got.searchAgain).toBe(c.searchAgain ?? null);
+      expect(got.judge).not.toBe(c.judge);
+      expect(promptOf(got.judge!)).toContain('- Time: 1932');
+    }
   });
 });
 
@@ -116,16 +137,26 @@ describe('a claim with context', () => {
     expect(bodyOf(got.search!).search_queries).toEqual([...main.search_queries, 'commuter services']);
   });
 
-  it('google: the one grounded call adds the block with the search hint', async () => {
+  it('google: both searches add only the terms, and the judge prompt adds only the block', async () => {
     const c = fixture.cases[1];
     const got = await capture.captureClaimRequests(engine, { ...c.claim, context: ctx }, { grounding: 'google' });
-    const prompt = promptOf(got.judge!);
-    expect(prompt).toContain('    When you search, include: the city transport board commuter services');
-    const block = prompt.slice(prompt.indexOf('\n\n    CONTEXT RULE'), prompt.indexOf('\n\n    1. Search'));
-    expect(block.length).toBeGreaterThan(0);
-    expect(prompt.replace(block, '')).toBe(promptOf(c.judge!));
-    // The rest of the request (tools, config, model) is main's.
-    expect({ ...bodyOf(got.judge!), contents: undefined }).toEqual({ ...bodyOf(c.judge!), contents: undefined });
+    const terms = 'the city transport board commuter services';
+    const added: Array<[string, string, string]> = [
+      [got.search!, c.search, `\nThe claim is about, copied from the text it was taken from: ${terms}`],
+      [got.searchAgain!, c.searchAgain!, `${terms} `],
+      [got.judge!, c.judge, '\n\n    CONTEXT RULE: the claim was taken from a longer text. Judge it as applying to this context, copied from that text:\n'
+        + '    - Subject: the city transport board\n    - Scope: commuter services\n'
+        + '    Evidence about a different subject, scope, time or baseline neither supports nor contradicts the claim.'],
+    ];
+    for (const [sent, plain, addition] of added) {
+      const prompt = promptOf(sent);
+      expect(prompt.split(addition)).toHaveLength(2);
+      // Take the addition out and the prompt is the one without context, byte for byte.
+      expect(prompt.replace(addition, '')).toBe(promptOf(plain));
+      // The rest of the request (model, tools, config) is too.
+      expect(sent.slice(0, sent.indexOf('\n'))).toBe(plain.slice(0, plain.indexOf('\n')));
+      expect({ ...bodyOf(sent), contents: undefined }).toEqual({ ...bodyOf(plain), contents: undefined });
+    }
   });
 });
 
@@ -276,9 +307,11 @@ describe('the own-link line', () => {
     expect(prompt.replace(OWN_LINK_LINE, '')).toBe(promptOf(c.judge!));
   });
 
-  it('google: the grounded call adds exactly the line', async () => {
+  it('google: the judge request adds exactly the line; both searches are unchanged', async () => {
     const c = fixture.cases[1];
     const got = await capture.captureClaimRequests(engine, { ...c.claim, ownLink: true }, { grounding: 'google' });
+    expect(got.search).toBe(c.search);
+    expect(got.searchAgain).toBe(c.searchAgain);
     const prompt = promptOf(got.judge!);
     expect(prompt).toContain(OWN_LINK_LINE);
     expect(prompt.replace(OWN_LINK_LINE, '')).toBe(promptOf(c.judge!));

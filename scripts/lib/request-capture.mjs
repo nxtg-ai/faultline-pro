@@ -16,7 +16,11 @@
  *
  * The canned Parallel reply holds one usable result, so the judge call always
  * follows the search. With an empty reply the engine would stop before the judge
- * and both arms would compare equal on a request neither of them built.
+ * and both arms would compare equal on a request neither of them built. A check
+ * with the own Gemini key searches through Gemini, and asks a second time in other
+ * words when the first search brings no page: a claim capture answers its first
+ * search with no page and its second with one, so both wordings and the judge
+ * request are all built.
  *
  * Used by scripts/request-identity.mjs and by the engine's byte-identity test.
  * It imports only modules that exist on main, so it runs against either checkout
@@ -38,6 +42,8 @@ export const CANNED_PARALLEL_RESULT = Object.freeze({
 });
 
 const CANNED_JUDGE_TEXT = '{"status":"unverified","sourcesAddressClaim":true,"explanation":"capture only"}';
+/** What a Gemini search reports it found. Prose, so it is never read as a verdict. */
+const CANNED_FINDINGS = 'evidence.example: a synthetic finding used only for request capture.';
 
 /** The url with any key query parameter removed. */
 export function redactUrl(url) {
@@ -63,12 +69,17 @@ export function sha256(text) {
 const isSearchUrl = (url) => /^https:\/\/api\.parallel\.ai\//.test(url);
 /** True for a Gemini generateContent request. */
 const isGeminiUrl = (url) => /generativelanguage\.googleapis\.com|:generateContent/.test(url);
+/** True for a Gemini request that carries the googleSearch tool. */
+const isGeminiSearch = (r) => isGeminiUrl(r.url) && r.body.includes('"googleSearch"');
 
-function cannedResponse(url) {
-  const payload = isSearchUrl(url)
+/** What a Gemini search that brings no page replies: a normal finish, with nothing to read. */
+const cannedEmptySearch = () => geminiTextResponse('');
+
+function cannedResponse(request) {
+  const payload = isSearchUrl(request.url)
     ? { search_id: 'capture', results: [CANNED_PARALLEL_RESULT] }
     : {
-      candidates: [{ content: { role: 'model', parts: [{ text: CANNED_JUDGE_TEXT }] }, finishReason: 'STOP', groundingMetadata: { groundingChunks: [{ web: { uri: CANNED_PARALLEL_RESULT.url, title: CANNED_PARALLEL_RESULT.title } }] } }],
+      candidates: [{ content: { role: 'model', parts: [{ text: isGeminiSearch(request) ? CANNED_FINDINGS : CANNED_JUDGE_TEXT }] }, finishReason: 'STOP', groundingMetadata: { groundingChunks: [{ web: { uri: CANNED_PARALLEL_RESULT.url, title: CANNED_PARALLEL_RESULT.title } }] } }],
       usageMetadata: { promptTokenCount: 0, candidatesTokenCount: 0 },
     };
   return new Response(JSON.stringify(payload), { status: 200, headers: { 'Content-Type': 'application/json' } });
@@ -114,7 +125,8 @@ const isExtractionBody = (body) => body.includes('decompose it into');
  * answered with `extractionReply` (the claims, as the model's JSON text), any
  * other Gemini request with `contextReply` when its prompt is the context call
  * ("You are given a text and claims"), the Parallel search with the canned result,
- * and the judge with the canned verdict. Placeholder keys are set for the run
+ * and the judge with the canned verdict. A Gemini request with the googleSearch
+ * tool counts as a search. Placeholder keys are set for the run
  * only. Returns the serialised requests, split by kind and each list sorted (the
  * claims are verified concurrently, so the order they are sent in is not fixed).
  *
@@ -132,10 +144,11 @@ export async function captureScanRequests(engine, text, extractionReply, { groun
     const url = typeof input === 'string' ? input : (input?.url ?? String(input));
     const method = String(init?.method ?? input?.method ?? 'GET').toUpperCase();
     const body = await bodyText(input, init);
-    captured.push({ url, method, body });
+    const request = { url, method, body };
+    captured.push(request);
     if (isGeminiUrl(url) && isExtractionBody(body)) return geminiTextResponse(extractionReply);
     if (isGeminiUrl(url) && body.includes('You are given a text and claims')) return geminiTextResponse(contextReply);
-    return cannedResponse(url);
+    return cannedResponse(request);
   };
   try {
     await engine.scan(text, 'gemini', undefined, undefined, undefined, undefined, undefined, { grounding });
@@ -150,7 +163,7 @@ export async function captureScanRequests(engine, text, extractionReply, { groun
   const out = { extraction: [], context: [], search: [], judge: [] };
   for (const r of captured) {
     const serialised = serialiseRequest(r);
-    if (isSearchUrl(r.url)) out.search.push(serialised);
+    if (isSearchUrl(r.url) || isGeminiSearch(r)) out.search.push(serialised);
     else if (!isGeminiUrl(r.url)) throw new Error('capture saw a request to an unexpected host');
     else if (isExtractionBody(r.body)) out.extraction.push(serialised);
     else if (r.body.includes('You are given a text and claims')) out.context.push(serialised);
@@ -171,11 +184,13 @@ let captureRunning = false;
 /**
  * Capture the requests the engine builds for one claim.
  * grounding 'parallel' (default): one Parallel search, then one Gemini judge with
- * no search tool (retrieveThenVerify). grounding 'google': one Gemini call with
- * the googleSearch tool, which searches and judges at once, so the search
- * request is that same call and `search` is null.
+ * no search tool (retrieveThenVerify). grounding 'google': a Gemini search with the
+ * googleSearch tool, the same search in other words (`searchAgain`; the first is
+ * answered with no page), then a Gemini judge with no tool. In a checkout from
+ * before the search and the judge were two requests, one call with the tool does
+ * both: that call is `judge`, and `search` and `searchAgain` are null.
  *
- * @returns {{ search: string|null, judge: string|null, searchSha: string|null, judgeSha: string|null, requests: number }}
+ * @returns {{ search: string|null, searchAgain: string|null, judge: string|null, searchSha: string|null, searchAgainSha: string|null, judgeSha: string|null, requests: number }}
  */
 export async function captureClaimRequests(engine, claim, { grounding = 'parallel', parallelMode = 'advanced' } = {}) {
   if (captureRunning) throw new Error('one capture at a time: the fetch recorder is process-wide');
@@ -185,8 +200,9 @@ export async function captureClaimRequests(engine, claim, { grounding = 'paralle
   globalThis.fetch = async (input, init) => {
     const url = typeof input === 'string' ? input : (input?.url ?? String(input));
     const method = String(init?.method ?? input?.method ?? 'GET').toUpperCase();
-    captured.push({ url, method, body: await bodyText(input, init) });
-    return cannedResponse(url);
+    const request = { url, method, body: await bodyText(input, init) };
+    captured.push(request);
+    return isGeminiSearch(request) && captured.length === 1 ? cannedEmptySearch() : cannedResponse(request);
   };
   try {
     const provider = engine.getProvider(CAPTURE_KEY, 'gemini');
@@ -202,17 +218,25 @@ export async function captureClaimRequests(engine, claim, { grounding = 'paralle
     globalThis.fetch = realFetch;
     captureRunning = false;
   }
-  const searches = captured.filter((r) => isSearchUrl(r.url));
-  const judges = captured.filter((r) => isGeminiUrl(r.url));
-  if (searches.length + judges.length !== captured.length) throw new Error('capture saw a request to an unexpected host');
-  if (searches.length > 1 || judges.length > 1) throw new Error('capture saw more than one search or judge request for one claim');
-  const search = searches[0] ? serialiseRequest(searches[0]) : null;
-  const judge = judges[0] ? serialiseRequest(judges[0]) : null;
+  if (!captured.every((r) => isSearchUrl(r.url) || isGeminiUrl(r.url))) throw new Error('capture saw a request to an unexpected host');
+  let searches = captured.filter((r) => isSearchUrl(r.url) || isGeminiSearch(r));
+  let judges = captured.filter((r) => !searches.includes(r));
+  if (grounding === 'google') {
+    // One call that searches and judges at once: a checkout from before they were two requests.
+    if (captured.length === 1) [searches, judges] = [[], searches];
+    else if (searches.length !== 2 || judges.length !== 1) throw new Error('capture did not see two searches and one judge request for one claim');
+  } else if (searches.length > 1 || judges.length > 1) {
+    throw new Error('capture saw more than one search or judge request for one claim');
+  }
+  const [search, searchAgain, judge] = [searches[0], searches[1], judges[0]].map((r) => (r ? serialiseRequest(r) : null));
+  const shaOf = (serialised) => (serialised === null ? null : sha256(serialised));
   return {
     search,
+    searchAgain,
     judge,
-    searchSha: search === null ? null : sha256(search),
-    judgeSha: judge === null ? null : sha256(judge),
+    searchSha: shaOf(search),
+    searchAgainSha: shaOf(searchAgain),
+    judgeSha: shaOf(judge),
     requests: captured.length,
   };
 }

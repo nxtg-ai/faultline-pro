@@ -30,6 +30,8 @@ vi.mock('@google/genai', () => ({
         const claim = sdk.claims.find((c) => prompt.includes(`Claim: "${c.text}"`));
         if (!claim) return { text: JSON.stringify(sdk.claims), candidates: [{ finishReason: 'STOP' }] };
         const text = sdk.replies[claim.text];
+        // Asked after a "contradicted" verdict on the parallel path.
+        if (isSameSubjectQuestion(params)) return { text: SAME_SUBJECT, candidates: [{ finishReason: 'STOP' }] };
         return searchThenJudge({
           text, modelVersion: 'gemini-2.5-flash',
           candidates: [{
@@ -46,7 +48,7 @@ vi.mock('@google/genai', () => ({
   },
 }));
 
-import { requestKind, searchThenJudge } from './gemini-search-judge';
+import { SAME_SUBJECT, isSameSubjectQuestion, requestKind, searchThenJudge } from './gemini-search-judge';
 import { scan } from '../cli/scan';
 import { verifyClaimGrounded } from '../services/geminiService';
 import { retrieveThenVerify } from '../cli/verify-runner';
@@ -165,6 +167,7 @@ describe.each(['google', 'parallel'] as const)('the %s grounding mode', (groundi
     const result = await runScan(grounding, WRONG);
     const v = result.verifications.w2;
     expect(v.status).toBe('contradicted');
+    expect(sdk.configs.filter((config) => isSameSubjectQuestion({ config }))).toHaveLength(grounding === 'parallel' ? 1 : 0);
     expect('notCheckable' in v).toBe(false);
     expect(v.sources.length).toBeGreaterThan(0);
     expect(result.overallRisk).toBe('high');
