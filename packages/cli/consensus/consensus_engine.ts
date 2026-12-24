@@ -81,6 +81,8 @@ async function runProviderVote(
       // LOCK A: pin the SHARED retrieved set, ignore any per-provider sources.
       sources,
       explanation: result.explanation,
+      // Set only when another model than the configured one voted (the built-in default is gone at Google).
+      ...(result.provenance?.model && result.provenance.model !== provider.modelId ? { model: result.provenance.model } : {}),
       // Propagate a provider that self-reported a non-run (e.g. grounded gemini
       // caught its own 429 and returned apiError) so fusion can flag it.
       apiError: result.apiError,
@@ -299,13 +301,13 @@ export async function consensusVerify(
   // Provenance names only the providers that returned a real verdict; a failed
   // one stays listed in providerVotes as unavailable. With no real verdict
   // there is no producer to name, so there is no provenance.
-  const voters = providers.filter((p, i) => isRealVerdict(votes[i]));
+  const voters = providers.flatMap((p, i) => (isRealVerdict(votes[i]) ? [{ name: p.name, model: votes[i].model ?? p.provider.modelId }] : []));
   if (voters.length === 0) return fused;
   return {
     ...fused,
     provenance: {
       provider: 'consensus',
-      model: voters.map((p) => `${p.name}:${p.provider.modelId}`).join('+'),
+      model: voters.map((v) => `${v.name}:${v.model}`).join('+'),
       verifiedAt: new Date().toISOString(),
       retriever: retriever.name,
       retrievedAt,

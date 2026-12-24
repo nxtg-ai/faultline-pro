@@ -155,14 +155,14 @@ export function startupNotice(env: NodeJS.ProcessEnv = process.env): string {
       'faultline-mcp: no FAULTLINE_API_KEY and no provider key found, so verify_claims refuses ' +
       'every call and verifies nothing. Set FAULTLINE_API_KEY to a Faultline API key ' +
       '(https://faultline.nxtg.ai/account/api-key) to verify on the hosted API, or GEMINI_API_KEY ' +
-      '(free: https://aistudio.google.com/apikey) to verify locally.\n'
+      '(https://aistudio.google.com/apikey; web search needs billing turned on) to verify locally.\n'
     );
   }
   if (!isGrounded(provider)) {
     return (
       `faultline-mcp v${VERSION} ready — provider: ${provider} (NOT GROUNDED). This provider ` +
       'judges claims from model knowledge without retrieving sources, so verdicts carry no ' +
-      'evidence. Set GEMINI_API_KEY (free: https://aistudio.google.com/apikey) for ' +
+      'evidence. Set GEMINI_API_KEY (https://aistudio.google.com/apikey; web search needs billing turned on) for ' +
       'source-backed verification.\n'
     );
   }

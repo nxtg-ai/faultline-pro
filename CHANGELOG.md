@@ -9,6 +9,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [v0.12.4] — 2026-12-24
 
+A repair release: your own Gemini key works again. The `faultline-mcp` bin starts as before: `npx -y -p @nxtg/faultline faultline-mcp`, with `FAULTLINE_API_KEY` for the hosted API.
+
 ### Added
 
 - Admin `GET /usage` reports `customerKeys`: `"open"` when a customer (non-admin) key would be issued now, `"closed"` when not (`FAULTLINE_CUSTOMER_KEYS`). It runs the same issuance check as `POST /keys`, so for a well-formed request the two cannot disagree, and it mints and writes nothing. Other keys do not get the field. A caller that sells keys can refuse payment while issuance is closed.

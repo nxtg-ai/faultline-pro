@@ -62,13 +62,41 @@ describe('the built-in Gemini model', () => {
     expect(warn.mock.calls.map((c) => String(c[0]))).toEqual([expect.stringMatching(/no longer offers gemini-3\.5-flash-lite.*Using gemini-flash-lite-latest instead/)]);
   });
 
+  it('two calls refused at the same moment both go on, with one line on stderr', async () => {
+    sdk.refuse.set('gemini-3.5-flash-lite', gone());
+    const { service } = await load();
+    const both = await Promise.all([service.verifyClaim(CLAIM, 'key'), service.verifyClaim(CLAIM, 'key')]);
+    expect(both.map((v) => v.provenance?.model)).toEqual(['gemini-flash-lite-latest', 'gemini-flash-lite-latest']);
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  it('an extraction model the user named is not replaced, while the unnamed judge is', async () => {
+    process.env.FAULTLINE_GEMINI_EXTRACTION_MODEL = 'gemini-3.5-flash-lite';
+    sdk.refuse.set('gemini-3.5-flash-lite', gone());
+    const { service } = await load();
+    await expect(service.extractClaims('The Eiffel Tower is in Paris.', 'key')).rejects.toThrow(/extraction/i);
+    expect(sdk.calls).toEqual(['gemini-3.5-flash-lite']);
+    expect((await service.verifyClaim(CLAIM, 'key')).provenance?.model).toBe('gemini-flash-lite-latest');
+  });
+
+  it('a consensus verdict names the model that voted', async () => {
+    sdk.refuse.set('gemini-3.5-flash-lite', gone());
+    await load();
+    const { consensusVerify } = await import('../consensus/consensus_engine.js');
+    const { getProvider } = await import('../providers/index.js');
+    const provider = getProvider('key', 'gemini');
+    const verdict = await consensusVerify(CLAIM, { name: 'stub', retrieve: async () => [{ title: 'A', uri: 'https://example.org/a' }] } as never, [{ name: 'gemini', provider }] as never);
+    expect(verdict.provenance?.model).toBe('gemini:gemini-flash-lite-latest');
+  });
+
   it('both gone: nothing is checked, and stderr names what to set', async () => {
     sdk.refuse.set('gemini-3.5-flash-lite', gone());
     sdk.refuse.set('gemini-flash-lite-latest', gone());
     const { service } = await load();
     await expect(service.extractClaims('The Eiffel Tower is in Paris.', 'key')).rejects.toThrow(/extraction/i);
     await expect(service.extractClaims('The Eiffel Tower is in Paris.', 'key')).rejects.toThrow(/extraction/i);
-    expect(warn.mock.calls.map((c) => String(c[0])).filter((m) => m.includes('gemini-flash-lite-latest to this key'))).toHaveLength(1);
+    expect(warn.mock.calls.map((c) => String(c[0]))).toEqual([
+      expect.stringMatching(/Using gemini-flash-lite-latest instead/), expect.stringMatching(/does not offer the model gemini-flash-lite-latest to this key.*FAULTLINE_GEMINI_MODEL/)]);
   });
 
   it.each([['a rate limit', Object.assign(new Error('{"error":{"code":429}}'), { status: 429 })], ['a bad key', Object.assign(new Error('{"error":{"code":400}}'), { status: 400 })], ['an outage', Object.assign(new Error('{"error":{"code":503}}'), { status: 503 })]])(
@@ -91,9 +119,9 @@ describe('the built-in Gemini model', () => {
 
 it('no help text says that a free Gemini key is enough', async () => {
   const { readFileSync } = await import('node:fs');
-  for (const file of ['../cli/index.ts', '../cli/provider-keys.ts', '../README.md', '../../../README.md', '../../../docs/PROVIDERS.md', '../../mcp/README.md']) {
+  for (const file of ['../cli/index.ts', '../cli/provider-keys.ts', '../cli/mcp/server.ts', '../README.md', '../../../README.md', '../../../docs/PROVIDERS.md', '../../mcp/README.md', '../../mcp/src/server.ts', '../../api/docs/index.html', '../../api/docs/openapi.yaml']) {
     const text = readFileSync(new URL(file, import.meta.url), 'utf8');
     expect(text.length).toBeGreaterThan(200);
-    expect(text, file).not.toMatch(/free (?:gemini )?key|no credit card/i);
+    expect(text, file).not.toMatch(/free (?:gemini |api )?key|\(free: |no credit card/i);
   }
 });
