@@ -16,6 +16,8 @@ import { tmpdir } from 'node:os';
 import type { Claim } from '@nxtg/faultline/types.js';
 import { ExtractionError, parseExtractedClaims } from '@nxtg/faultline/providers/extraction-error.js';
 import { recordUsage } from '@nxtg/faultline/lib/usage-sink.js';
+import * as webhooks from '../src/store/webhooks.js';
+import * as fileReader from '../src/lib/file-reader.js';
 import { buildServer } from '../src/server.js';
 import { resetKeyStore } from '../src/store/keys.js';
 import { resetRateLimiter } from '../src/store/ratelimit.js';
@@ -285,4 +287,32 @@ describe('POST /scan/batch', () => {
     expect(res.body).not.toContain('RESOURCE_EXHAUSTED');
     expect(verifyClaim).not.toHaveBeenCalled();
   });
+});
+
+describe('every other route that runs a scan', () => {
+  const upload = () => {
+    const body = Buffer.concat([Buffer.from('--b\r\nContent-Disposition: form-data; name="file"; filename="a.pdf"\r\nContent-Type: application/pdf\r\n\r\n'), Buffer.from('a page'), Buffer.from('\r\n--b--\r\n')]);
+    vi.spyOn(fileReader, 'textOfFile').mockResolvedValueOnce(TEXT);
+    return server.inject({ method: 'POST', url: '/scan/upload?provider=gemini', headers: { 'x-api-key': SERVER_KEY, 'content-type': 'multipart/form-data; boundary=b' }, payload: body });
+  };
+  for (const [url, ask] of [
+    ['/scan/deep', () => post('/scan/deep', { text: TEXT, provider: 'gemini' })],
+    ['/scan/diff', () => post('/scan/diff', { before: TEXT, after: `${TEXT} It is tall.`, provider: 'gemini' })],
+    ['/scan/compliance-gate', () => post('/scan/compliance-gate', { text: TEXT, provider: 'gemini' })],
+    ['/scan/report', () => post('/scan/report', { text: TEXT, provider: 'gemini' })],
+    ['/scan/eu-report', () => post('/scan/eu-report', { text: TEXT, provider: 'gemini' })],
+    ['/scan/upload', upload],
+  ] as const) {
+    it(`${url}: 502 with the reason when extraction fails, 422 when the text states no fact`, async () => {
+      truncatedExtraction();
+      const told = vi.spyOn(webhooks, 'fireWebhookEvent');
+      const failed = await ask();
+      if (url === '/scan/upload' || url === '/scan/deep') expect(told).toHaveBeenCalledWith('scan.failed', { error: expect.stringMatching(/^Claim extraction failed/) }, expect.anything());
+      told.mockRestore();
+      expect([failed.statusCode, failed.json()]).toEqual([502, { error: 'extraction_failed', reason: 'invalid_output' }]);
+      control.extract = async () => [];
+      const nothing = await ask();
+      expect([nothing.statusCode, nothing.json()]).toEqual([422, { error: 'extraction_failed', reason: 'no_fact_claims' }]);
+    });
+  }
 });

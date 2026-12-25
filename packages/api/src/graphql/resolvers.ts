@@ -1,7 +1,7 @@
 import { providerForPlan } from '../plugins/provider-entitlement.js';
 import { scan } from '@nxtg/faultline/cli/scan.js';
 import { scanInRequestMode } from '../lib/grounding.js';
-import { scanWithSpend } from '../lib/scan-spend.js';
+import { scanWithSpend, withPlace } from '../lib/scan-spend.js';
 import { PROVIDER_BUDGET_EXHAUSTED, providerBudgetRefuses } from '../plugins/provider-spend-cap.js';
 import type { ManagedScanCostEvent } from '../store/costs.js';
 import { getKeyStore, KeyFieldError } from '../store/keys.js';
@@ -150,13 +150,13 @@ export const resolvers = {
       requireProviderBudget(ctx);
       const provider = providerForPlan(args.provider ?? 'mock', ctx.mayChooseProvider === true) as Provider;
       const texts = args.texts.slice(0, 20);
-      const results = await Promise.all(
+      const results = await withPlace(undefined, () => Promise.all(
         texts.map(async (text) => {
-          const result = await scanWithSpend({ text, provider, keyId: ctx.keyId }, () => scanInRequestMode(text, provider));
+          const result = await scanWithSpend({ text, provider, keyId: ctx.keyId, placed: true }, () => scanInRequestMode(text, provider));
           const stored = getScanStore().record(ctx.keyId, text, result as unknown as Record<string, unknown>);
           return toScanResult(stored.id, result as unknown as Record<string, unknown>, stored.scannedAt);
         }),
-      );
+      ), texts.length);
       return results;
     },
   },

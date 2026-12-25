@@ -174,13 +174,30 @@ export function withoutUrls(text: string): string {
  * single quotes. Straight single quotes are not read as quotation marks, since
  * they are also apostrophes ("we're"). An unclosed quotation mark removes nothing.
  */
-const QUOTED_SPANS: readonly RegExp[] = [
-  /"[^"]*"/g,
-  /“[^”]*”/g,
-  /„[^“”]*[“”]/g,
-  /«[^»]*»/g,
-  /‘[^’]*’/g,
+const QUOTATION_MARKS: ReadonlyArray<{ open: string; close: string }> = [
+  { open: '"', close: '"' },
+  { open: '“', close: '”' },
+  { open: '„', close: '“”' },
+  { open: '«', close: '»' },
+  { open: '‘', close: '’' },
 ];
+
+/** `text` with a space for each span from an opening mark to the first closing one after it. */
+function withoutQuoted(text: string, open: string, close: string): string {
+  let out = '';
+  let from = 0;
+  for (;;) {
+    const start = text.indexOf(open, from);
+    if (start < 0) break;
+    let end = start + 1;
+    while (end < text.length && !close.includes(text[end]!)) end++;
+    // Not closed: nothing after it is closed either.
+    if (end === text.length) break;
+    out += `${text.slice(from, start)} `;
+    from = end + 1;
+  }
+  return out + text.slice(from);
+}
 
 /** The words after which a capital I is a numeral ("Phase I", "World War I", "Type I"), not the speaker. */
 const NUMERAL_I_AFTER: ReadonlySet<string> = new Set([
@@ -215,7 +232,8 @@ const EVERYONE: readonly RegExp[] = [
 export function hasFirstPersonWord(text: string): boolean {
   if (typeof text !== 'string') return false;
   let unquoted = withoutUrls(text);
-  for (const span of [...QUOTED_SPANS, ...EVERYONE]) unquoted = unquoted.replace(span, ' ');
+  for (const { open, close } of QUOTATION_MARKS) unquoted = withoutQuoted(unquoted, open, close);
+  for (const span of EVERYONE) unquoted = unquoted.replace(span, ' ');
   FIRST_PERSON_PATTERN.lastIndex = 0;
   for (const m of unquoted.matchAll(FIRST_PERSON_PATTERN)) {
     const word = m[0];
@@ -224,7 +242,7 @@ export function hasFirstPersonWord(text: string): boolean {
     // A one-letter i beside a period is an initial or an abbreviation ("Polosukhin, I.", "A.I.", "i.e."), not the speaker.
     if (word.length === 1 && (unquoted[at - 1] === '.' || unquoted[at + 1] === '.')) continue;
     if (word === 'I') {
-      const before = /(\p{L}+)[\s.]*$/u.exec(unquoted.slice(0, at))?.[1]?.toLowerCase();
+      const before = /(\p{L}+)[\s.]*$/u.exec(unquoted.slice(Math.max(0, at - 200), at))?.[1]?.toLowerCase();
       if (before !== undefined && NUMERAL_I_AFTER.has(before)) continue;
       if (/^[-/–]\s*[0-9IVX]/.test(unquoted.slice(at + 1))) continue;
     }

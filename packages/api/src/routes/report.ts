@@ -7,6 +7,9 @@ import { meterScan } from '../lib/scan-quota.js';
 import { enforceProviderSpendCap } from '../plugins/provider-spend-cap.js';
 import { scanInRequestMode } from '../lib/grounding.js';
 import { scanWithSpend } from '../lib/scan-spend.js';
+import { scanPersonOf } from '../lib/person.js';
+import { isExtractionError } from '@nxtg/faultline/providers/extraction-error.js';
+import { sendExtractionFailed } from '../lib/extraction-failure.js';
 import type { ScanResult } from '@nxtg/faultline/cli/scan.js';
 import { commitClaims, engineVerifyCap, reserveClaims } from '../plugins/claim-meter.js';
 import { isClaimLedgerUnavailable } from '../store/claim-meter.js';
@@ -241,7 +244,7 @@ export async function reportRoutes(fastify: FastifyInstance): Promise<void> {
       const scanDate = new Date().toISOString().split('T')[0];
 
       try {
-        const result = await scanWithSpend({ text, provider, keyId: request.keyId ?? 'unknown' }, () => scanInRequestMode(text, provider));
+        const result = await scanWithSpend({ text, provider, keyId: request.keyId ?? 'unknown', person: scanPersonOf(request) }, () => scanInRequestMode(text, provider));
         const pdf = await buildPdf(result, projectName ?? 'Faultline Scan', scanDate);
         commitClaims(request, randomUUID(), result, provider ?? 'gemini');
         // Counted once, like /scan, when the report it serves holds a billable verdict.
@@ -253,6 +256,7 @@ export async function reportRoutes(fastify: FastifyInstance): Promise<void> {
           .header('Content-Disposition', `attachment; filename="faultline-report-${scanDate}.pdf"`)
           .send(pdf);
       } catch (err) {
+        if (isExtractionError(err)) return sendExtractionFailed(reply, err);
         // No usage row, no result: the server answers 503 ledger_unavailable (store/claim-meter.ts).
         if (isClaimLedgerUnavailable(err)) throw err;
         const message = err instanceof Error ? err.message : String(err);

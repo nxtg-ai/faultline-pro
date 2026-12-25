@@ -13,8 +13,11 @@ import { applyCitation } from '../lib/citation';
  * `output_truncated` (providers/call-ceilings.ts), never fewer claims.
  * `no_fact_claims`: the reply held no fact claim although the text has a
  * sentence to check (cli/scan.ts): every sentence would be a free re-check.
+ * `text_too_demanding` and `busy` come from a server that reads texts within bounds
+ * (setTextReader): this text needed more time or memory than one text may take, or
+ * there was no room for another text.
  */
-export type ExtractionErrorReason = Exclude<ApiErrorReason, 'provider_unparseable'> | 'invalid_output' | 'no_fact_claims';
+export type ExtractionErrorReason = Exclude<ApiErrorReason, 'provider_unparseable'> | 'invalid_output' | 'no_fact_claims' | 'text_too_demanding' | 'busy';
 
 /**
  * Classify a provider-call error. Patterns follow services/verify-error.ts so
@@ -57,6 +60,8 @@ const SAFE_MESSAGES: Record<ExtractionErrorReason, string> = {
   output_truncated: 'Claim extraction failed: the extraction reply was cut off at its output limit. Nothing was verified.',
   provider_error: 'Claim extraction failed: the extraction provider returned an error. Nothing was verified.',
   no_fact_claims: 'Claim extraction failed: no factual claim was extracted from a text that states facts. Nothing was verified.',
+  text_too_demanding: 'This text is too much for one check. Send it in smaller parts. Nothing was checked and nothing was charged.',
+  busy: 'Too much is being checked right now. Try again in a minute. Nothing was checked and nothing was charged.',
 };
 
 /**

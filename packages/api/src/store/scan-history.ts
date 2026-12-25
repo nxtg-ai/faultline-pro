@@ -61,7 +61,9 @@ class ScanHistoryStore {
   }
 
   record(entry: Omit<ScanEntry, 'id'>): ScanEntry {
-    const stored: ScanEntry = { id: randomUUID(), ...entry };
+    // A copy: a part cut from a long text keeps the whole text in memory.
+    const textPreview = Buffer.from(entry.textPreview, 'utf16le').toString('utf16le');
+    const stored: ScanEntry = { id: randomUUID(), ...entry, textPreview };
     this.entries.unshift(stored);   // newest first
     if (this.entries.length > MAX_HISTORY) this.entries.length = MAX_HISTORY;
     return stored;

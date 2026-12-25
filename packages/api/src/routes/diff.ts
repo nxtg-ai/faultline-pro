@@ -7,7 +7,8 @@ import { enforceMonthlyCap } from '../plugins/usage-cap.js';
 import { meterScan } from '../lib/scan-quota.js';
 import { scanInRequestMode } from '../lib/grounding.js';
 import { commitClaimsAll, engineVerifyCap, reserveClaims } from '../plugins/claim-meter.js';
-import { scanWithSpend } from '../lib/scan-spend.js';
+import { scanWithSpend, withPlace } from '../lib/scan-spend.js';
+import { scanPersonOf } from '../lib/person.js';
 
 type Provider = 'gemini' | 'openai' | 'claude' | 'perplexity' | 'mock';
 
@@ -78,10 +79,10 @@ export async function diffRoutes(fastify: FastifyInstance): Promise<void> {
       const effectiveProvider: Provider = provider ?? 'gemini';
 
       const keyId = request.keyId ?? 'unknown';
-      const [scanBefore, scanAfter] = await Promise.all([
-        scanWithSpend({ text: before, provider: effectiveProvider, keyId }, () => scanInRequestMode(before, effectiveProvider)),
-        scanWithSpend({ text: after, provider: effectiveProvider, keyId }, () => scanInRequestMode(after, effectiveProvider)),
-      ]) as unknown as [ScanResult, ScanResult];
+      const [scanBefore, scanAfter] = await withPlace(scanPersonOf(request), () => Promise.all([
+        scanWithSpend({ text: before, provider: effectiveProvider, keyId, placed: true }, () => scanInRequestMode(before, effectiveProvider)),
+        scanWithSpend({ text: after, provider: effectiveProvider, keyId, placed: true }, () => scanInRequestMode(after, effectiveProvider)),
+      ]), 2) as unknown as [ScanResult, ScanResult];
       // Both scans' verdicts reach the caller (claims and changed verdicts), so both
       // are billed in one write: both rows sets or neither (503 ledger_unavailable).
       commitClaimsAll(request, [

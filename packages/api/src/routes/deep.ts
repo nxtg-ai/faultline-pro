@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { randomUUID } from 'node:crypto';
+import { isExtractionError } from '@nxtg/faultline/providers/extraction-error.js';
 import { requireApiKey } from '../plugins/auth.js';
 import { enforceProviderSpendCap } from '../plugins/provider-spend-cap.js';
 import { rateLimitScan } from '../plugins/ratelimit.js';
@@ -7,6 +8,7 @@ import { enforceMonthlyCap } from '../plugins/usage-cap.js';
 import { meterScan } from '../lib/scan-quota.js';
 import { scanInRequestMode } from '../lib/grounding.js';
 import { scanWithSpend } from '../lib/scan-spend.js';
+import { scanPersonOf } from '../lib/person.js';
 import { getAnalyticsStore } from '../store/analytics.js';
 import type { RiskLevel } from '../store/analytics.js';
 import { fireWebhookEvent } from '../store/webhooks.js';
@@ -89,10 +91,10 @@ export async function deepRoutes(fastify: FastifyInstance): Promise<void> {
         return reply.status(503).send({ error: 'The scan provider is currently unavailable.' });
       }
 
-      let lastError = '';
+      let lastError: unknown;
       for (const p of chain) {
         try {
-          const result = await scanWithSpend({ text, provider: p, keyId }, () => scanInRequestMode(text, p));
+          const result = await scanWithSpend({ text, provider: p, keyId, person: scanPersonOf(request) }, () => scanInRequestMode(text, p));
           cb.recordSuccess(p);
 
           // Build evidence links from source URLs in verifications
@@ -121,12 +123,14 @@ export async function deepRoutes(fastify: FastifyInstance): Promise<void> {
           // (422 no_fact_claims), no breaker failure, no other provider tried.
           if (isFactlessInput(err)) return sendExtractionFailed(reply, err);
           cb.recordFailure(p);
-          lastError = err instanceof Error ? err.message : String(err);
+          lastError = err;
         }
       }
 
-      fireWebhookEvent('scan.failed', { error: lastError }, requestOwner(request));
-      return reply.status(500).send({ error: lastError });
+      const message = lastError instanceof Error ? lastError.message : String(lastError);
+      fireWebhookEvent('scan.failed', { error: message }, requestOwner(request));
+      if (isExtractionError(lastError)) return sendExtractionFailed(reply, lastError);
+      return reply.status(500).send({ error: message });
     },
   );
 }

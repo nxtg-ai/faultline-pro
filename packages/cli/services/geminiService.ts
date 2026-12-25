@@ -1,4 +1,5 @@
 
+import { isWholeJson } from '../lib/whole-json';
 import { GoogleGenAI } from "@google/genai";
 import { CITATION_EXTRACTION_RULE, GEMINI_CITATION_SCHEMA } from '../lib/citation';
 import type { Claim, Source, VerificationResult } from '../types';
@@ -222,6 +223,7 @@ const count = (n: unknown): number => (typeof n === 'number' && Number.isFinite(
 // Helper to sanitize JSON strings by finding the first { or [ and last } or ]
 const cleanJson = (text: string): string => {
   if (!text) return '';
+  if (isWholeJson(text)) return text;
 
   // First try to extract from markdown code blocks
   const match = text.match(/```json\s*([\s\S]*?)\s*```/);

@@ -1710,6 +1710,97 @@ describe('voids: a full-scan result its owner can never see', () => {
     });
   });
 
+  // GoPMO 1.18.11.41: nobody has to ask. The service looks once at its start, at jobs of the last 48 hours.
+  describe('cancelled without a question', () => {
+    const begin = () => getFullScanJobStore().cancelAfterRestart();
+
+    it('a job that ran at the restart and was never polled; a second restart cancels nothing twice', async () => {
+      const key = customer(100);
+      const est = await post('/scan/full/estimate', key.key, { text: sentences(3), provider: ENGINE_PROVIDER });
+      let open!: () => void;
+      control.claimGates.c3 = new Promise<void>((resolve) => { open = resolve; });
+      const res = await post('/scan/full', key.key, { estimateId: est.json().estimateId }, { 'idempotency-key': 'idem-begin-0001' });
+      await until(() => usage(key.id).used === 2, 'two claims to commit');
+      const old = getFullScanJobStore().lookup(res.json().jobId, key.id);
+      restart();
+      expect(voidRows()).toEqual([]);
+      begin();
+      expect(voidRows().length).toBe(2);
+      expect(usage(key.id).used).toBe(0);
+      restart();
+      begin();
+      expect(voidRows().length).toBe(2);
+      open();
+      await until(() => old.kind === 'job' && old.job.finishedAt !== undefined, 'the old process to finish');
+    });
+
+    it('a finished job nobody fetched; one that was shown keeps its charge', async () => {
+      const [a, b] = [customer(100), customer(100)];
+      await finishedJob(a, 2, 'idem-begin-0002');
+      const shown = await finishedJob(b, 2, 'idem-begin-0003');
+      await get(`/scan/full/${shown}`, b.key);
+      restart();
+      begin();
+      expect([usage(a.id).used, usage(b.id).used]).toEqual([0, 2]);
+    });
+
+    it('a job of three days ago, shown then, keeps its charge although its marks are no longer read', async () => {
+      const key = customer(100);
+      const jobId = await finishedJob(key, 2, 'idem-begin-0004');
+      await get(`/scan/full/${jobId}`, key.key);
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 72 * 3_600_000);
+      try {
+        restart();
+        begin();
+        expect(getFullScanJobStore().servedClaimIds(jobId, key.id).size).toBe(0);
+        expect(voidRows()).toEqual([]);
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it('a result whose 24 hours are over while the service runs; what a poll showed before stays billed', async () => {
+      const key = customer(100);
+      let open!: () => void;
+      control.claimGates.c2 = new Promise<void>((resolve) => { open = resolve; });
+      const est = await post('/scan/full/estimate', key.key, { text: sentences(2), provider: ENGINE_PROVIDER });
+      const res = await post('/scan/full', key.key, { estimateId: est.json().estimateId }, { 'idempotency-key': 'idem-begin-0005' });
+      await until(() => usage(key.id).used === 1, 'claim 1 to commit');
+      await get(`/scan/full/${res.json().jobId}`, key.key);
+      open();
+      await until(() => usage(key.id).used === 2 && usage(key.id).reserved === 0, 'the job to finish');
+      getFullScanJobStore().prune(Date.now() + 23 * 3_600_000);
+      expect(usage(key.id).used).toBe(2);
+      getFullScanJobStore().prune(Date.now() + 25 * 3_600_000);
+      expect(voidRows().map((r) => r.claimId)).toEqual(['c2']);
+      expect(usage(key.id).used).toBe(1);
+    });
+
+    it('one that cannot be written is tried again by itself, and not after the marks of what was shown are gone', async () => {
+      const [a, b] = [customer(100), customer(100)];
+      await finishedJob(a, 2, 'idem-begin-0006');
+      const start = Date.now();
+      const store = getFullScanJobStore();
+      const full = () => { throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' }); };
+      setClaimMeterAppendForTests(full);
+      store.prune(start + 25 * 3_600_000);
+      expect(usage(a.id).used).toBe(2);
+      setClaimMeterAppendForTests(null);
+      store.prune(start + 26 * 3_600_000);
+      expect(usage(a.id).used).toBe(0);
+      expect(voidRows().length).toBe(2);
+      store.prune(start + 27 * 3_600_000);
+      expect(voidRows().length).toBe(2);
+
+      await finishedJob(b, 2, 'idem-begin-0007');
+      setClaimMeterAppendForTests(full);
+      store.prune(start + 25 * 3_600_000);
+      setClaimMeterAppendForTests(null);
+      store.prune(start + 49 * 3_600_000);
+      expect(usage(b.id).used).toBe(2);
+    });
+  });
+
   it('with the meter off, polling an unserved job after a restart appends nothing and changes no counts', async () => {
     const key = customer(100);
     const jobId = await finishedJob(key, 3, 'idem-void-0005');

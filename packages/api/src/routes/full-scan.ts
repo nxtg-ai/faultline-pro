@@ -2,13 +2,16 @@ import { groundingOption } from '../lib/grounding.js';
 import { API_DOI_CHECK, apiEvidenceOptions, apiIndependentEvidenceOptions } from '../lib/evidence.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { extractForFullScan, verifyFullScan, type FullScanResult } from '@nxtg/faultline/cli/scan.js';
-import { billableVerdictCount } from '@nxtg/faultline/lib/verdict-guard.js';
 import { partitionForFullScan } from '@nxtg/faultline/cli/full-scan.js';
 import type { UsageLeg } from '@nxtg/faultline/lib/usage-sink.js';
-import { captureOutcome, searchedVerdictCount, withSearchLabel } from '../lib/scan-spend.js';
+import { captureOutcome, withPlace, withSearchLabel } from '../lib/scan-spend.js';
+import { personOf, resolveUserRef, scanPersonOf } from '../lib/person.js';
 import { classifyKeyId, requireApiKey } from '../plugins/auth.js';
-import { isExtractionError } from '@nxtg/faultline/providers/extraction-error.js';
-import { sendExtractionFailed } from '../lib/extraction-failure.js';
+import { ExtractionError, isExtractionError } from '@nxtg/faultline/providers/extraction-error.js';
+import { jsonStream } from '../lib/packed-json.js';
+import { sentenceCount } from '../lib/text-reader.js';
+import { unpacked, withoutPassages } from '../store/packed-verdicts.js';
+import { isRefusedText, sendExtractionFailed } from '../lib/extraction-failure.js';
 import { rateLimitScan } from '../plugins/ratelimit.js';
 import { enforceProviderSpendCap, resolveSpendCapTier } from '../plugins/provider-spend-cap.js';
 import { admitMonthlyScans, enforceMonthlyCap } from '../plugins/usage-cap.js';
@@ -17,7 +20,7 @@ import { recordProviderSpend } from '../store/provider-spend.js';
 import type { VerificationResult } from '@nxtg/faultline/types.js';
 import { committedClaim, jobRecordScanId, meterCheck, recheckAllowanceFor, reserveClaimsFor } from '../lib/claim-meter.js';
 import { withRecheckAllowance } from '@nxtg/faultline/lib/recheck-allowance.js';
-import { getClaimMeter, isClaimMeterEnabled, type ClaimReservation } from '../store/claim-meter.js';
+import type { ClaimReservation } from '../store/claim-meter.js';
 import { getUsageMeter } from '../store/usage.js';
 import {
   getCostStore,
@@ -27,9 +30,13 @@ import {
   type ManagedScanCostEvent,
 } from '../store/costs.js';
 import { withEngineCommit } from '../lib/scan-access.js';
+import type { Place } from '../store/places.js';
 import {
   getFullScanJobStore,
-  describeJob,
+  factIdsOf,
+  newJobId,
+  packedView,
+  verdictFacts,
   describeLedgerRow,
   recordedNothing,
   rowRecordedNothing,
@@ -51,12 +58,16 @@ import {
 /** Fact claims verified at the same time within one full-scan job (doc §7). */
 export const FULL_SCAN_CONCURRENCY = 4;
 
+/**
+ * The most sentences of a text a deep scan takes. 50,000 characters of prose have 300 to
+ * 1,000, a price list or a table of results up to 2,600. Known before a model is asked.
+ */
+export const MAX_SENTENCES = 5_000;
+
 const DEFAULT_ESTIMATES_PER_MIN = 10;
 const PROVIDER_ENUM = ['gemini', 'openai', 'claude', 'perplexity', 'mock'] as const;
 type ScanProvider = typeof PROVIDER_ENUM[number];
 
-const USER_REF_HEADER = 'x-faultline-user-ref';
-const USER_REF_PATTERN = /^[A-Za-z0-9_-]{8,128}$/;
 // fw's own rule (faultline-web lib/entitlements.ts requestIdFrom): a plain token only, so
 // the id written to the ledger can never carry a URL or free text (codex F12-2).
 const IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9_-]{8,128}$/;
@@ -97,24 +108,8 @@ interface JobParams {
   jobId: string;
 }
 
-// ── Identity ────────────────────────────────────────────────────────────────
-
 const firstHeader = (value: string | string[] | undefined): string | undefined =>
   Array.isArray(value) ? value[0] : value;
-
-/**
- * Who the request is for, inside its key. All web traffic arrives on
- * faultline-web's one server key, so fw names the user with x-faultline-user-ref
- * (an HMAC of the Clerk id). The header is trusted only from the server's own key,
- * by the same check as x-user-tier (isServerKeyId); from any other key, or when
- * malformed, it is ignored and the key counts as one user.
- */
-export function resolveUserRef(request: FastifyRequest): string {
-  const keyId = request.keyId ?? 'unknown';
-  if (!isServerKeyId(keyId)) return keyId;
-  const header = firstHeader(request.headers[USER_REF_HEADER]);
-  return header !== undefined && USER_REF_PATTERN.test(header) ? header : keyId;
-}
 
 // ── Estimate limiter ────────────────────────────────────────────────────────
 
@@ -125,7 +120,6 @@ export function estimatesPerMinute(): number {
 }
 
 const ESTIMATE_WINDOW_MS = 60_000;
-const ESTIMATE_LIMITER_SWEEP_SIZE = 10_000;
 const estimateWindows = new Map<string, { start: number; count: number }>();
 
 /** Clear the estimate limiter's windows (tests). */
@@ -133,8 +127,8 @@ export function resetFullScanEstimateLimiter(): void {
   estimateWindows.clear();
 }
 
+/** A window whose minute is over is let go, and the name in it. */
 function sweepEstimateWindows(now: number): void {
-  if (estimateWindows.size < ESTIMATE_LIMITER_SWEEP_SIZE) return;
   for (const [key, window] of estimateWindows) {
     if (now - window.start >= ESTIMATE_WINDOW_MS) estimateWindows.delete(key);
   }
@@ -221,9 +215,9 @@ async function runFullScanJob(store: FullScanJobStore, job: FullScanJob): Promis
     return;
   }
   const startedAt = Date.now();
-  const text = job.text;
+  const { text, claims } = store.openInput(job);
   // A metered key's free coverage re-checks are bounded across scans (recheckAllowanceFor).
-  const { outcome, legs } = await captureOutcome<FullScanResult>(() => withRecheckAllowance(recheckAllowanceFor(job.keyId), () => verifyFullScan(job.claims, {
+  const { outcome, legs } = await captureOutcome<FullScanResult>(() => withRecheckAllowance(recheckAllowanceFor(job.keyId), () => verifyFullScan(claims, {
     providerName: job.provider,
     text,
     concurrency: FULL_SCAN_CONCURRENCY,
@@ -234,11 +228,13 @@ async function runFullScanJob(store: FullScanJobStore, job: FullScanJob): Promis
     // Read when the job runs: the mode is passed to the engine, never set in process.env.
     ...groundingOption(),
     onClaim: (_claim, verdict, index) => store.recordVerdict(job, index, verdict),
+    keep: withoutPassages,
   })));
   // A DOI-settled verdict made no model or search call (N-237): it is left out of
   // the grounding-call count, and with no searched verdict and no usage there is
   // no call to estimate tokens for, so the estimate gets no text. Matches scanWithSpend.
-  const searched = searchedVerdictCount(job.verdicts);
+  const landed = job.verdicts.flatMap((_, i) => verdictFacts(job, i) ?? []);
+  const searched = landed.filter((v) => v.searched).length;
   logFullScanCost(legs, {
     text: searched > 0 || legs.length > 0 ? text : '',
     provider: job.provider,
@@ -246,7 +242,7 @@ async function runFullScanJob(store: FullScanJobStore, job: FullScanJob): Promis
     tier: job.tier,
     keyId: job.keyId,
     latencyMs: Date.now() - startedAt,
-    claims: { extracted: job.verdicts.length, verified: billableVerdictCount(job.verdicts) },
+    claims: { extracted: job.verdicts.length, verified: landed.filter((v) => v.billable).length },
   });
   if (outcome.ok === false) {
     store.finish(job, 'failed');
@@ -259,7 +255,7 @@ async function runFullScanJob(store: FullScanJobStore, job: FullScanJob): Promis
     store.finish(job, 'stopped');
     return;
   }
-  store.finish(job, job.controller.signal.aborted ? 'stopped' : 'done', withEngineCommit(outcome.value));
+  store.finish(job, job.controller.signal.aborted ? 'stopped' : 'done', withEngineCommit(outcome.value), true);
 }
 
 // ── Claim meter ─────────────────────────────────────────────────────────────
@@ -276,24 +272,8 @@ function ownerRevoked(keyId: string): boolean {
  * Throws ClaimLedgerUnavailableError when the row cannot be written.
  */
 function commitJobVerdict(reservation: ClaimReservation, job: FullScanJob, index: number, verdict: VerificationResult): void {
-  const claim = committedClaim(job.factIds[index] ?? verdict.claimId, verdict, job.provider);
+  const claim = committedClaim(factIdsOf(job)[index] ?? verdict.claimId, verdict, job.provider);
   if (claim) reservation.commit(jobRecordScanId(job.jobId), [claim]);
-}
-
-/**
- * Voids for verdicts their owner can never see. Called when the owner is
- * answered `resultAvailable: false` for a job reloaded after a restart (the
- * verdicts were lost with the process) or `job_lost`. Every usage row the owner
- * committed for the job is cancelled, once (a void identifier already recorded
- * is skipped), except a claim a poll or stop returned to the owner (`served`,
- * the job's served marks): a served claim is never voided. `'all'` is a ledger
- * row written before served marks whose result was served: nothing is voided.
- * A failed job commits nothing, so it has nothing to void. With the meter off
- * nothing is appended to the usage record, voids included.
- */
-function voidUnseenResult(jobId: string, keyId: string, served: ReadonlySet<string> | 'all'): void {
-  if (served === 'all' || !isClaimMeterEnabled()) return;
-  getClaimMeter().voidScan(keyId, jobRecordScanId(jobId), new Date(), served);
 }
 
 // ── Routes ──────────────────────────────────────────────────────────────────
@@ -324,26 +304,31 @@ function sendLookup(reply: FastifyReply, jobId: string, keyId: string, stop: boo
   const store = getFullScanJobStore();
   const found = store.lookup(jobId, keyId);
   if (found.kind === 'error') {
-    if (found.error === 'job_lost') voidUnseenResult(jobId, keyId, store.servedClaimIds(jobId, keyId));
+    // A job from before started lines: nothing but this question names it (cancelAfterRestart).
+    if (found.error === 'job_lost') store.cancelUnseen(jobId, keyId);
     return reply.status(found.statusCode).send({ error: found.error });
   }
   if (found.kind === 'row') {
     const view = describeLedgerRow(found.row);
-    voidUnseenResult(jobId, keyId, found.row.resultServedAt !== undefined ? 'all' : store.servedClaimIds(jobId, keyId));
+    if (found.row.resultServedAt === undefined) store.cancelUnseen(jobId, keyId);
     if (rowRecordedNothing(found.row)) return reply.status(503).send({ error: 'ledger_unavailable', job: view });
     return reply.status(200).send(view);
   }
   if (stop) store.stop(found.job);
-  const view = describeJob(found.job);
+  const view = packedView(found.job);
   // No verdict could be recorded (the first usage row failed): nothing to serve.
-  if (recordedNothing(found.job)) return reply.status(503).send({ error: 'ledger_unavailable', job: view });
+  if (recordedNothing(found.job)) return reply.status(503).send({ error: 'ledger_unavailable', job: unpacked(view) });
   // The committed verdicts in this answer are recorded as served before it is sent, so a
   // restart never voids them. A mark that cannot be written fails closed: no verdict is returned.
   const served = view.progress.filter((p) => p.status === 'served').map((p) => p.claimId);
   if (served.length > 0 && !store.markClaimsServed(found.job, served)) {
     return reply.status(503).send({ error: 'ledger_unavailable' });
   }
-  return reply.status(200).send(view);
+  // Its owner has the result once the last of it is written, not before.
+  const { job } = found;
+  if (job.finishedAt !== undefined) reply.raw.once('finish', () => { job.fetchedAt ??= Date.now(); });
+  // Written as the caller reads it: with the passages of its sources a result can be many megabytes.
+  return reply.status(200).type('application/json; charset=utf-8').send(jsonStream(view));
 }
 
 export async function fullScanRoutes(fastify: FastifyInstance): Promise<void> {
@@ -359,7 +344,18 @@ export async function fullScanRoutes(fastify: FastifyInstance): Promise<void> {
       const provider = request.body.provider ?? 'gemini';
       const keyId = request.keyId ?? 'unknown';
       const startedAt = Date.now();
-      const { outcome, legs } = await captureOutcome(() => extractForFullScan(text, provider));
+      const person = scanPersonOf(request);
+      let place: Place | undefined;
+      const { outcome, legs } = await captureOutcome(() => withPlace(person, async () => {
+        const sentences = await sentenceCount(text);
+        if (sentences > MAX_SENTENCES) throw new ExtractionError('text_too_demanding');
+        // Before a model is asked: a place for the quote, and a look whether its scan would find one.
+        place = getFullScanJobStore().placeForEstimate(person, sentences);
+        return extractForFullScan(text, provider);
+      }));
+      if (outcome.ok === false) place?.free();
+      // Refused before a model was asked: there is no cost to record.
+      if (outcome.ok === false && legs.length === 0 && isRefusedText(outcome.error)) return sendExtractionFailed(reply, outcome.error);
       logFullScanCost(legs, {
         text,
         provider,
@@ -388,7 +384,7 @@ export async function fullScanRoutes(fastify: FastifyInstance): Promise<void> {
         factClaims: outcome.value.factClaims,
         notCheckable: outcome.value.notCheckable,
         units: outcome.value.units,
-      });
+      }, place!);
       return reply.status(200).send({
         estimateId: estimate.estimateId,
         factClaims: estimate.factClaims,
@@ -438,34 +434,51 @@ export async function fullScanRoutes(fastify: FastifyInstance): Promise<void> {
       // A job whose terminal row cannot reach the disk would read as job_lost after a
       // restart and be refunded in full although served: refuse it before any spend.
       if (!store.ledgerWritable()) return reply.status(503).send({ error: 'ledger_unavailable' });
-      // The monthly-cap check again, in this synchronous step, so the check and the
-      // count below cannot be split by another start (the prehandler refuses earlier).
-      if (!admitMonthlyScans(request, reply, 1)) return reply;
-      // The claim meter reserves the estimate's fact claims (an estimate reserves nothing).
-      // A coverage re-check is never billed, but it is held here as if billable, so a key
-      // that could not afford the scan with its re-checks counted is refused; its hold is
-      // released unbilled when the job ends (onTerminal).
-      const metered = reserveClaimsFor(request.keyId, estimate.factClaims);
-      if (metered.ok === false) return reply.status(metered.statusCode).send(metered.body);
+      // Its places until its result ends, before anything is reserved or written down.
+      const person = personOf(request);
+      const place = store.placeForJob(person, estimate.factClaims);
+      let started = false;
+      try {
+        // The monthly-cap check again, in this synchronous step, so the check and the
+        // count below cannot be split by another start (the prehandler refuses earlier).
+        if (!admitMonthlyScans(request, reply, 1)) return reply;
+        // The claim meter reserves the estimate's fact claims (an estimate reserves nothing).
+        // A coverage re-check is never billed, but it is held here as if billable, so a key
+        // that could not afford the scan with its re-checks counted is refused; its hold is
+        // released unbilled when the job ends (onTerminal).
+        const metered = reserveClaimsFor(request.keyId, estimate.factClaims);
+        if (metered.ok === false) return reply.status(metered.statusCode).send(metered.body);
 
-      const job = store.startJob(estimate, {
-        idempotencyKey,
-        tier: resolveEntitledTier(keyId, request.headers['x-user-tier']),
-        spendCapTier: resolveSpendCapTier(request.keyId, request.headers['x-user-tier']),
-      });
-      const reservation = metered.reservation;
-      if (reservation) {
-        job.metered = true;
-        job.onVerdict = (running, index, verdict) => commitJobVerdict(reservation, running, index, verdict);
-        // Every verdict was committed as it landed; what is still held is released.
-        job.onTerminal = () => reservation.release();
+        const jobId = newJobId();
+        if (!store.recordStarted(jobId, keyId)) {
+          metered.reservation?.release();
+          return reply.status(503).send({ error: 'ledger_unavailable' });
+        }
+        started = true;
+        const job = store.startJob(estimate, {
+          jobId,
+          person,
+          place,
+          idempotencyKey,
+          tier: resolveEntitledTier(keyId, request.headers['x-user-tier']),
+          spendCapTier: resolveSpendCapTier(request.keyId, request.headers['x-user-tier']),
+        });
+        const reservation = metered.reservation;
+        if (reservation) {
+          job.metered = true;
+          job.onVerdict = (running, index, verdict) => commitJobVerdict(reservation, running, index, verdict);
+          // Every verdict was committed as it landed; what is still held is released.
+          job.onTerminal = () => reservation.release();
+        }
+        // Counted here, once per job, when it is admitted, whatever its outcome: the
+        // server.ts onResponse hook counts only /scan and /scan/upload. Settling only
+        // served work needs the allowance reserved at admission, which is not built yet.
+        getUsageMeter().increment(keyId);
+        store.enqueue(job, (queued) => runFullScanJob(store, queued));
+        return reply.status(202).send(accepted({ jobId: job.jobId, estimateId, units: job.charged, factClaims: job.factClaims }));
+      } finally {
+        if (!started) place.free();
       }
-      // Counted here, once per job, when it is admitted, whatever its outcome: the
-      // server.ts onResponse hook counts only /scan and /scan/upload. Settling only
-      // served work needs the allowance reserved at admission, which is not built yet.
-      getUsageMeter().increment(keyId);
-      store.enqueue(job, (queued) => runFullScanJob(store, queued));
-      return reply.status(202).send(accepted({ jobId: job.jobId, estimateId, units: job.charged, factClaims: job.factClaims }));
     },
   );
 

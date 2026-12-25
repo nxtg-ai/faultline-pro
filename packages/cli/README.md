@@ -46,7 +46,7 @@ Set `FAULTLINE_API_KEY` to run `scan --input`, `scan --file` and `guard` on the 
 Faultline decomposes AI-generated text into atomic claims, then runs a four-phase forensic pipeline:
 
 1. **Extract** — Break text into atomic claims classified by type (fact, interpretation, opinion) and importance (1--5).
-2. **Verify** — Search the web for each claim and judge it on the sources found. Produce a verdict (supported, contradicted, mixed, unverified) with a calibrated confidence score. A claim with no source found reads unverified.
+2. **Verify** — Search the web for each claim and judge it on the sources found. Produce a verdict (supported, contradicted, mixed, unverified). A claim with no source found reads unverified.
 3. **Synthesize** — Score overall risk (Low / Medium / High / Critical). Detect the weakest-link claim. Map claim dependencies into a graph.
 4. **Refine** — Classify under EU AI Act risk tiers. Generate a critique of failed claims and an improved prompt that forces rigor.
 
@@ -58,12 +58,11 @@ Faultline decomposes AI-generated text into atomic claims, then runs a four-phas
 
 - Atomic claim extraction with type classification (fact / interpretation / opinion)
 - Checks up to 8 claims a scan against web sources
-- Confidence calibration (0--100)
 - Weakest-link detection — find the claim that most undermines the argument
 - Claim dependency graph (Mermaid output)
 - Cross-scan claim trending and frequency tracking
 - Verdict-change alerts (verified to unverified flips)
-- Claim attribution chain with provenance confidence score
+- Claim attribution chain: the scans a claim was seen in and the sources found
 
 ### Evidence and Sources
 
@@ -79,7 +78,7 @@ Faultline decomposes AI-generated text into atomic claims, then runs a four-phas
 ### Compliance
 
 - EU AI Act risk classification (Article 6/9/13/14/15, Annex III)
-- EU AI Act full PDF report generation (`POST /scan/eu-report`)
+- PDF of what a scan found, sorted by EU AI Act article (`POST /scan/eu-report`); no assessment of an AI system
 - SARIF output for GitHub Code Scanning
 
 ### Providers
@@ -145,7 +144,9 @@ Switch providers with `--provider <name>`. No code changes required.
 
 ## EU AI Act Compliance
 
-Faultline classifies AI outputs by EU AI Act risk tier. High-risk outputs (Article 6 / Annex III) receive article-level findings with recommended mitigations. `POST /scan/eu-report` generates an audit-ready PDF covering Articles 6, 9, 13, 14, and 15.
+Faultline classifies AI outputs by EU AI Act risk tier. High-risk outputs (Article 6 / Annex III) receive article-level findings with recommended mitigations. `POST /scan/eu-report` generates a PDF with sections for Articles 6, 9, 13, 14, and 15.
+
+**What they do not show.** These reports show what the scan found in one text, sorted by article. They are not an assessment of your AI system. An article the text says nothing about can still read COMPLIANT or PASS, and it counts in the score; read that as "nothing found in this text".
 
 The EU AI Act's high-risk AI system requirements take effect when the regulation enters force. Faultline maps each verified claim to the applicable risk tier and surfaces the triggered articles with evidence.
 

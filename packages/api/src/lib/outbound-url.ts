@@ -215,10 +215,19 @@ function assertHostnameAllowed(host: string): void {
   }
 }
 
+/** How long the lookup of one name may take. */
+const LOOKUP_LIMIT_MS = 4_000;
+
+function withinLimit<T>(work: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('the lookup took too long')), LOOKUP_LIMIT_MS); });
+  return Promise.race([work, late]).finally(() => clearTimeout(timer));
+}
+
 async function resolveAll(host: string): Promise<ResolvedAddress[]> {
   let addresses: ResolvedAddress[];
   try {
-    addresses = await resolver(host);
+    addresses = await withinLimit(resolver(host));
   } catch {
     throw new OutboundUrlBlockedError(`host ${host} could not be resolved`);
   }

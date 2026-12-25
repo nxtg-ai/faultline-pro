@@ -14,6 +14,10 @@
 import { randomUUID } from 'node:crypto';
 import { scanInRequestMode } from '../lib/grounding.js';
 import { scanWithSpend } from '../lib/scan-spend.js';
+import { PackedJson } from '../lib/packed-json.js';
+import { BusyError } from '../lib/extraction-failure.js';
+import { personOfKey } from '../lib/person.js';
+import { places, type Place } from './places.js';
 import { getNotificationStore, type NotificationEventType } from './notifications.js';
 import { fetchOutbound, fetchOutboundFollow } from '../lib/outbound-url.js';
 import { keyIsLive, sanitizeErrorText } from './webhooks.js';
@@ -74,7 +78,21 @@ export interface CreateScheduleInput {
   maxRuns?:     number;
 }
 
-const MAX_SCHEDULES  = 500;
+/** The most of a page that is read: four bytes for each of the 50,000 characters scanned. */
+const MAX_PAGE_BYTES = 200_000;
+
+/** The first `maxBytes` of a response as text; the rest is not read. */
+async function textUpTo(res: Response, maxBytes: number): Promise<string> {
+  if (!res.body) return '';
+  const parts: Uint8Array[] = [];
+  let size = 0;
+  for await (const part of res.body as unknown as AsyncIterable<Uint8Array>) {
+    parts.push(part);
+    size += part.byteLength;
+    if (size >= maxBytes) break;
+  }
+  return new TextDecoder().decode(Buffer.concat(parts).subarray(0, maxBytes));
+}
 const MAX_HISTORY    = 20;
 
 // ── Cron parser ───────────────────────────────────────────────────────────────
@@ -178,28 +196,28 @@ export function nextCronTime(cron: string, after: Date = new Date()): Date | nul
 
 class ScheduleStore {
   private schedules: Map<string, Schedule> = new Map();
+  private held: Map<string, Place> = new Map();
   /**
    * The spend-gate tier each schedule was created with, kept off the Schedule so
    * no response shows it. A schedule with none counts as capped.
    */
   private tiers: Map<string, ManagedScanCostEvent['tier']> = new Map();
 
-  create(input: CreateScheduleInput, keyId: string, spendCapTier?: ManagedScanCostEvent['tier']): Schedule {
-    if (this.schedules.size >= MAX_SCHEDULES) {
-      throw new Error(`Schedule limit reached (max ${MAX_SCHEDULES}).`);
-    }
+  create(input: CreateScheduleInput, keyId: string, spendCapTier?: ManagedScanCostEvent['tier'], person = personOfKey(keyId)): Schedule {
     const validation = parseCron(input.cron);
     if (!validation.valid) throw new Error(validation.error);
     if (!input.text && !input.url) throw new Error('Either text or url is required.');
 
     const now = new Date();
     const nextRun = nextCronTime(input.cron, now);
+    const packed = input.text === undefined ? undefined : PackedJson.of(input.text);
     const schedule: Schedule = {
       id:           randomUUID(),
       name:         input.name.trim(),
       description:  input.description?.trim() ?? '',
       cron:         input.cron.trim(),
-      text:         input.text,
+      /** Kept packed, opened when it is read. */
+      get text() { return packed?.value(); },
       url:          input.url,
       provider:     input.provider ?? 'gemini',
       notifyEmail:  input.notifyEmail,
@@ -214,6 +232,9 @@ class ScheduleStore {
       runCount:     0,
       history:      [],
     };
+    const place = places.standing.take(1, person);
+    if (place === undefined) throw new BusyError(3_600, 'There is no place for another schedule. Delete one first.');
+    this.held.set(schedule.id, place);
     this.schedules.set(schedule.id, schedule);
     if (spendCapTier) this.tiers.set(schedule.id, spendCapTier);
     return schedule;
@@ -255,6 +276,8 @@ class ScheduleStore {
 
   delete(id: string): boolean {
     this.tiers.delete(id);
+    this.held.get(id)?.free();
+    this.held.delete(id);
     return this.schedules.delete(id);
   }
 
@@ -264,8 +287,7 @@ class ScheduleStore {
     let count = 0;
     for (const [id, s] of this.schedules) {
       if (keySet.has(s.keyId)) {
-        this.schedules.delete(id);
-        this.tiers.delete(id);
+        this.delete(id);
         count++;
       }
     }
@@ -278,8 +300,14 @@ class ScheduleStore {
     return Array.from(this.schedules.values()).filter(s => keySet.has(s.keyId));
   }
 
+  /** Its run is put in line now: from here on it is due at its next time. */
+  planNext(id: string): void {
+    const s = this.schedules.get(id);
+    if (s) s.nextRunAt = nextCronTime(s.cron)?.toISOString() ?? null;
+  }
+
   /**
-   * Record a run, update nextRunAt, and check maxRuns. A skipped run (refused
+   * Record a run and check maxRuns. A skipped run (refused
    * before it started) is recorded but does not count toward maxRuns.
    */
   recordRun(id: string, result: Omit<ScheduleRunResult, 'runId'>, options: { skipped?: boolean } = {}): void {
@@ -291,7 +319,6 @@ class ScheduleStore {
     s.lastResult  = run;
     s.lastRunAt   = run.ranAt;
     if (!options.skipped) s.runCount++;
-    s.nextRunAt   = nextCronTime(s.cron)?.toISOString() ?? null;
     s.updatedAt   = new Date().toISOString();
     if (s.maxRuns > 0 && s.runCount >= s.maxRuns) {
       s.status = 'completed';
@@ -299,7 +326,7 @@ class ScheduleStore {
   }
 
   reset(): void {
-    this.schedules = new Map();
+    for (const id of [...this.schedules.keys()]) this.delete(id);
     this.tiers = new Map();
   }
 }
@@ -310,6 +337,7 @@ export function getScheduleStore(): ScheduleStore {
   return instance;
 }
 export function resetScheduleStore(): void {
+  instance?.reset();
   instance = new ScheduleStore();
 }
 
@@ -333,11 +361,37 @@ class ScheduleRunner {
       if (schedule.status !== 'active') continue;
       if (!schedule.nextRunAt) continue;
       if (new Date(schedule.nextRunAt).getTime() > now) continue;
+      getScheduleStore().planNext(schedule.id);
       void this.runSchedule(schedule).catch(() => undefined);
     }
   }
 
-  async runSchedule(schedule: Schedule): Promise<void> {
+  private readonly atWork = new Set<string>();
+
+  /** True while a run of it waits for its turn or is at work. */
+  isAtWork(id: string): boolean {
+    return this.atWork.has(id);
+  }
+
+  /**
+   * Run it when its turn comes. One that is still in line or at work is not started again,
+   * and one that was paused meanwhile is not run, unless somebody asked for this run (`byHand`).
+   */
+  async runSchedule(schedule: Schedule, byHand = false): Promise<void> {
+    if (this.atWork.has(schedule.id)) return;
+    this.atWork.add(schedule.id);
+    const place = await places.background.turn();
+    try {
+      // Deleted or paused while it waited: nothing runs, nothing is billed.
+      const now = getScheduleStore().get(schedule.id);
+      if (now !== undefined && (byHand || now.status !== 'paused')) await this.runInPlace(schedule);
+    } finally {
+      place.free();
+      this.atWork.delete(schedule.id);
+    }
+  }
+
+  private async runInPlace(schedule: Schedule): Promise<void> {
     const start = Date.now();
     const ranAt = new Date().toISOString();
     let inputText: string;
@@ -368,8 +422,7 @@ class ScheduleRunner {
           headers: { 'User-Agent': 'Faultline-Pro/2.0 scan-scheduler' },
         });
         if (!res.ok) throw new Error(`URL fetch failed: ${res.status} ${res.statusText}`);
-        inputText = await res.text();
-        inputText = inputText.slice(0, 50_000); // cap at 50K chars
+        inputText = (await textUpTo(res, MAX_PAGE_BYTES)).slice(0, 50_000); // cap at 50K chars
         inputSource = 'url';
       } else {
         inputText = schedule.text ?? '';
@@ -379,7 +432,7 @@ class ScheduleRunner {
 
       // Each run is metered against the schedule's key; over its cap the run fails unscanned.
       const result = await meteredScan(schedule.keyId, ENGINE_VERIFY_CAP, randomUUID(), schedule.provider,
-        () => scanWithSpend({ text: inputText, provider: schedule.provider, keyId: schedule.keyId }, () => scanInRequestMode(inputText, schedule.provider)));
+        () => scanWithSpend({ text: inputText, provider: schedule.provider, keyId: schedule.keyId, placed: true }, () => scanInRequestMode(inputText, schedule.provider)));
       const durationMs = Date.now() - start;
       const runResult: Omit<ScheduleRunResult, 'runId'> = {
         ranAt,

@@ -7,7 +7,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
-## [v0.13.0] — 2026-12-24
+## [v0.13.0] — 2026-12-29
 
 The `faultline-mcp` bin starts as before: `npx -y -p @nxtg/faultline faultline-mcp`, with `FAULTLINE_API_KEY` for the hosted API.
 
@@ -32,6 +32,7 @@ The `faultline-mcp` bin starts as before: `npx -y -p @nxtg/faultline faultline-m
 
 ### Added
 
+- **The hosted API says what to do when it does not take a text.** `extraction_failed` has two more reasons, each with a `message` in one sentence: `text_too_demanding` (422), send the text in smaller parts; `busy` (503, with `Retry-After`), try again in a minute. Nothing is checked and nothing is charged. A deep scan takes at most 5,000 sentences; 50,000 characters of prose have 300 to 1,000.
 - **The hosted judge may use what it knows beside the sources.** Told to judge from the excerpts alone, it took another company's figure for this one's. `contradicted` needs a source about the very same subject and time and a claim the model does not know to be right; where sources and knowledge disagree, it reads `mixed`. A verdict still needs a source. Consensus votes are unchanged.
 - **"Contradicted" stands only on evidence about the same subject and time.** A claim the judge calls contradicted gets one more question: is that evidence about the very thing the claim is about, in the year it speaks of? If not, or if the text does not say what the claim is about, it reads `unverified`, keeps its sources and is not billed. If no answer comes, the claim was not checked. Beside it a second opinion looks the fact up with a search of its own, shown neither the first sources nor the reason. When the first evidence is about something else and the second search has a page that states the fact, that decides, either way. When both are about the same thing and the second opinion holds the claim to be right, it reads `mixed` with a note that says whether a page was found, never contradicted; when the first source only rounds the text's figure ("10%" for "10.3%") and the second search has a page, it reads `supported` on that page. A supported claim with an open figure far from the one found ("over 11 million" when it is 1.4 billion) gets one question too, and reads contradicted when its figure misleads.
 - **A claim that cites its own source can be searched.** The address went into the search words, the search found nothing, and the claim read "the source search failed". A link is now read as its text and a bare address left out. Under a "Sources" or "References" heading, a line of the list ("Harbour Museum: [The raising](https://...) (divers)") is no claim.
@@ -52,10 +53,18 @@ The `faultline-mcp` bin starts as before: `npx -y -p @nxtg/faultline faultline-m
 - **AI-tool citation codes and invisible characters are removed before extraction.** ChatGPT's citation spans, `citeturn...`, `genui{...}`, `oaicite` and `【n†source】` marks, private-use and zero-width characters. Joiners that shape a word (Persian, Hindi, joined emoji) stay.
 - **A blank line, a list item and a markdown heading end a sentence.** A list of links, a heading or a line with no full stop was joined to the next sentence and checked with it. Headings and bare source names are not checked.
 - Link, label and marker patterns are read in linear time, so a text of brackets or a long list of links cannot hold a scan up.
+- **How long the hosted API keeps a deep scan's result:** one hour after you first fetched it whole, and 24 hours after its end if you have not. Before, 24 hours from its start. Keep the result when you get it; its counts stay. A claim you were never shown is not charged when the result ends, also after a restart, without you asking.
+- **What one key can have at the same time is written down** (`docs/INTEGRATION.md`): 15 scans at work, 3 files waiting, 1 archive, 20 estimates, 100 queued scans, 20 schedules and recurring jobs. More is refused at once with `busy`, before anything is spent. The last 500 finished queued scans are kept (before, 1,000), so fetch yours soon.
+- The hosted API reads texts and files in processes of their own, and keeps texts and results compressed. An ordinary phone photo and a page scanned in colour at 600 dpi can be read; a picture that is too large is told so.
+- A text that quotes a code block marked `json` is read whole.
+- Every scan route answers a failed extraction the same way as `POST /scan`: `extraction_failed` with its reason, `502`, or `422` when the text states no fact. `POST /scan/deep` and the upload, report, comparison and gate routes answered `500`.
+- A second `POST /schedules/:id/trigger` while a run of that schedule is waiting or at work answers `409`.
 - `claim_verified` events of a streamed scan no longer carry the internal `sourceSentences` field.
 
 ### Fixed
 
+- **Small PDF files can be read.** One under about 4 KB failed with "bad XRef entry".
+- **The readmes no longer promise a calibrated confidence score.** The number a report prints as `confidence` is a fixed value for the claim's EU AI Act category, not a measure of how sure the verdict is. The README says so beside its example, which is now output of a real run.
 - **A Perplexity scan is no longer called ungrounded.** Perplexity searches the web on every call and its pages were already returned as sources, but the MCP result said `grounded: false` and "these verdicts carry no evidence", and the MCP start message and `faultline guard` warned the same. All three now treat Perplexity as they treat Gemini. OpenAI and Claude keep the warning. On the hosted API the label now follows the provider that ran: below Enterprise the API runs Gemini whatever provider is named, and such a result was called ungrounded. No verdict or source changes.
 - **The plan table in the npm README says what the pricing page says.** SSO, custom frameworks, "all providers" and API access as a plan feature are gone; an API key is sold apart and issued by hand during alpha. The root README no longer says that Pro includes a key.
 - **Nothing is checked that the text does not say.** The extraction model could turn a linked source into a cited work, with a title read from the link's address and an invented year, and the claim was then marked contradicted although the writer cited no such work. A citation is now kept only with the title, authors and year the text gives outside link addresses, and any other claim holding a name or number the text does not hold is dropped; the sentence it came from is checked as written, unbilled.

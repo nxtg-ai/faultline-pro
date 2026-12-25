@@ -86,6 +86,14 @@ import { describeJob, type FullScanJob } from '../src/store/full-scan-jobs.js';
 import { resetProviderSpendLedger } from '../src/store/provider-spend.js';
 import { resetCostStore } from '../src/store/costs.js';
 import { resetGroundingAllowanceLedger } from '../src/store/grounding-allowance.js';
+import { PackedJson } from '../src/lib/packed-json.js';
+
+/** Make a queued item a completed one holding `result`, as one written before the rule. */
+function completeWith(id: string, result: Record<string, unknown>): void {
+  getScanQueue().cancel(id);
+  const { items } = getScanQueue() as unknown as { items: Map<string, { status: string; result?: PackedJson }> };
+  Object.assign(items.get(id)!, { status: 'completed', result: PackedJson.of(result) });
+}
 // These tests cover the cache, billing and ledger on a named non-Gemini provider,
 // which only an Enterprise plan may name. Provider entitlement is tested in
 // provider-entitlement.test.ts, so it is a pass-through here.
@@ -199,9 +207,9 @@ describe('scan cache: a legacy cached scan is served under the rule', () => {
     // A second read sees the raw entry again: the guard did not rewrite it.
     const again = getScanCache().get(caller, TEXT, 'openai');
     expectAllAbstained(again!.result.verifications);
-    const raw = (getScanCache() as unknown as { store: Map<string, { result: Record<string, any> }> }).store;
+    const raw = (getScanCache() as unknown as { store: Map<string, { result: PackedJson<Record<string, any>> }> }).store;
     const entry = [...raw.values()][0];
-    expect(entry.result.verifications.c1.status).toBe('supported');
+    expect(entry.result.value().verifications.c1.status).toBe('supported');
   });
 
   it('POST /scan cache HIT and its webhook payload carry unverified with noSourceAbstain', async () => {
@@ -255,8 +263,8 @@ describe('stored-scan store: a legacy stored scan is read under the rule', () =>
     const listed = getScanStore().list(keyId);
     expect(listed).toHaveLength(1);
     expectAllAbstained(listed[0].result.verifications);
-    const raw = (getScanStore() as unknown as { scans: Array<{ result: Record<string, any> }> }).scans;
-    expect(raw[0].result.verifications.c1.status).toBe('supported');
+    const raw = (getScanStore() as unknown as { scans: Array<{ result: PackedJson<Record<string, any>> }> }).scans;
+    expect(raw[0].result.value().verifications.c1.status).toBe('supported');
   });
 
   it('GET /scan/report/pdf/:id renders the claims as unverified', async () => {
@@ -300,9 +308,7 @@ describe('scan queue: a legacy queued result is read under the rule', () => {
   function queueLegacy(): string {
     const item = getScanQueue().enqueue(keyId, 1, TEXT, 'openai');
     // A completed item holding a result written before the rule.
-    getScanQueue().cancel(item.id);
-    item.status = 'completed';
-    item.result = legacyResult();
+    completeWith(item.id, legacyResult());
     return item.id;
   }
 
@@ -312,8 +318,8 @@ describe('scan queue: a legacy queued result is read under the rule', () => {
     const listed = getScanQueue().list(keyId);
     expect(listed).toHaveLength(1);
     expectAllAbstained((listed[0].result as { verifications: unknown }).verifications);
-    const raw = (getScanQueue() as unknown as { items: Map<string, { result: Record<string, any> }> }).items;
-    expect(raw.get(id)!.result.verifications.c1.status).toBe('supported');
+    const raw = (getScanQueue() as unknown as { items: Map<string, { result: PackedJson<Record<string, any>> }> }).items;
+    expect(raw.get(id)!.result.value().verifications.c1.status).toBe('supported');
   });
 
   it('GET /queue/scans/:id and GET /queue/scans serve unverified with noSourceAbstain', async () => {
@@ -351,7 +357,7 @@ describe('full-scan job store: a legacy verdict is read under the rule', () => {
     expect(view.units.served).toBe(0);
     expectAllAbstained(view.result!.verifications);
     // The job keeps what was recorded.
-    expect(job.verdicts[0]!.status).toBe('supported');
+    expect((job.verdicts[0] as VerificationResult).status).toBe('supported');
   });
 });
 
@@ -416,14 +422,12 @@ describe('every store that holds scan results or verdicts guards its reads', () 
     getScanCache().set(caller, TEXT, 'openai', legacyResult());
     const stored = getScanStore().record(keyId, TEXT, legacyResult());
     const item = getScanQueue().enqueue(keyId, 1, TEXT, 'openai');
-    getScanQueue().cancel(item.id);
-    item.status = 'completed';
-    item.result = legacyResult();
+    completeWith(item.id, legacyResult());
 
     const results = [
-      ...readsOf(getScanCache(), ['set', 'flush', 'reset'], [[caller, TEXT, 'openai']]),
-      ...readsOf(getScanStore(), ['record', 'reset'], [[stored.id], [keyId], []]),
-      ...readsOf(getScanQueue(), ['enqueue', 'cancel', 'tick', 'start', 'stop', 'reset', 'dequeueNext', 'processItem', 'pruneCompleted'], [[item.id], [keyId], []]),
+      ...readsOf(getScanCache(), ['set', 'flush', 'reset', 'drop'], [[caller, TEXT, 'openai']]),
+      ...readsOf(getScanStore(), ['record', 'reset', 'dropOldest'], [[stored.id], [keyId], []]),
+      ...readsOf(getScanQueue(), ['enqueue', 'cancel', 'tick', 'start', 'stop', 'reset', 'dequeueNext', 'processItem', 'pruneCompleted', 'drop', 'dropOldestFinished'], [[item.id], [keyId], []]),
     ];
     expect(results.map((r) => r.method)).toEqual(expect.arrayContaining(['get', 'getById', 'list']));
     expect(results.filter((r) => r.leaked > 0)).toEqual([]);
@@ -431,9 +435,10 @@ describe('every store that holds scan results or verdicts guards its reads', () 
 
   it('the scan cache, stored-scan and queue read methods return through the guard', () => {
     const src = (f: string) => readFileSync(join(STORE_DIR, f), 'utf8');
-    expect(src('cache.ts')).toMatch(/return \{ result: abstainScanWithoutSource\(entry\.result\)/);
-    expect(src('scans.ts')).toMatch(/slice\(-limit\)\.map\(guarded\)/);
-    expect(src('scans.ts')).toMatch(/: guarded\(entry\)/);
+    expect(src('cache.ts')).toMatch(/return \{ result: abstainScanWithoutSource\(entry\.result\.value\(\)\)/);
+    expect(src('scans.ts')).toMatch(/slice\(-limit\)\.map\(opened\)/);
+    expect(src('scans.ts')).toMatch(/: opened\(entry\)/);
+    expect(src('scans.ts')).toMatch(/=>\s*guarded\(\{ id/);
     expect(src('scan-queue.ts')).toMatch(/: guardedItem\(item\)/);
     expect(src('scan-queue.ts')).toMatch(/\.map\(guardedItem\)/);
   });

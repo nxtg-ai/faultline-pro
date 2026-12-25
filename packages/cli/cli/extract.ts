@@ -28,7 +28,8 @@ export function mimeFromExtension(ext: string): string {
  */
 export async function extractTextFromBuffer(buffer: Buffer, mimetype: string): Promise<string> {
   if (mimetype === 'application/pdf') {
-    const data = await (pdf as (buf: Buffer) => Promise<{ text: string }>)(buffer);
+    // Not the Buffer: the PDF reader copies parts with slice(), which on a Buffer copies nothing, and small files then fail.
+    const data = await (pdf as (file: Uint8Array) => Promise<{ text: string }>)(Uint8Array.from(buffer));
     const text = data.text.trim();
     if (!text) throw new Error('PDF contains no extractable text.');
     return text.slice(0, TEXT_LIMIT);

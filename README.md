@@ -43,10 +43,10 @@ The hosted API ships three governance records as code: a risk register export (`
 | Capability | Description |
 |---|---|
 | Atomic claim extraction | Decomposes AI output into fact / opinion / interpretation with importance scoring |
-| Per-claim verification | Verdict: supported / contradicted / mixed / unverified + confidence score |
+| Per-claim verification | Verdict: supported / contradicted / mixed / unverified, with the sources found |
 | Scan comparison | `POST /scan/compare` + `faultline compare` — new/removed claims, verdict changes, trust score delta |
-| CI gate | `faultline compliance-report --ci` exits 1 when the scan's overall risk is high or critical, an article check in the report has failed, the report's domain checklist item has not passed, or the report score is below `--threshold`; `--strict` also fails on partly met article checks and on checklist items not assessed. Otherwise it exits 0 |
-| Weakest-link detection | Per-claim fragility scoring — finds the claim that most undermines the argument |
+| CI gate | `faultline compliance-report --ci` exits 1 when the scan's overall risk is high or critical, an article check in the report has failed, the report's domain checklist item has not passed, or the report score is below `--threshold`; `--strict` also fails on partly met article checks and on checklist items not assessed. Otherwise it exits 0. It reports what the scan found in one text, not an assessment of your AI system: an article the text says nothing about can still read COMPLIANT and counts in the score |
+| Weakest-link detection | Finds the claim that most undermines the argument |
 | Claim dependency graph | Mermaid and Graphviz DOT visualizations |
 | Rules engine | YAML-defined rules; built-in PII, bias, toxicity rulesets |
 | CI gate | `--fail-on high` returns exit code 1; SARIF output for GitHub Code Scanning |
@@ -146,17 +146,23 @@ export GEMINI_API_KEY="your-key"
 npx @nxtg/faultline scan --input your-ai-output.txt --provider gemini
 ```
 
-**Expected output (excerpt):**
+**Example.** The text checked, on 2026-12-24:
+
+> We moved the build to Node.js 22, which became the long-term support release in October 2024. The database now runs on PostgreSQL 17, released in September 2024. We also moved to Python 3.13, which removed the global interpreter lock by default.
+
+The output (excerpt; the wording, and sometimes a verdict, changes from run to run):
 
 ```
 Provider:     Google Gemini
 Overall Risk: HIGH
 
 --- Claim Verifications ---
-  [OK] c1: supported     — Confirmed by census data. (confidence: 0.82)
-  [!!] c2: contradicted  — Audit found significant bias. (confidence: 0.91)
-  [??] c3: mixed         — Evidence varies by region. (confidence: 0.63)
+  [OK] c2: supported — Multiple search findings confirm that PostgreSQL 17 was officially released on September 26, 2024, directly supporting the claim. (confidence: 0.30)
+  [--] c1: unverified — First-person claim: the text does not name the speaker, so no source can be tied to them. (confidence: 0.30)
+  [!!] c3: contradicted — The search findings clearly refute the claim, showing that Python 3.13 made the removal of the global interpreter lock an optional, experimental feature rather than removing it by default. (confidence: 0.85)
 ```
+
+The number after `confidence` does not say how sure the verdict is. It is a fixed value that belongs to the claim's EU AI Act category: 0.30 for an ordinary supported claim, 0.85 for an ordinary contradicted one.
 
 **Other providers:**
 
@@ -280,7 +286,7 @@ Input: AI-generated text / PDF / image
   │
   ▼ Verify
   Per-claim verdict (supported / contradicted / mixed / unverified)
-  Confidence score (0.0–1.0)
+  Sources found for the claim
   │
   ▼ Synthesize
   Weakest-link detection — which claim collapses the argument?
@@ -299,7 +305,7 @@ packages/
 │   ├── providers/        # Gemini, Claude, OpenAI, Perplexity, Mock adapters
 │   ├── compliance/       # EU AI Act risk categories
 │   ├── rules/            # Rule engine (PII, bias, shell injection…)
-│   ├── analysis/         # Weakest-link scoring, claim graph
+│   ├── analysis/         # Weakest link, claim graph
 │   ├── history/          # Scan history store
 │   ├── consensus/        # Multi-model consensus engine
 │   └── templates/        # Red-team prompt template library
@@ -480,7 +486,6 @@ Promptfoo tests your prompts. DeepEval scores your RAG pipeline. **Faultline aud
 |---|---|---|---|
 | Decomposes AI output into atomic claims | Yes | No | No |
 | Verifies claims against live evidence | Yes | No | No |
-| Confidence calibration per claim | Yes | No | No |
 | Weakest-link detection | Yes | No | No |
 | Claim dependency graph | Yes | No | No |
 | Scan comparison (diff two outputs) | Yes | No | No |

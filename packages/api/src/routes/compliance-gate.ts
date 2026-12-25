@@ -11,6 +11,7 @@ import { scan } from '@nxtg/faultline/cli/scan.js';
 import { scanInRequestMode } from '../lib/grounding.js';
 import { commitClaims, engineVerifyCap, reserveClaims } from '../plugins/claim-meter.js';
 import { scanWithSpend } from '../lib/scan-spend.js';
+import { scanPersonOf } from '../lib/person.js';
 import { getScanStore } from '../store/scans.js';
 import { ownedScan } from '../lib/scan-access.js';
 import { getComplianceHistoryStore } from '../store/compliance-history.js';
@@ -224,7 +225,7 @@ export async function complianceGateRoutes(fastify: FastifyInstance): Promise<vo
       const { text, provider, projectName, threshold, strict } = request.body;
       const keyId = request.keyId ?? 'unknown';
 
-      const result = await scanWithSpend({ text, provider, keyId }, () => scanInRequestMode(text, provider));
+      const result = await scanWithSpend({ text, provider, keyId, person: scanPersonOf(request) }, () => scanInRequestMode(text, provider));
       // Billed before the scan is stored: a row that cannot be written throws, and the
       // server answers 503 ledger_unavailable with nothing stored or served (H9).
       // A verdict outside the allowlist is refused (502) before anything is billed, as the store would.

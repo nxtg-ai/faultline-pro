@@ -12,6 +12,7 @@ import { citationSpans, mergeRepeatedCitations, isCitationClaim, isInsideReferen
 import { groundClaims } from '../lib/claim-grounding.js';
 import { distinct, highest, occurrencesOf, Places, sharedWords } from '../lib/occurrences.js';
 import { stripAiMarkup } from '../lib/ai-markup.js';
+import { probesOf, withSourceSentences } from '../lib/packed-claims.js';
 import { CUT_MARK, contextFieldsIn, contentTokens, contentWords as contentWordsOnce, contextShapeOf, hasFirstPersonWord, hasReferenceWord, holdsOwnLink, isLeaningFinding, lastStudyNamed, linksOf, leansOnSentenceBefore, namesNothing, needsContext, normaliseForMatch, withoutAddresses, withoutLinks, withoutUrls } from '../lib/claim-context.js';
 import type { LLMProvider } from '../providers/base_provider.js';
 import { runAllRules, runRules, type Finding } from '../rules/index.js';
@@ -221,6 +222,8 @@ export interface VerifyFullScanOptions {
   doi?: DoiCheckOptions | false;
   /** See ScanOptions.grounding. */
   grounding?: GroundingMode;
+  /** As RunVerificationOptions.keep: the result then holds what it returns. */
+  keep?: (verdict: VerificationResult) => VerificationResult;
 }
 
 // ── Sentence-level claim coverage guarantee ───────────────────────────────────
@@ -1461,6 +1464,7 @@ export async function addClaimContext(
   text: string,
   claims: Claim[],
   provider: Pick<LLMProvider, 'extractContext'>,
+  concurrency: number = CONTEXT_CALL_CONCURRENCY,
 ): Promise<Claim[]> {
   const clean = claims.map(withoutEngineFields);
   if (typeof provider.extractContext !== 'function') return clean;
@@ -1503,7 +1507,7 @@ export async function addClaimContext(
     return call.indexes.length < THIN_REPLY.claims || answered >= call.indexes.length * THIN_REPLY.share;
   };
   const pending = contextCalls(text, clean, indexes);
-  // At most CONTEXT_CALL_CONCURRENCY context calls in flight at once.
+  // At most `concurrency` context calls in flight at once.
   const worker = async (): Promise<void> => {
     for (let next = pending.shift(); next !== undefined; next = pending.shift()) {
       if (await ask(next)) continue;
@@ -1511,7 +1515,7 @@ export async function addClaimContext(
       for (const part of [next.indexes.slice(0, half), next.indexes.slice(half)]) if (part.length > 0) await ask({ text: next.text, indexes: part });
     }
   };
-  await Promise.all(Array.from({ length: Math.min(CONTEXT_CALL_CONCURRENCY, pending.length) }, worker));
+  await Promise.all(Array.from({ length: Math.min(concurrency, pending.length) }, worker));
   return addSentenceBefore(text, withContext);
 }
 
@@ -1624,7 +1628,7 @@ export function markFirstPersonSources(text: string, claims: Claim[]): Claim[] {
  * own-link mark (markOwnLinks), then the first-person source mark
  * (markFirstPersonSources).
  */
-async function claimsOfText(input: string, provider: Pick<LLMProvider, 'extractClaims' | 'extractContext'>): Promise<Claim[]> {
+async function claimsOfText(input: string, provider: ExtractionProvider, concurrency?: number): Promise<Claim[]> {
   try {
     // AI-tool leftovers (citation codes, invisible characters) are not the writer's words: no model and no sentence sees them.
     const text = stripAiMarkup(input);
@@ -1638,10 +1642,89 @@ async function claimsOfText(input: string, provider: Pick<LLMProvider, 'extractC
     // A reply whose facts were read out of addresses is no failed extraction.
     const dropped = facts(extracted) - facts(stated);
     const covered = facts(own) === 0 && dropped > 0 ? sentencesInstead(text, own, dropped) : guaranteeFactCoverage(text, own);
-    return markSourceSentences(text, markFirstPersonSources(text, markOwnLinks(text, await addClaimContext(text, covered, provider))));
+    return markSourceSentences(text, markFirstPersonSources(text, markOwnLinks(text, await addClaimContext(text, covered, provider, concurrency))));
   } finally {
     forgetTexts();
   }
+}
+
+type ExtractionProvider = Pick<LLMProvider, 'extractClaims' | 'extractContext'>;
+
+/** Makes the claims of a text, asking `provider` what a model must answer. */
+export type ClaimReader = (text: string, provider: ExtractionProvider) => Promise<Claim[]>;
+
+/** Finds what the local rules find in a text. */
+export type RuleReader = (text: string, ruleNames?: string[]) => Promise<Finding[]>;
+
+const claimsHere: ClaimReader = (text, provider) => claimsOfText(text, provider);
+const rulesHere: RuleReader = async (text, ruleNames) => findRules(text, ruleNames);
+let readClaims = claimsHere;
+let readRules = rulesHere;
+
+/**
+ * Have the texts of every scan in this process read by `reader`; undefined goes back to
+ * reading them here. A server that must go on answering while a text is read sets one that
+ * works in another thread, with claimsOrQuestions and findRules.
+ */
+export function setTextReader(reader?: { claims: ClaimReader; rules: RuleReader }): void {
+  readClaims = reader?.claims ?? claimsHere;
+  readRules = reader?.rules ?? rulesHere;
+}
+
+/** What a context call asks, as LLMProvider.extractContext takes it. `key` tells the calls of one text apart. */
+export interface ContextQuestion { key: string; text: string; claims: Array<{ id: string; text: string }> }
+
+/** What the model has answered so far about one text. */
+export interface Answers {
+  claims?: Claim[];
+  /** By ContextQuestion.key; null for a call that failed. */
+  contexts: Record<string, unknown>;
+}
+
+/**
+ * One step in making the claims of `text` where no model can be asked: the claims, when
+ * `answers` holds all that is needed, else what to ask next. It starts from the beginning
+ * each time, so nothing is kept between two steps: there are at most five, the last with
+ * the claims. `asksContext` says whether the provider has extractContext.
+ */
+export async function claimsOrQuestions(
+  text: string,
+  answers: Answers,
+  asksContext: boolean,
+): Promise<{ claims: Claim[] } | { extract: string } | { contexts: ContextQuestion[] }> {
+  let extract: string | undefined;
+  const contexts: ContextQuestion[] = [];
+  const asked = new Map<string, number>();
+  const never = new Promise<never>(() => {});
+  const made = claimsOfText(text, {
+    extractClaims: async (clean) => {
+      if (answers.claims !== undefined) return answers.claims;
+      extract = clean;
+      return never;
+    },
+    ...(asksContext ? {
+      extractContext: async (part: string, claims: ReadonlyArray<{ id: string; text: string }>) => {
+        // The same call may be made a second time, after it failed.
+        const same = `${part.length} ${claims.map((c) => c.id).join(' ')}`;
+        const nth = (asked.get(same) ?? 0) + 1;
+        asked.set(same, nth);
+        const key = `${nth} ${same}`;
+        if (!Object.hasOwn(answers.contexts, key)) {
+          contexts.push({ key, text: part, claims: [...claims] });
+          return never;
+        }
+        const answer = answers.contexts[key];
+        if (answer === null) throw new Error('context call failed');
+        return answer;
+      },
+    } : {}),
+  }, Infinity).then((claims) => ({ claims }));
+  // Nothing in claimsOfText waits for anything but the two calls above: once it has come to rest, all it asks is known.
+  const rest = new Promise<undefined>((resolve) => { setImmediate(() => resolve(undefined)); });
+  const done = await Promise.race([made, rest]);
+  if (done !== undefined) return done;
+  forgetTexts();
+  return extract !== undefined ? { extract } : { contexts };
 }
 
 /**
@@ -1663,27 +1746,11 @@ export function markSourceSentences(text: string, claims: Claim[]): Claim[] {
   const { sentences } = layoutOf(text);
   const places = relatedIn(sentences);
   places.read(claims.map((claim) => claim.text));
-  const probes = sentences.map((sentence, i) => ({
-    sentence,
-    neighbours: [sentences[i - 1], sentences[i + 1]].filter((x): x is string => typeof x === 'string' && x.trim() !== ''),
-  }));
+  const probes = probesOf(sentences);
   return claims.map((claim) => {
     const at = places.placesOrBest(claim.text);
     return at.length === 0 ? claim : withSourceSentences(claim, at, probes);
   });
-}
-
-/** The most source sentences a claim holds as a list. */
-const LISTED_SENTENCES = 16;
-
-/**
- * `claim` with its source sentences. More than LISTED_SENTENCES are gathered when they are
- * asked for: an estimate holds its claims for a while, and few are ever asked. A function of
- * its own, so that a held claim keeps these three and nothing else that was read to find them.
- */
-function withSourceSentences(claim: Claim, at: Places, probes: ReadonlyArray<{ sentence: string; neighbours: string[] }>): Claim {
-  if (at.length <= LISTED_SENTENCES) return { ...claim, sourceSentences: at.map((i) => probes[i]!) };
-  return { ...claim, get sourceSentences() { return at.map((i) => probes[i]!); } };
 }
 
 /** The per-claim callback, given each claim as callers may see it (publicClaims): a stream sends that object as it is. */
@@ -1718,7 +1785,7 @@ export function filterClaimsForVerification(claims: Claim[], cap: number = DEFAU
 }
 
 /** Rule findings for the scanned text (local pattern rules, no provider call). */
-function findRules(text: string, ruleNames?: string[]): Finding[] {
+export function findRules(text: string, ruleNames?: string[]): Finding[] {
   return ruleNames ? runRules(text, ruleNames) : runAllRules(text);
 }
 
@@ -1746,7 +1813,7 @@ export async function scan(
   const { extractionProvider, verifier } = resolveScanProviders(providerName, pipelineConfig, { grounding: options?.grounding });
 
   onProgress?.('Extracting claims...');
-  const claims = await claimsOfText(text, extractionProvider);
+  let claims = await readClaims(text, extractionProvider);
 
   if (options?.mode === 'full') {
     return runFullVerification(claims, verifier, {
@@ -1760,6 +1827,12 @@ export async function scan(
   const verifyCap = resolveVerifyCap(options?.verifyCap);
   const rankedEligible = rankEligibleClaims(claims);
   const toVerify = rankedEligible.slice(0, verifyCap);
+  const verification = buildVerificationSummary(rankedEligible, toVerify, verifyCap);
+  rankedEligible.length = 0;
+  // As they are returned: only the claims that are checked keep their source sentences while the checks run.
+  claims = publicClaims(claims);
+  // Before the checks: a text that cannot be read costs nothing.
+  const ruleFindings = await readRules(text, ruleNames);
   const { verifications } = await runVerification(toVerify, verifier, { onProgress, onClaimVerified: publicCallback(onClaimVerified), evidence: options?.evidence, independentEvidence: options?.independentEvidence, doi: options?.doi });
 
   onProgress?.('Generating report...');
@@ -1771,14 +1844,14 @@ export async function scan(
     input: text.substring(0, 200),
     ...inputFingerprint(text),
     provider: extractionProvider.name,
-    claims: publicClaims(claims),
+    claims,
     verifications,
     overallRisk,
     complianceReport,
-    ruleFindings: findRules(text, ruleNames),
+    ruleFindings,
     verificationErrors,
     degraded: verificationErrors > 0,
-    verification: buildVerificationSummary(rankedEligible, toVerify, verifyCap),
+    verification,
     ...withEvidenceCoverage(verifications),
   };
 }
@@ -1803,7 +1876,7 @@ export async function extractForFullScan(
   pipelineConfig?: PipelineConfig,
 ): Promise<FullScanEstimate> {
   const extractionProvider = resolveExtractionProvider(providerName, pipelineConfig);
-  const claims = await claimsOfText(text, extractionProvider);
+  const claims = await readClaims(text, extractionProvider);
   const { facts, notCheckable } = partitionForFullScan(claims);
   return {
     claims,
@@ -1841,6 +1914,7 @@ interface FullVerificationContext {
   evidence?: EvidenceOptions;
   independentEvidence?: IndependentEvidenceOptions;
   doi?: DoiCheckOptions | false;
+  keep?: (verdict: VerificationResult) => VerificationResult;
 }
 
 /** The full-scan core shared by scan(mode 'full') and verifyFullScan. */
@@ -1850,6 +1924,7 @@ async function runFullVerification(
   context: FullVerificationContext,
 ): Promise<FullScanResult> {
   const partition = partitionForFullScan(claims);
+  const ruleFindings = context.text !== undefined ? await readRules(context.text, context.ruleNames) : [];
   const run = await runVerification(partition.facts, verifier, {
     onProgress: context.onProgress,
     onClaimVerified: publicCallback(context.onClaim),
@@ -1859,6 +1934,7 @@ async function runFullVerification(
     evidence: context.evidence,
     independentEvidence: context.independentEvidence,
     doi: context.doi,
+    keep: context.keep,
   });
 
   context.onProgress?.('Generating report...');
@@ -1877,7 +1953,7 @@ async function runFullVerification(
     verifications: run.verifications,
     overallRisk,
     complianceReport,
-    ruleFindings: context.text !== undefined ? findRules(context.text, context.ruleNames) : [],
+    ruleFindings,
     verificationErrors,
     degraded: verificationErrors > 0,
     verification,

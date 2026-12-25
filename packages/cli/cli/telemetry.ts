@@ -127,6 +127,8 @@ const EXTRACTION_ERROR_CODES: Record<ExtractionErrorReason, ErrorCode> = {
   provider_error: 'API_ERROR',
   // No new code: the telemetry schema is fixed; a claim list with no fact claim is an unusable reply.
   no_fact_claims: 'PARSE_ERROR',
+  text_too_demanding: 'PARSE_ERROR',
+  busy: 'API_ERROR',
 };
 
 export function classifyError(err: unknown): ErrorCode {

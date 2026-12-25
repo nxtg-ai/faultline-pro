@@ -179,24 +179,28 @@ export function inventedTokens(claim: string, input: string, held: InputForms = 
 /** Words that say nothing about which sentence a claim came from. */
 const COMMON: ReadonlySet<string> = new Set(['the', 'and', 'was', 'were', 'are', 'has', 'have', 'had', 'its', 'for', 'from', 'with', 'that', 'this', 'than', 'their', 'they', 'which', 'also', 'been', 'who', 'not', 'but']);
 
-const WORDS = new Intl.Segmenter(undefined, { granularity: 'word' });
+export const WORDS = new Intl.Segmenter(undefined, { granularity: 'word' });
 /** How much of a long text is cut into words or sentences at once: each entry of the platform's reader carries all it was given. */
 const PIECE_CHARS = 250;
 /** What `reader` makes of a text. A long one is read in pieces, each cut where `cut` ends, a place where a word or sentence always ends. */
-function* inPieces(reader: Intl.Segmenter, text: string, cut: RegExp): Generator<Intl.SegmentData> {
+export function* inPieces(reader: Intl.Segmenter, text: string, cut: RegExp, chars = PIECE_CHARS): Generator<Intl.SegmentData> {
   let start = 0;
   while (start < text.length) {
-    cut.lastIndex = start + PIECE_CHARS;
-    const m = text.length - start > PIECE_CHARS ? cut.exec(text) : null;
+    cut.lastIndex = start + chars;
+    const m = text.length - start > chars ? cut.exec(text) : null;
     const end = m === null ? text.length : m.index + m[0].length;
     yield* reader.segment(text.slice(start, end));
     start = end;
   }
 }
-/** After a space with a plain letter or digit behind it, in a lowercased text. */
-const WORD_END = / (?=[a-z0-9])/g;
-/** After "e. " with a plain capital behind it. */
-const SENTENCE_END = /[a-z]\. (?=[A-Z])/g;
+/**
+ * Where a word always ends, in a lowercased text: between a space or tab and a plain character
+ * that is not the same, after a plain mark that is never part of a word, and between two plain
+ * marks. ("." and "," may stand inside a word or number: "3.5", "e.g".)
+ */
+export const WORD_END = /[ \t](?=[!-~])|\t(?= )| (?=\t)|[-"()/*|#%$&+<=>@[\]\\^`{}~!?](?=[ -~])|[.,;:'](?=[ !-/:-@[-^`{-~])/g;
+/** After ". " with a plain capital behind it. */
+export const SENTENCE_END = /\. (?=[A-Z])/g;
 /** The telling words of `text` in any script (a script without spaces is split by the platform's word rules). */
 function tellingWords(text: string): Set<string> {
   const flat = asciiDigits(withoutAddresses(text, true)).normalize('NFKD').replace(/\p{M}/gu, '').replace(/(\d),(?=\d{3}(?!\d))/g, '$1').toLowerCase();
@@ -249,7 +253,7 @@ function segmentsOf(text: string): string[] {
   }
   return out;
 }
-const SENTENCES = new Intl.Segmenter(undefined, { granularity: 'sentence' });
+export const SENTENCES = new Intl.Segmenter(undefined, { granularity: 'sentence' });
 
 /**
  * `claims` with nothing in them the input does not give:

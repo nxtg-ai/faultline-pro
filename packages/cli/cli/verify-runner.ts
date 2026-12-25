@@ -461,6 +461,11 @@ export interface RunVerificationOptions {
    * boot). `false`: no DOI check. FAULTLINE_DOI_CHECK=off turns it off either way.
    */
   doi?: DoiCheckOptions | false;
+  /**
+   * What to keep of a verdict once it has been reported to onClaimVerified; omitted, all of it.
+   * A caller that stores each verdict as it lands need not hold its sources' excerpts twice.
+   */
+  keep?: (verdict: VerificationResult) => VerificationResult;
 }
 
 /** What one verify-stage run produced. */
@@ -808,7 +813,7 @@ export async function runVerification(
   verifier: Verifier,
   options: RunVerificationOptions = {},
 ): Promise<VerificationRun> {
-  const { onProgress, onClaimVerified, signal, flagExhaustedRetries = true } = options;
+  const { onProgress, onClaimVerified, signal, flagExhaustedRetries = true, keep = (verdict) => verdict } = options;
   const concurrency = resolveVerifyConcurrency(options.concurrency ?? VERIFY_CONCURRENCY);
   const doi = resolveDoiCheck(options.doi);
   const verifications: Record<string, VerificationResult> = {};
@@ -853,9 +858,10 @@ export async function runVerification(
       const disposition = dispositionOf(claims[i], result);
       const labelled = disposition ? { ...result, disposition } : result;
       const marked = claims[i].coverageRecheck === true ? { ...labelled, coverageRecheck: true } : labelled;
-      verifications[claims[i].id] = marked;
-      results[i] = marked;
       onClaimVerified?.(claims[i], marked, i, claims.length);
+      const kept = keep(marked);
+      verifications[claims[i].id] = kept;
+      results[i] = kept;
     }
   };
   await Promise.all(Array.from({ length: Math.min(concurrency, claims.length) }, runSlot));

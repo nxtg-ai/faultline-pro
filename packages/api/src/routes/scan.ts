@@ -12,6 +12,7 @@ import { enforceConsensusEntitlement } from '../plugins/consensus-entitlement.js
 import { validateConsensusVoters, consensusHadNoVoters, consensusUnavailableBody, CONSENSUS_UNAVAILABLE_MESSAGE } from '../plugins/consensus-voters.js';
 import { isConsensusUnavailableError } from '@nxtg/faultline/cli/verify-runner.js';
 import { scanWithSpend } from '../lib/scan-spend.js';
+import { scanPersonOf } from '../lib/person.js';
 import { meterScan, recordDeliveredScan } from '../lib/scan-quota.js';
 import { scan } from '@nxtg/faultline/cli/scan.js';
 import type { PipelineConfig } from '@nxtg/faultline/cli/scan.js';
@@ -165,7 +166,7 @@ export async function scanRoutes(fastify: FastifyInstance): Promise<void> {
         try {
           // Recorded in the provider-spend ledger like the other branch, also
           // when the scan throws after a provider call.
-          const result = await scanWithSpend({ text, provider: effectiveProvider, pipelineConfig, keyId, startTime }, () => scan(
+          const result = await scanWithSpend({ text, provider: effectiveProvider, pipelineConfig, keyId, startTime, person: scanPersonOf(request) }, () => scan(
             text,
             effectiveProvider,
             /* minConfidence */ undefined,
@@ -285,7 +286,7 @@ export async function scanRoutes(fastify: FastifyInstance): Promise<void> {
           // Real measured usage composed across the fan-out, in the cost store, the
           // scan-cost log and the provider-spend ledger. A provider that fails after
           // spending is recorded too, before the loop fails over to the next one.
-          const result = await scanWithSpend({ text, provider: p, keyId, startTime }, () => scan(
+          const result = await scanWithSpend({ text, provider: p, keyId, startTime, person: scanPersonOf(request) }, () => scan(
             text, p, undefined, undefined, undefined, undefined, undefined, scanOptions,
           ));
           cb.recordSuccess(p);
@@ -422,7 +423,7 @@ export async function scanRoutes(fastify: FastifyInstance): Promise<void> {
 
       const keyId = request.keyId ?? 'unknown';
       const verifyPolicy = resolveVerifyPolicy(keyId, request.headers['x-user-tier']);
-      const scanned = await scanWithSpend({ text, provider: effectiveProvider, keyId }, () => scan(
+      const scanned = await scanWithSpend({ text, provider: effectiveProvider, keyId, person: scanPersonOf(request) }, () => scan(
         text, effectiveProvider, undefined, undefined, undefined, undefined, undefined,
         { verifyCap: verifyPolicy.cap, evidence: apiEvidenceOptions(), doi: API_DOI_CHECK, independentEvidence: apiIndependentEvidenceOptions(), ...groundingOption() },
       ));
