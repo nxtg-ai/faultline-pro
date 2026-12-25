@@ -14,7 +14,7 @@ const LIMITS = { ms: 60_000, rssMb: 500, waitMs: 60_000 };
 const WATCH_MS = 5;
 const PAGE_BYTES = 4096;
 
-type Answer = { ready: true } | { text: string } | { failed: string } | { damaged: true } | { broken: string };
+type Answer = { ready: true } | { text: string } | { failed: string } | { damaged: true } | { broken: true };
 
 let apart = false;
 /** Read files in processes of their own from now on. Without it they are read here (tests). */
@@ -46,7 +46,8 @@ function readApart(file: Buffer, mimetype: string, limits: typeof LIMITS): Promi
       else if ('failed' in answer) reject(new Error(answer.failed));
       else if ('damaged' in answer) reject(new DamagedFileError());
       else {
-        console.error('[file-reader] could not read a file:', answer.broken);
+        // Without the reason: it can quote the file.
+        console.error('[file-reader] a file was not read: the reader failed. Pictures need eng.traineddata');
         reject(new Error('The file could not be read just now. Try again later. Nothing was checked and nothing was charged.'));
       }
     });

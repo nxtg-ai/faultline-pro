@@ -117,7 +117,7 @@ class TextReader {
     this.worker = undefined;
     // It could not start: no text is to blame, and each that waits is told to come back.
     if (!this.ready) {
-      console.error('[text-reader] could not start:', error.message);
+      console.error('[text-reader] the reader did not start');
       for (const turn of this.waiting.splice(0)) turn.reject(new ExtractionError('busy', error));
       return;
     }

@@ -8,8 +8,8 @@ register();
 const { extractTextFromBuffer } = await import('@nxtg/faultline/cli/extract.js');
 // A damaged picture, or not the file's fault: for example the language file for pictures cannot be loaded.
 process.once('uncaughtException', (error) => {
-  const why = String(error?.message ?? error);
-  process.send(/attempting to read image/.test(why) ? { damaged: true } : { broken: why }, () => process.exit(1));
+  const damaged = /attempting to read image/.test(String(error?.message ?? error));
+  process.send(damaged ? { damaged } : { broken: true }, () => process.exit(1));
 });
 process.once('message', async ({ file, mimetype }) => {
   let answer;
