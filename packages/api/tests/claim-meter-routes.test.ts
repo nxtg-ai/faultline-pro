@@ -51,8 +51,8 @@ const control = {
   gate: null as Promise<void> | null,
   /** Per claim id: that claim's verify waits on its gate. */
   claimGates: {} as Record<string, Promise<void>>,
-  /** While set, extraction rewrites "hours" as "days", so each sentence gets a coverage re-check. */
-  rewriteHours: false,
+  /** While set, extraction leaves out "within 10 hours", so each sentence gets a coverage re-check. */
+  dropDeadline: false,
 };
 
 vi.mock('@nxtg/faultline/providers/registry.js', async (importOriginal) => {
@@ -64,7 +64,7 @@ vi.mock('@nxtg/faultline/providers/registry.js', async (importOriginal) => {
       control.extractCalls += 1;
       if (control.extractFails) throw new Error('extraction exploded');
       return text.split(/[.!?]+/).map((s) => s.trim()).filter(Boolean)
-        .map((s, i) => ({ id: `c${i + 1}`, text: control.rewriteHours ? s.replace(/hours/g, 'days') : s, type: 'fact' as const, importance: 5 }));
+        .map((s, i) => ({ id: `c${i + 1}`, text: control.dropDeadline ? s.replace(/ within .*/, '') : s, type: 'fact' as const, importance: 5 }));
     },
     verifyClaim: async (claim: Claim): Promise<VerificationResult> => {
       control.verifyCalls += 1;
@@ -115,7 +115,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   control.gate = null;
-  control.rewriteHours = false;
+  control.dropDeadline = false;
   setFullScanLedgerAppendForTests(null);
   setFullScanLedgerTruncateForTests(null);
   await app.close();
@@ -522,7 +522,7 @@ describe('full scan: the estimate reserves nothing, the job reserves its fact cl
   // Ruling Dx3 979a827f (1a) reverses what this test pinned (codex P1 on df6c239): a coverage
   // re-check is never billed, but it is held at admission as if billable and released unbilled.
   it('coverage re-checks are held as if billable: 8 billable claims and 8 re-checks need 16 claims of room, and bill 8', async () => {
-    control.rewriteHours = true;
+    control.dropDeadline = true;
     const text = Array.from({ length: 8 }, (_, i) => `Sentence ${i + 1} allows refunds for all customers within ${i + 1}0 hours.`).join(' ');
     const tight = customer(8);
     const tightEst = (await post('/scan/full/estimate', tight.key, { text, provider: ENGINE_PROVIDER })).json() as { estimateId: string; factClaims: number; units: number };
@@ -1707,6 +1707,97 @@ describe('voids: a full-scan result its owner can never see', () => {
       expect(voidedClaims()).toEqual(['c1']);
       expect(usage(key.id).used).toBe(0);
       await settle(job, openB);
+    });
+  });
+
+  // GoPMO 1.18.11.41: nobody has to ask. The service looks once at its start, at jobs of the last 48 hours.
+  describe('cancelled without a question', () => {
+    const begin = () => getFullScanJobStore().cancelAfterRestart();
+
+    it('a job that ran at the restart and was never polled; a second restart cancels nothing twice', async () => {
+      const key = customer(100);
+      const est = await post('/scan/full/estimate', key.key, { text: sentences(3), provider: ENGINE_PROVIDER });
+      let open!: () => void;
+      control.claimGates.c3 = new Promise<void>((resolve) => { open = resolve; });
+      const res = await post('/scan/full', key.key, { estimateId: est.json().estimateId }, { 'idempotency-key': 'idem-begin-0001' });
+      await until(() => usage(key.id).used === 2, 'two claims to commit');
+      const old = getFullScanJobStore().lookup(res.json().jobId, key.id);
+      restart();
+      expect(voidRows()).toEqual([]);
+      begin();
+      expect(voidRows().length).toBe(2);
+      expect(usage(key.id).used).toBe(0);
+      restart();
+      begin();
+      expect(voidRows().length).toBe(2);
+      open();
+      await until(() => old.kind === 'job' && old.job.finishedAt !== undefined, 'the old process to finish');
+    });
+
+    it('a finished job nobody fetched; one that was shown keeps its charge', async () => {
+      const [a, b] = [customer(100), customer(100)];
+      await finishedJob(a, 2, 'idem-begin-0002');
+      const shown = await finishedJob(b, 2, 'idem-begin-0003');
+      await get(`/scan/full/${shown}`, b.key);
+      restart();
+      begin();
+      expect([usage(a.id).used, usage(b.id).used]).toEqual([0, 2]);
+    });
+
+    it('a job of three days ago, shown then, keeps its charge although its marks are no longer read', async () => {
+      const key = customer(100);
+      const jobId = await finishedJob(key, 2, 'idem-begin-0004');
+      await get(`/scan/full/${jobId}`, key.key);
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 72 * 3_600_000);
+      try {
+        restart();
+        begin();
+        expect(getFullScanJobStore().servedClaimIds(jobId, key.id).size).toBe(0);
+        expect(voidRows()).toEqual([]);
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it('a result whose 24 hours are over while the service runs; what a poll showed before stays billed', async () => {
+      const key = customer(100);
+      let open!: () => void;
+      control.claimGates.c2 = new Promise<void>((resolve) => { open = resolve; });
+      const est = await post('/scan/full/estimate', key.key, { text: sentences(2), provider: ENGINE_PROVIDER });
+      const res = await post('/scan/full', key.key, { estimateId: est.json().estimateId }, { 'idempotency-key': 'idem-begin-0005' });
+      await until(() => usage(key.id).used === 1, 'claim 1 to commit');
+      await get(`/scan/full/${res.json().jobId}`, key.key);
+      open();
+      await until(() => usage(key.id).used === 2 && usage(key.id).reserved === 0, 'the job to finish');
+      getFullScanJobStore().prune(Date.now() + 23 * 3_600_000);
+      expect(usage(key.id).used).toBe(2);
+      getFullScanJobStore().prune(Date.now() + 25 * 3_600_000);
+      expect(voidRows().map((r) => r.claimId)).toEqual(['c2']);
+      expect(usage(key.id).used).toBe(1);
+    });
+
+    it('one that cannot be written is tried again by itself, and not after the marks of what was shown are gone', async () => {
+      const [a, b] = [customer(100), customer(100)];
+      await finishedJob(a, 2, 'idem-begin-0006');
+      const start = Date.now();
+      const store = getFullScanJobStore();
+      const full = () => { throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' }); };
+      setClaimMeterAppendForTests(full);
+      store.prune(start + 25 * 3_600_000);
+      expect(usage(a.id).used).toBe(2);
+      setClaimMeterAppendForTests(null);
+      store.prune(start + 26 * 3_600_000);
+      expect(usage(a.id).used).toBe(0);
+      expect(voidRows().length).toBe(2);
+      store.prune(start + 27 * 3_600_000);
+      expect(voidRows().length).toBe(2);
+
+      await finishedJob(b, 2, 'idem-begin-0007');
+      setClaimMeterAppendForTests(full);
+      store.prune(start + 25 * 3_600_000);
+      setClaimMeterAppendForTests(null);
+      store.prune(start + 49 * 3_600_000);
+      expect(usage(b.id).used).toBe(2);
     });
   });
 

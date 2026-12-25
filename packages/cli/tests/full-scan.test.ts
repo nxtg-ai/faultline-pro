@@ -57,8 +57,10 @@ const ENGINE_PROVIDER = 'gemini';
  * One word, so the text holds no sentence that carries a checkable fact and the
  * per-sentence guarantee adds no coverage re-check: each test counts only the
  * claims its extractor mock returns. (Any sentence no claim holds is re-checked.)
+ * The word is the one capitalised word of the mock's facts ("Fact f1."): a claim
+ * holding a name the text lacks is not kept (lib/claim-grounding.ts).
  */
-const ONE_SENTENCE = 'Fixture.';
+const ONE_SENTENCE = 'Fact.';
 
 const ids = (claims: Claim[]): string[] => claims.map((c) => c.id);
 
@@ -229,7 +231,7 @@ describe('scan(mode full)', () => {
 
   it('counts unserved by position, so a duplicated id cannot hide a failure', async () => {
     const dupA = fact('dup', 3);
-    const dupB = { ...fact('dup', 3), text: 'Second claim with the same id.' };
+    const dupB = { ...fact('dup', 3), text: 'Fact with the same id.' };
     mockExtractClaims.mockResolvedValue([dupA, dupB]);
     mockVerifyClaim
       .mockResolvedValueOnce(apiErrorFor(dupA))

@@ -3,7 +3,8 @@ import { requireApiKey } from '../plugins/auth.js';
 import { enforceProviderSpendCap } from '../plugins/provider-spend-cap.js';
 import { scan } from '@nxtg/faultline/cli/scan.js';
 import { scanInRequestMode } from '../lib/grounding.js';
-import { scanWithSpend } from '../lib/scan-spend.js';
+import { scanWithSpend, withPlace } from '../lib/scan-spend.js';
+import { scanPersonOf } from '../lib/person.js';
 import { isExtractionError } from '@nxtg/faultline/providers/extraction-error.js';
 import { isFactlessInput } from '../lib/extraction-failure.js';
 import { getAnalyticsStore } from '../store/analytics.js';
@@ -64,7 +65,7 @@ async function scanWithProvider(
   let lastError: unknown;
   for (const p of chain) {
     try {
-      const result = await scanWithSpend({ text, provider: p, keyId }, () => scanInRequestMode(text, p));
+      const result = await scanWithSpend({ text, provider: p, keyId, placed: true }, () => scanInRequestMode(text, p));
       cb.recordSuccess(p);
       return result;
     } catch (err) {
@@ -140,9 +141,9 @@ export async function batchRoutes(fastify: FastifyInstance): Promise<void> {
         .header('X-RateLimit-Reset', String(afterInfo.resetEpoch));
 
       // Process all texts concurrently with failover
-      const settled = await Promise.allSettled(
+      const settled = await withPlace(scanPersonOf(request), () => Promise.allSettled(
         texts.map((text) => scanWithProvider(keyId, text, provider as Provider | undefined)),
-      );
+      ), texts.length);
 
       type ScanResult = Awaited<ReturnType<typeof scan>>;
       const results: Array<ScanResult | null> = [];

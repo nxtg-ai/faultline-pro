@@ -44,8 +44,8 @@ import type { Claim, VerificationResult } from '../types';
 
 const claim = (id: string, text: string, importance = 3): Claim => ({ id, text, type: 'fact', importance });
 
-const HOURS = 'We allow refunds for all customers travelling within 90 hours.';
-const DAYS = 'We allow refunds for all customers travelling within 90 days.';
+const HOURS = 'The airline allows refunds for all customers travelling within 90 hours.';
+const DAYS = 'The airline allows refunds for all customers travelling within 90 days.';
 const FIRST = 'Example Air operates flights.';
 
 describe('a sentence is covered only by a claim that holds all of it', () => {
@@ -290,8 +290,18 @@ describe('end to end through scan() and the full-scan estimate', () => {
     }
   });
 
-  it('scan(): the sentence as written is verified, and its verdict is not billed', async () => {
+  it('scan(): a claim that only changes a word of its sentence is checked as the sentence, once, and billed once', async () => {
     const result = await scan(`${FIRST} ${HOURS}`, 'gemini', undefined, undefined, undefined, undefined, undefined, { grounding: 'parallel' });
+    expect(result.claims.map((c) => [c.id, c.text])).toEqual([['c1', FIRST], ['c2', HOURS]]);
+    expect(sdk.prompts.some((p) => p.includes(`Claim: "${HOURS}"`))).toBe(true);
+    expect(sdk.prompts.some((p) => p.includes(`Claim: "${DAYS}"`))).toBe(false);
+    expect(billingSummary(result.verifications)).toMatchObject({ billedClaims: 2, unbilled: [] });
+  });
+
+  it('scan(): the sentence as written is verified, and its verdict is not billed', async () => {
+    // Two claims from one sentence: neither stands for it, so the sentence itself is a re-check.
+    sdk.extracted = [{ id: 'c1', text: 'The airline allows refunds for all customers.', type: 'fact', importance: 3 }, { id: 'c2', text: DAYS, type: 'fact', importance: 4 }];
+    const result = await scan(HOURS, 'gemini', undefined, undefined, undefined, undefined, undefined, { grounding: 'parallel' });
     const recheck = result.claims.find((c) => c.coverageRecheck === true);
     expect(recheck?.text).toBe(HOURS);
     const v = result.verifications[recheck!.id];
@@ -309,8 +319,8 @@ describe('end to end through scan() and the full-scan estimate', () => {
     // re-checks. Ruling Dx3 979a827f: a re-check is never billed but counts at admission
     // (the quote) as if billable, so 16 fact claims quote 2 units (it was 1 before).
     const pairs = Array.from({ length: 8 }, (_, i) => [
-      `We allow refunds for all customers travelling within ${i + 1}0 hours.`,
-      `We allow refunds for all customers travelling within ${i + 1}0 days.`,
+      `The airline allows refunds for all customers travelling within ${i + 1}0 hours.`,
+      `The airline allows refunds for all customers travelling within ${i + 1}0 days.`,
     ]);
     sdk.extracted = pairs.map(([, said], i) => ({ id: `c${i + 1}`, text: said, type: 'fact', importance: 3 }));
     const est = await extractForFullScan(pairs.map(([written]) => written).join(' '), 'gemini');

@@ -47,6 +47,9 @@ const RISK_SEVERITY_ORDER: Record<string, number> = {
 
 // ─── BulkJobStore ──────────────────────────────────────────────────────────
 
+/** The most archives whose results are kept; the oldest finished one goes. */
+const MAX_JOBS = 200;
+
 class BulkJobStore {
   private jobs = new Map<string, BulkJob>();
   /** The API key that created each job, kept off the job so responses never show it. */
@@ -63,6 +66,10 @@ class BulkJobStore {
       createdAt: new Date().toISOString(),
     };
     this.jobs.set(job.id, job);
+    if (this.jobs.size > MAX_JOBS) {
+      const oldest = [...this.jobs.values()].find((other) => other.completedAt !== undefined);
+      if (oldest !== undefined) { this.jobs.delete(oldest.id); this.owners.delete(oldest.id); }
+    }
     if (ownerKeyId !== undefined) this.owners.set(job.id, ownerKeyId);
     return job;
   }

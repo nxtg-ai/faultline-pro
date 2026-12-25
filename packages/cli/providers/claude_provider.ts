@@ -1,3 +1,4 @@
+import { isWholeJson } from '../lib/whole-json';
 import { CITATION_EXTRACTION_RULE } from '../lib/citation';
 import type { Claim, VerificationResult, Source } from '../types';
 import type { LLMProvider, ImageInput, CritiqueResult, ProviderFactory } from './base_provider';
@@ -212,6 +213,7 @@ Return JSON: { "critique": string, "improvedPrompt": string }`;
    */
   private extractJson(text: string): string {
     if (!text) return '[]';
+    if (isWholeJson(text)) return text;
 
     // Try markdown code blocks first
     const match = text.match(/```json\s*([\s\S]*?)\s*```/);

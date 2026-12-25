@@ -25,7 +25,7 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { FastifyInstance } from 'fastify';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, appendFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, appendFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { Claim, VerificationResult, ApiErrorReason } from '@nxtg/faultline/types.js';
@@ -43,6 +43,15 @@ import {
   type FullScanLedgerRow,
 } from '../src/store/full-scan-jobs.js';
 import { resetFullScanEstimateLimiter } from '../src/routes/full-scan.js';
+import { Places, places, placesFor, resetPlaces } from '../src/store/places.js';
+import { PackedVerdict } from '../src/store/packed-verdicts.js';
+import type { FullScanJob } from '../src/store/full-scan-jobs.js';
+
+/** A recorded verdict as it was recorded. */
+const verdictAt = (verdicts: FullScanJob['verdicts'], i: number) => {
+  const kept = verdicts[i];
+  return kept instanceof PackedVerdict ? kept.json.value() : kept;
+};
 
 const control = vi.hoisted(() => ({
   /** When set, getProvider returns this instead of the real registry's provider. */
@@ -256,8 +265,11 @@ async function startJob(text: string, idempotencyKey: string, caller: Caller = {
 
 function ledgerRows(): FullScanLedgerRow[] {
   if (!existsSync(ledgerFile)) return [];
-  return readFileSync(ledgerFile, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as FullScanLedgerRow);
+  return ledgerLines().filter((row) => (row as { kind?: string }).kind !== 'started');
 }
+/** Every line, the started ones too. */
+const ledgerLines = (): FullScanLedgerRow[] => readFileSync(ledgerFile, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as FullScanLedgerRow);
+
 
 // ── Lifecycle ───────────────────────────────────────────────────────────────
 
@@ -285,6 +297,7 @@ beforeEach(async () => {
   resetCostStore();
   resetProviderSpendLedger();
   resetFullScanJobStore();
+  resetPlaces();
   resetFullScanEstimateLimiter();
   server = buildServer();
   await server.ready();
@@ -549,7 +562,7 @@ describe('units and unserved claims', () => {
     const found = store.lookup(jobId, 'admin');
     expect(found.kind).toBe('job');
     const verdicts = found.kind === 'job' ? found.job.verdicts : [];
-    expect(verdicts.filter((v) => v?.status === 'supported' && v.sources.length > 0).length).toBeGreaterThan(0);
+    expect(verdicts.map((_, i) => verdictAt(verdicts, i)).filter((v) => v?.status === 'supported' && v.sources.length > 0).length).toBeGreaterThan(0);
     expect(failed.status).toBe('failed');
     expect(failed.checked).toBe(0);
     expect(failed.resultAvailable).toBe(false);
@@ -930,7 +943,7 @@ describe('persistence', () => {
   it('the job store itself replaces a verdict outside the allowlist (no engine in the loop)', () => {
     const job = { status: 'running', factIds: ['c1'], verdicts: [undefined] } as never as Parameters<ReturnType<typeof getFullScanJobStore>['recordVerdict']>[0];
     getFullScanJobStore().recordVerdict(job, 0, { claimId: 'c1', status: 'ROYALLY_CERTIFIED' as never, explanation: 'x', sources: [] });
-    expect(job.verdicts[0]).toMatchObject({ claimId: 'c1', status: 'unverified', apiError: true, apiErrorReason: 'provider_error' });
+    expect(verdictAt(job.verdicts, 0)).toMatchObject({ claimId: 'c1', status: 'unverified', apiError: true, apiErrorReason: 'provider_error' });
   });
 
   for (const [name, malformed] of [['an empty object', {}], ['a null entry', null], ['a numeric uri', { title: 'x', uri: 42 }]] as const) {
@@ -938,7 +951,7 @@ describe('persistence', () => {
       const job = { status: 'running', factIds: ['c1'], verdicts: [undefined] } as never as Parameters<ReturnType<typeof getFullScanJobStore>['recordVerdict']>[0];
       const verdict = { claimId: 'c1', status: 'supported', explanation: 'x', sources: [malformed, { title: 'S', uri: 'https://e.example/fact' }] };
       getFullScanJobStore().recordVerdict(job, 0, verdict as never);
-      expect(job.verdicts[0]).toEqual({
+      expect(verdictAt(job.verdicts, 0)).toEqual({
         claimId: 'c1',
         status: 'unverified',
         explanation: 'The verifier returned a malformed verdict, so this claim was not checked.',
@@ -953,8 +966,8 @@ describe('persistence', () => {
     const job = { status: 'running', factIds: ['c1'], verdicts: [undefined] } as never as Parameters<ReturnType<typeof getFullScanJobStore>['recordVerdict']>[0];
     const sources = [{ title: 'J', uri: 'javascript:alert(1)' }, { title: 'S', uri: 'https://e.example/fact' }];
     getFullScanJobStore().recordVerdict(job, 0, { claimId: 'c1', status: 'supported', explanation: 'x', sources });
-    expect(job.verdicts[0]).toMatchObject({ status: 'supported', sources: [{ title: 'S', uri: 'https://e.example/fact' }] });
-    expect(job.verdicts[0]?.apiError).toBeUndefined();
+    expect(verdictAt(job.verdicts, 0)).toMatchObject({ status: 'supported', sources: [{ title: 'S', uri: 'https://e.example/fact' }] });
+    expect(verdictAt(job.verdicts, 0)?.apiError).toBeUndefined();
   });
 
   // Google's grounding terms: Search Suggestions are shown unaltered with the
@@ -1134,8 +1147,8 @@ describe('persistence', () => {
     expect(refused.unserved.every((u: Json) => u.reason === 'not_attempted')).toBe(true);
   });
 
-  it('nearly full disk (a one-byte write fits, a row does not): the failed row closes admission, job 2 gets 503', async () => {
-    useFixtureProvider(async (c) => supported(c));
+  it('nearly full disk (a one-byte write fits, a row does not): no job starts whose start cannot be written, and nothing is asked of a provider', async () => {
+    const verifyClaim = useFixtureProvider(async (c) => supported(c));
     const writes: number[] = [];
     setFullScanLedgerAppendForTests((path, data) => {
       writes.push(data.length);
@@ -1143,13 +1156,16 @@ describe('persistence', () => {
       appendFileSync(path, data);
     });
     try {
-      const first = await startJob(sentences(13), 'idem-nearfull-1', { userRef: USER_A });
-      expect((await untilTerminal(first)).durable).toBe(false);
+      const one = await estimate(sentences(13), { userRef: USER_A });
+      const first = await start(one.json.estimateId, 'idem-nearfull-1', { userRef: USER_A });
+      expect([first.statusCode, first.json]).toEqual([503, { error: 'ledger_unavailable' }]);
       const est = await estimate(sentences(13), { userRef: USER_B });
       const second = await start(est.json.estimateId, 'idem-nearfull-2', { userRef: USER_B });
       expect(second.statusCode).toBe(503);
       expect(second.json).toEqual({ error: 'ledger_unavailable' });
-      // job 1's admission was a 1-byte write; job 2's was refused on an 8 KB probe row.
+      expect(verifyClaim).not.toHaveBeenCalled();
+      expect(places.results.taken).toBe(0);
+      // job 1's check was a 1-byte write, its started line failed; job 2 was refused on an 8 KB probe row.
       expect(writes[0]).toBe(1);
       expect(writes[writes.length - 1]).toBeGreaterThanOrEqual(8000);
     } finally {
@@ -1211,7 +1227,7 @@ describe('persistence', () => {
 
   it('a reloaded row issued over 24 h ago reads as job_expired', async () => {
     const jobId = newJobId(Date.now() - 25 * 3_600_000);
-    writeFileSync(ledgerFile, JSON.stringify(row(jobId, 1, { charged: 1, served: 1, refund: 0 })) + '\n');
+    writeFileSync(ledgerFile, JSON.stringify(row(jobId, 1.01, { charged: 1, served: 1, refund: 0 })) + '\n');
     resetFullScanJobStore();
     expect((await poll(jobId)).json).toEqual({ error: 'job_expired' });
   });
@@ -1278,5 +1294,162 @@ describe('GET /usage fullScanRefunds (admin)', () => {
     const res = await call('GET', '/usage', { key: direct.key });
     expect(res.statusCode).toBe(200);
     expect(res.json).not.toHaveProperty('fullScanRefunds');
+  });
+});
+
+describe('places and times (GoPMO 1.18.11.41)', () => {
+  const HOUR = 3_600_000;
+  const pollAt = async (ms: number, jobId: string, caller: Caller = {}) => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(ms);
+    try { return await poll(jobId, caller); } finally { clock.mockRestore(); }
+  };
+  const ended = async (jobId: string) => {
+    await waitFor(async () => ledgerRows().some((row) => row.jobId === jobId));
+    return Date.parse(ledgerRows().find((row) => row.jobId === jobId)!.finishedAt);
+  };
+
+  it('a result nobody fetched stays 24 hours from its end, then its place is free', async () => {
+    const jobId = await startJob(sentences(3), 'idem-stay-0001');
+    const end = await ended(jobId);
+    expect(places.results.taken).toBe(1);
+    expect((await pollAt(end + 24 * HOUR - 1_000, jobId)).json).toMatchObject({ status: 'done', resultAvailable: true });
+    // That poll fetched it: from here on it is an hour.
+    expect((await pollAt(end + 25 * HOUR - 2_000, jobId)).json).toMatchObject({ resultAvailable: true });
+    expect((await pollAt(end + 25 * HOUR + 5_000, jobId)).json).toEqual({ error: 'job_expired' });
+    expect(places.results.taken).toBe(0);
+  });
+
+  it('a result fetched whole stays an hour, and is then answered from its row', async () => {
+    const jobId = await startJob(sentences(3), 'idem-stay-0002');
+    const end = await ended(jobId);
+    expect((await pollAt(end + 1_000, jobId)).json.resultAvailable).toBe(true);
+    expect((await pollAt(end + HOUR - 1_000, jobId)).json.resultAvailable).toBe(true);
+    expect((await pollAt(end + HOUR + 2_000, jobId)).json).toMatchObject({ status: 'done', resultAvailable: false });
+    expect(places.results.taken).toBe(0);
+  });
+
+  it('a poll of a running scan is not the fetch of its result', async () => {
+    const gate = gated();
+    const jobId = await startJob(sentences(2), 'idem-stay-0003');
+    expect((await poll(jobId)).json.status).toBe('running');
+    await gate.releaseAll();
+    const end = await ended(jobId);
+    expect((await pollAt(end + 2 * HOUR, jobId)).json.resultAvailable).toBe(true);
+  });
+
+  it('a person has a share of quotes, another person has their own, and using one gives its place back', async () => {
+    resetPlaces({ quotes: new Places(10, 2) });
+    const a = { userRef: USER_A };
+    const first = await estimate(sentences(2), a);
+    await estimate(sentences(2), a);
+    const verifyClaim = useFixtureProvider(async (c) => supported(c));
+    const third = await server.inject({ method: 'POST', url: '/scan/full/estimate', headers: { ...headersFor(a), 'content-type': 'application/json' }, payload: { text: sentences(2), provider: ENGINE_PROVIDER } });
+    expect(third.statusCode).toBe(503);
+    expect(third.json()).toEqual({ error: 'extraction_failed', reason: 'busy', message: 'You already have as many deep scans here as one person can. A quote ends after 30 minutes, a result one hour after you fetched it. Nothing was checked and nothing was charged.' });
+    expect(Number(third.headers['retry-after'])).toBeGreaterThan(29 * 60);
+    expect(verifyClaim).not.toHaveBeenCalled();
+    expect((await estimate(sentences(2), { userRef: USER_B })).statusCode).toBe(200);
+    expect((await start(first.json.estimateId, 'idem-quote-0001', a)).statusCode).toBe(202);
+    expect((await estimate(sentences(2), a)).statusCode).toBe(200);
+  });
+
+  it('a scan takes one place for each hundred facts, and without a place the quote stays good and nothing is charged', async () => {
+    resetPlaces({ results: new Places(3, 3) });
+    const long = await startJob(sentences(150), 'idem-places-0001', { userRef: USER_A });
+    expect(places.results.taken).toBe(2);
+    const est = await estimate(sentences(2), { userRef: USER_B });
+    const other = await estimate(sentences(2), { userRef: 'c'.repeat(64) });
+    const second = await start(est.json.estimateId, 'idem-places-0002', { userRef: USER_B });
+    expect(second.statusCode).toBe(202);
+    const before = getUsageMeter().getMonthlyCount('admin');
+    const refused = await start(other.json.estimateId, 'idem-places-0003', { userRef: 'c'.repeat(64) });
+    expect([refused.statusCode, refused.json.reason]).toEqual([503, 'busy']);
+    expect(getUsageMeter().getMonthlyCount('admin')).toBe(before);
+    // No room for a result: said before a model is asked.
+    expect((await estimate(sentences(2), { userRef: 'd'.repeat(64) })).statusCode).toBe(503);
+    await untilTerminal(long, { userRef: USER_A });
+    // Both are done and fetched: the next place is free in an hour, and that is what it says.
+    await untilTerminal(second.json.jobId, { userRef: USER_B });
+    const later = await server.inject({ method: 'POST', url: '/scan/full/estimate', headers: { ...headersFor({ userRef: 'd'.repeat(64) }), 'content-type': 'application/json' }, payload: { text: sentences(2), provider: ENGINE_PROVIDER } });
+    expect(Number(later.headers['retry-after'])).toBeGreaterThan(59 * 60);
+    expect(Number(later.headers['retry-after'])).toBeLessThanOrEqual(3_600);
+    expect(later.json().message).toBe('Every place for the result of a deep scan is taken. Try again in about 60 min. Nothing was checked and nothing was charged.');
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 61 * 60_000);
+    getFullScanJobStore().prune();
+    clock.mockRestore();
+    expect(places.results.taken).toBeLessThan(3);
+  });
+
+  it('says how long it takes when all prices are taken, and when only running scans hold the results', async () => {
+    const ask = async (userRef: string) => {
+      const res = await server.inject({ method: 'POST', url: '/scan/full/estimate', headers: { ...headersFor({ userRef }), 'content-type': 'application/json' }, payload: { text: sentences(2), provider: ENGINE_PROVIDER } });
+      return [res.statusCode, Number(res.headers['retry-after']), res.json().message];
+    };
+    resetPlaces({ quotes: new Places(1), results: new Places(1) });
+    const price = await estimate(sentences(2), { userRef: USER_A });
+    const [status, seconds, message] = await ask(USER_B);
+    expect(status).toBe(503);
+    expect(seconds).toBeGreaterThan(29 * 60);
+    expect(message).toBe('Every place for the price of a deep scan is taken. Try again in about 30 min. Nothing was checked and nothing was charged.');
+
+    const gate = gated();
+    const started = await start(price.json.estimateId, 'idem-places-0009', { userRef: USER_A });
+    expect(await ask(USER_B)).toEqual([503, 600, 'Every place for the result of a deep scan is taken. Try again in about 10 min. Nothing was checked and nothing was charged.']);
+    await gate.releaseAll();
+    await untilTerminal(started.json.jobId, { userRef: USER_A });
+  });
+
+  it('the largest text takes no more than one share, so nobody has a quote that can never start', () => {
+    expect([placesFor(1), placesFor(100), placesFor(101), placesFor(5_000), placesFor(9_999)]).toEqual([1, 1, 2, 50, 60]);
+    expect(places.results.share).toBe(60);
+  });
+
+  it('a smaller scan passes a large one that does not fit yet, but not one that has waited ten minutes', async () => {
+    const store = getFullScanJobStore();
+    const ran: string[] = [];
+    const ends: Array<() => void> = [];
+    const make = (id: string, facts: number) => {
+      const est = store.createEstimate({ keyId: 'k', userRef: id, provider: 'mock', claims: [], text: '', factClaims: facts, notCheckable: 0, units: 1 }, places.quotes.take()!);
+      return store.startJob(est, { jobId: newJobId(), idempotencyKey: `idem-${id}`, tier: 'free', spendCapTier: 'free', place: places.results.take()! });
+    };
+    const run = (id: string) => (): Promise<void> => new Promise((done) => { ran.push(id); ends.push(done); });
+    store.enqueue(make('first', 5_000), run('first'));
+    store.enqueue(make('large', 5_000), run('large'));
+    store.enqueue(make('small', 100), run('small'));
+    expect(ran).toEqual(['first', 'small']);
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 11 * 60_000);
+    store.enqueue(make('late', 100), run('late'));
+    clock.mockRestore();
+    expect(ran).toEqual(['first', 'small']);
+    ends[0]!();
+    await flush();
+    await flush();
+    expect(ran).toEqual(['first', 'small', 'large', 'late']);
+    for (const end of ends) end();
+  });
+
+  it('the name of a person is in no file and no answer', async () => {
+    const name = 'secretname'.repeat(6);
+    const est = await estimate(sentences(3), { userRef: name });
+    const started = await start(est.json.estimateId, 'idem-name-0001', { userRef: name });
+    const done = await untilTerminal(started.json.jobId, { userRef: name });
+    const scan = await call('POST', '/scan', { userRef: name }, { text: sentences(2), provider: ENGINE_PROVIDER });
+    const usage = await call('GET', '/usage', { userRef: name });
+    const audit = await call('GET', '/audit/log', { userRef: name });
+    expect([scan.statusCode, usage.statusCode, audit.statusCode]).toEqual([200, 200, 200]);
+    expect(JSON.stringify([est.json, started.json, done, scan.json, usage.json, audit.json])).not.toContain('secretname');
+    const files = readdirSync(tmpDir).map((file) => readFileSync(join(tmpDir, file), 'utf8'));
+    expect(files.length).toBeGreaterThan(1);
+    expect(files.join('')).not.toContain('secretname');
+    expect(usage.json.unnamedScans).toEqual(expect.any(Number));
+  });
+
+  it('counts the scans for which the website named nobody', async () => {
+    const count = async () => (await call('GET', '/usage')).json.unnamedScans as number;
+    const before = await count();
+    await call('POST', '/scan', { userRef: USER_A }, { text: sentences(2), provider: ENGINE_PROVIDER });
+    expect(await count()).toBe(before);
+    await call('POST', '/scan', {}, { text: sentences(2), provider: ENGINE_PROVIDER });
+    expect(await count()).toBe(before + 1);
   });
 });

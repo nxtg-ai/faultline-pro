@@ -86,8 +86,8 @@ describe('ScanQueue — uncovered branches', () => {
     mockScan.mockResolvedValue(MOCK_RESULT as never);
     const item = getScanQueue().enqueue('key1', 2, 'test text', 'mock');
     getScanQueue().tick();
-    await vi.waitFor(() => expect(item.status).toBe('completed'), { timeout: 2000 });
-    expect(item.result).toBeDefined();
+    await vi.waitFor(() => expect(getScanQueue().get(item.id)?.status).toBe('completed'), { timeout: 2000 });
+    expect(getScanQueue().get(item.id)?.result).toBeDefined();
     expect(mockScan).toHaveBeenCalledWith('test text', 'mock');
   });
 
@@ -95,9 +95,10 @@ describe('ScanQueue — uncovered branches', () => {
     mockScan.mockRejectedValue(new Error('Provider unavailable'));
     const item = getScanQueue().enqueue('key1', 2, 'test text', 'mock');
     getScanQueue().tick();
-    await vi.waitFor(() => expect(item.status).toBe('failed'), { timeout: 2000 });
-    expect(item.error).toBe('Provider unavailable');
-    expect(item.completedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    await vi.waitFor(() => expect(getScanQueue().get(item.id)?.status).toBe('failed'), { timeout: 2000 });
+    const failed = getScanQueue().get(item.id);
+    expect(failed?.error).toBe('Provider unavailable');
+    expect(failed?.completedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
   });
 
   it('SQ4: start() registers a timer; stop() clears it', () => {

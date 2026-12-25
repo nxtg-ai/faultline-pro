@@ -85,7 +85,7 @@ describe('verifyClaims — failed extraction', () => {
 describe('verifyClaims — mapping', () => {
   it('maps each claim to its verdict', async () => {
     const out = await verifyClaims({ text: 'x' }, { scanFn: async () => scanResult() });
-    expect(out.claims.map((c) => c.verdict)).toEqual(['VERIFIED', 'REFUTED']);
+    expect(out.claims.map((c) => c.verdict)).toEqual(['SUPPORTED', 'CONTRADICTED']);
     expect(out.claims_total).toBe(2);
     expect(out.degraded).toBe(false);
   });
@@ -165,7 +165,7 @@ describe('verifyClaims — degradation signal', () => {
     );
     // The unchecked claim is returned too, beyond max_claims (GoPMO 1.18.11.7.144):
     // a capped reply must show WHICH claim went unchecked, not only how many.
-    expect(out.claims.map((c) => [c.claim, c.verdict])).toEqual([['Claim one', 'VERIFIED'], ['Claim two', 'UNCHECKED']]);
+    expect(out.claims.map((c) => [c.claim, c.verdict])).toEqual([['Claim one', 'SUPPORTED'], ['Claim two', 'UNCHECKED']]);
     expect(out.unchecked_count).toBe(1);
     expect(out.degraded).toBe(true);
   });
@@ -206,8 +206,13 @@ describe('grounding — verdicts without evidence must not read as evidence', ()
     expect(isGrounded('Google Gemini')).toBe(true);
   });
 
+  it('recognises perplexity, which searches the web on every call and returns its citations', () => {
+    expect(isGrounded('perplexity')).toBe(true);
+    expect(isGrounded('Perplexity')).toBe(true);
+  });
+
   it('does not claim grounding for providers that judge from model knowledge', () => {
-    for (const p of ['openai', 'OpenAI', 'claude', 'perplexity', 'mock']) {
+    for (const p of ['openai', 'OpenAI', 'claude', 'mock']) {
       expect(isGrounded(p)).toBe(false);
     }
   });
@@ -224,6 +229,28 @@ describe('grounding — verdicts without evidence must not read as evidence', ()
     expect(out.grounded).toBe(false);
     expect(out.summary).toMatch(/NOT GROUNDED/);
     expect(out.summary).toMatch(/no evidence/i);
+  });
+
+  it('a Perplexity scan is not called ungrounded, in the field or in the summary', async () => {
+    const out = await verifyClaims({ text: 'x', provider: 'perplexity' }, { scanFn: async () =>
+      scanResult({ provider: 'Perplexity' }) },
+    );
+    expect(out.grounded).toBe(true);
+    expect(out.summary).not.toMatch(/NOT GROUNDED/);
+    expect(out.summary).not.toMatch(/model knowledge/);
+  });
+
+  it('hosted: reads the provider that ran, not the one that was named', async () => {
+    // Below Enterprise the API runs Gemini whatever provider the caller names.
+    const reply = scanResult({ provider: 'Google Gemini', verifications: { c1: { claimId: 'c1', status: 'supported', explanation: 'ok', sources: [{ title: 'S', uri: 'https://s.example' }] } } });
+    const out = await verifyClaims({ text: 'x', provider: 'openai' }, {
+      transport: { mode: 'hosted', apiUrl: 'https://api.example', apiKey: 'k' },
+      fetchImpl: (async () => new Response(JSON.stringify(reply), { status: 200, headers: { 'content-type': 'application/json' } })) as typeof fetch,
+      audit: false,
+    });
+    expect(out.provider).toBe('Google Gemini');
+    expect(out.grounded).toBe(true);
+    expect(out.summary).not.toMatch(/NOT GROUNDED/);
   });
 
   it('counts real verdicts that carry no source URL', async () => {
@@ -472,7 +499,7 @@ describe('verifyClaims — an unverified claim is never read as low risk', () =>
       { scanFn: scan, transport: { mode: 'local' } },
     );
     expect(out.claims.length).toBeGreaterThan(0);
-    expect(out.claims.every((c) => c.verdict === 'UNSUPPORTED')).toBe(true);
+    expect(out.claims.every((c) => c.verdict === 'UNVERIFIED')).toBe(true);
     expect(out.overall_risk).toBe('high');
   });
 });
@@ -584,7 +611,7 @@ describe('verifyClaims — not-checkable claims give no risk reading', () => {
     expect(calculateRisk({ d1: nc })).toBe('low');
     const out = await run({ d1: nc }, [{ id: 'd1', text: DOC, type: 'fact', importance: 3 }]);
     expect(out.claims).toHaveLength(1);
-    expect(out.claims[0]).toMatchObject({ verdict: 'UNCHECKED', unchecked_reason: 'not_verifiable' });
+    expect(out.claims[0]).toMatchObject({ verdict: 'UNVERIFIED', unchecked_reason: 'not_verifiable' });
     expect(out.risk_score).toBeNull();
     expect(out.summary).toMatch(/risk UNKNOWN/);
     expect(out.summary).not.toMatch(/risk LOW/);
@@ -630,7 +657,7 @@ describe('verifyClaims — max_claims never hides an unchecked or re-checked cla
     }, { degraded: true }) });
     expect(out.claims.map((c) => c.claim)).toEqual(['Top claim', 'Low claim that errored', 'Re-checked sentence']);
     expect(out.claims[1].verdict).toBe('UNCHECKED');
-    expect(out.claims[2]).toMatchObject({ verdict: 'VERIFIED', coverage_recheck: true });
+    expect(out.claims[2]).toMatchObject({ verdict: 'SUPPORTED', coverage_recheck: true });
     expect(out.claims[0]).not.toHaveProperty('coverage_recheck');
     // Second claim got a verdict and was left out by the limit.
     expect(out.truncated).toBe(true);
@@ -645,7 +672,7 @@ describe('verifyClaims — max_claims never hides an unchecked or re-checked cla
       s4: { ...ok('s4'), coverageRecheck: true },
     }) });
     expect(out.claims.map((c) => [c.claim, c.verdict])).toEqual([
-      ['Top claim', 'VERIFIED'], ['Second claim', 'VERIFIED'], ['Low claim that errored', 'UNCHECKED'], ['Re-checked sentence', 'VERIFIED'],
+      ['Top claim', 'SUPPORTED'], ['Second claim', 'SUPPORTED'], ['Low claim that errored', 'UNCHECKED'], ['Re-checked sentence', 'SUPPORTED'],
     ]);
     expect(out.truncated).toBe(false);
   });

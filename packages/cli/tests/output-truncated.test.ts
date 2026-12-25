@@ -15,14 +15,18 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { Claim, VerificationResult } from '../types';
 
-const sdk = vi.hoisted(() => ({ reply: {} as Record<string, unknown>, judge: null as Record<string, unknown> | null, kinds: [] as string[] }));
+const sdk = vi.hoisted(() => ({
+  reply: {} as Record<string, unknown>, first: [] as Array<Record<string, unknown>>, calls: 0,
+  judge: null as Record<string, unknown> | null, kinds: [] as string[],
+}));
 vi.mock('@google/genai', () => ({
   GoogleGenAI: class {
     models = {
       generateContent: async (req: GeminiRequest) => {
         const kind = requestKind(req);
+        sdk.calls++;
         sdk.kinds.push(kind);
-        return { usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 }, ...(kind === 'judge' && sdk.judge ? sdk.judge : sdk.reply) };
+        return { usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 }, ...(kind === 'judge' && sdk.judge ? sdk.judge : sdk.first.shift() ?? sdk.reply) };
       },
     };
   },
@@ -48,6 +52,7 @@ import { toClaimVerdict, isProviderUnchecked } from '../cli/verdict';
 import { evaluateGuard, formatGuardReport } from '../cli/guard';
 import { isBillableVerdict } from '../lib/verdict-guard';
 import { classifyError } from '../cli/telemetry';
+import { captureUsage } from '../lib/usage-sink';
 
 const CLAIM: Claim = { id: 'c1', text: 'The Eiffel Tower is in Paris.', type: 'fact', importance: 3 };
 const SOURCES = [{ title: 's', uri: 'https://example.org/a' }];
@@ -86,6 +91,8 @@ async function extractionReason(run: () => Promise<unknown>): Promise<string> {
 beforeEach(() => {
   mockFetch.mockReset();
   sdk.reply = {};
+  sdk.first = [];
+  sdk.calls = 0;
   sdk.judge = null;
   sdk.kinds = [];
   vi.spyOn(console, 'error').mockImplementation(() => undefined);
@@ -149,6 +156,22 @@ describe('Gemini (finishReason MAX_TOKENS)', () => {
       sdk.reply = { text, candidates: [{ finishReason: 'MAX_TOKENS' }] };
       expect(await extractionReason(() => extractClaims('The Eiffel Tower is in Paris.', 'k'))).toBe('output_truncated');
     }
+  });
+
+  it('extraction of a short text is asked once more after a cut-off reply, both calls metered; of a long one it is not', async () => {
+    const cut = { text: CLAIM_ARRAY, candidates: [{ finishReason: 'MAX_TOKENS' }] };
+    const whole = { text: CLAIM_ARRAY, candidates: [{ finishReason: 'STOP' }] };
+    sdk.first = [cut];
+    sdk.reply = whole;
+    const { legs: usage, result } = await captureUsage(() => extractClaims('The Eiffel Tower is in Paris.', 'k'));
+    expect(result.map((c: Claim) => c.text)).toEqual(['The Eiffel Tower is in Paris.']);
+    expect(sdk.calls).toBe(2);
+    expect(usage).toHaveLength(2);
+
+    sdk.calls = 0;
+    sdk.first = [cut];
+    expect(await extractionReason(() => extractClaims('The Eiffel Tower is in Paris. '.repeat(700), 'k'))).toBe('output_truncated');
+    expect(sdk.calls).toBe(1);
   });
 
   it('retrieval: a failed retrieval, rejected with reason output_truncated', async () => {

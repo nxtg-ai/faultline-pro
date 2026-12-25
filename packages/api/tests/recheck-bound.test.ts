@@ -40,7 +40,7 @@ vi.mock('../src/plugins/provider-entitlement.js', async (importOriginal) => ({
   entitledProvider: (_request: unknown, named: string | undefined) => named,
 }));
 
-type Mode = 'every' | 'firstOnly' | 'opinionsOnly' | 'rewriteHours';
+type Mode = 'every' | 'firstOnly' | 'opinionsOnly' | 'dropDeadline';
 
 const control = {
   mode: 'every' as Mode,
@@ -61,7 +61,7 @@ vi.mock('@nxtg/faultline/providers/registry.js', async (importOriginal) => {
       const claim = (s: string, i: number, type: Claim['type'] = 'fact'): Claim => ({ id: `c${i + 1}`, text: s, type, importance: 5 });
       if (control.mode === 'firstOnly') return parts.slice(0, 1).map((s, i) => claim(s, i));
       if (control.mode === 'opinionsOnly') return parts.map((s, i) => claim(s, i, 'opinion'));
-      if (control.mode === 'rewriteHours') return parts.map((s, i) => claim(s.replace(/hours/g, 'days'), i));
+      if (control.mode === 'dropDeadline') return parts.map((s, i) => claim(s.replace(/ within .*/, ''), i));
       return parts.map((s, i) => claim(s, i));
     },
     verifyClaim: async (claim: Claim): Promise<VerificationResult> => {
@@ -133,7 +133,7 @@ const sentences = (n: number): string => {
   textSeq += 1;
   return Array.from({ length: n }, (_, i) => `Report ${textSeq} sentence ${i + 1} states a checkable fact.`).join(' ');
 };
-/** `n` sentences whose extraction (mode rewriteHours) changes "hours" to "days": each is re-checked. */
+/** `n` sentences whose extraction (mode dropDeadline) leaves out "within 2 hours": each is re-checked. */
 const hoursSentences = (n: number): string => {
   textSeq += 1;
   return Array.from({ length: n }, (_, i) => `Report ${textSeq} refund ${i + 1} is paid within ${i + 2} hours.`).join(' ');
@@ -179,16 +179,16 @@ async function finishedJob(owner: { id: string; key: string }, jobId: string): P
 
 describe('a. a full scan counts its re-checks at admission and releases them unbilled', () => {
   it('the quote counts every fact claim, re-checks included', async () => {
-    control.mode = 'rewriteHours';
+    control.mode = 'dropDeadline';
     const key = customer(100);
     const res = await post('/scan/full/estimate', key.key, { text: hoursSentences(9), provider: ENGINE_PROVIDER });
     expect(res.statusCode).toBe(200);
-    // 9 extracted claims (each changed "hours" to "days") + 9 re-checks.
+    // 9 extracted claims (each without its deadline) + 9 re-checks.
     expect(res.json()).toMatchObject({ factClaims: 18, units: 3 });
   });
 
   it('a key whose cap covers the extracted claims but not the re-checks is refused, 402, before any verify', async () => {
-    control.mode = 'rewriteHours';
+    control.mode = 'dropDeadline';
     const key = customer(12);
     const est = (await post('/scan/full/estimate', key.key, { text: hoursSentences(9), provider: ENGINE_PROVIDER })).json();
     const start = await post('/scan/full', key.key, { estimateId: est.estimateId }, { 'idempotency-key': 'idem-recheck-cap-01' });
@@ -199,7 +199,7 @@ describe('a. a full scan counts its re-checks at admission and releases them unb
   });
 
   it('the job holds re-checks while it runs, bills only the extracted claims and refunds the re-check units', async () => {
-    control.mode = 'rewriteHours';
+    control.mode = 'dropDeadline';
     const key = customer(100);
     const est = (await post('/scan/full/estimate', key.key, { text: hoursSentences(9), provider: ENGINE_PROVIDER })).json();
     const start = await post('/scan/full', key.key, { estimateId: est.estimateId }, { 'idempotency-key': 'idem-recheck-settle-01' });
@@ -281,7 +281,7 @@ describe('b. a metered key gets at most its claim cap of free re-checks a month'
     control.mode = 'firstOnly';
     for (let i = 0; i < 2; i++) await post('/scan', key.key, { text: sentences(6), provider: ENGINE_PROVIDER });
     expect(control.recheckCalls).toBe(10);
-    control.mode = 'rewriteHours';
+    control.mode = 'dropDeadline';
     const est = (await post('/scan/full/estimate', key.key, { text: hoursSentences(3), provider: ENGINE_PROVIDER })).json();
     expect(est.factClaims).toBe(6);
     const start = await post('/scan/full', key.key, { estimateId: est.estimateId }, { 'idempotency-key': 'idem-recheck-full-01' });

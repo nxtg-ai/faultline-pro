@@ -102,4 +102,23 @@ describe('a client that disconnects mid-scan', () => {
     await until(() => getClaimMeter().reservedFor(key.id) === 0, 'the reservation to be freed');
     expect(getClaimMeter().reservedFor(key.id)).toBe(0);
   });
+
+  it('frees what a batch reserved, also when no text of it is checked', async () => {
+    const key = getKeyStore().create('customer', ['scan'], undefined, { metered: true, claimCap: 100 });
+    let open!: () => void;
+    control.gate = new Promise<void>((resolve) => { open = resolve; });
+    const { port } = app.server.address() as AddressInfo;
+    const body = JSON.stringify({ texts: Array.from({ length: 7 }, (_, i) => `One fact ${i}. Two facts ${i}.`), provider: ENGINE_PROVIDER });
+    const req = httpRequest({ host: '127.0.0.1', port, path: '/scan/batch', method: 'POST',
+      headers: { 'x-api-key': key.key, 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } });
+    req.on('error', () => {});
+    req.end(body);
+    await until(() => control.verifyCalls >= 2, 'the batch to start verifying');
+    expect(getClaimMeter().reservedFor(key.id)).toBeGreaterThan(20);
+    req.destroy();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    open();
+    await until(() => getClaimMeter().reservedFor(key.id) === 0, 'the reservation to be freed');
+    expect(getClaimMeter().usageFor(key.id).used).toBeLessThanOrEqual(14);
+  });
 });

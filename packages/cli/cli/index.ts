@@ -197,15 +197,14 @@ Example output:
   Provider:     Google Gemini
   Overall Risk: HIGH
   --- Claim Verifications ---
-    [OK] c1: supported — Confirmed by census data. (confidence: 0.82)
-    [!!] c2: contradicted — Audit found significant bias. (confidence: 0.91)
-    [??] c3: mixed — Evidence varies by region. (confidence: 0.63)
+    [OK] c2: supported — Multiple search findings confirm that PostgreSQL 17 was officially released on September 26, 2024, directly supporting the claim. (confidence: 0.30)
+    [--] c1: unverified — First-person claim: the text does not name the speaker, so no source can be tied to them. (confidence: 0.30)
+    [!!] c3: contradicted — The search findings clearly refute the claim, showing that Python 3.13 made the removal of the global interpreter lock an optional, experimental feature rather than removing it by default. (confidence: 0.85)
   --- Triggered EU AI Act Articles ---
-    Annex III §4: Employment and recruitment AI (affects: c2)
+    Article 50 (AI-generated content): Limited Risk: We also moved to Python 3.13, which removed the global interpreter lock by defau (claims: c3)
 
 Usage:
-  <agent output> | faultline guard [--fail-on refuted|unsupported] [--json] [--provider gemini]   Check piped text; advisory unless --fail-on
-  faultline scan --demo                                               Run interactive demo (no API key required)
+  <agent output> | faultline guard [--fail-on contradicted|unverified] [--json] [--provider gemini]   Check piped text; advisory unless --fail-on
   faultline scan --input <file> [--provider gemini|claude|openai|perplexity|mock] [--min-confidence 0.0-1.0] [--output-format json|markdown|html|sarif] [--sarif] [--rules pii,bias,toxicity] [--fail-on critical|high|medium|low]
   faultline scan --dir <path> [--glob "*.txt"] [--provider gemini] [--output-format sarif] [--fail-on high]
   faultline aggregate --dir <path> [--output-format json|markdown|html|sarif]  Aggregate scan results
@@ -648,7 +647,7 @@ export async function main(args: string[]): Promise<{ exitCode: number; output: 
       if (failOnRaw !== undefined && !isFailOn(failOnRaw)) {
         return {
           exitCode: 1,
-          output: `Error: --fail-on must be one of ${FAIL_ON_VALUES.join('|')}. Got "${failOnRaw}".`,
+          output: `Error: --fail-on must be one of ${FAIL_ON_VALUES.join('|')} (refuted and unsupported are the old names of contradicted and unverified). Got "${failOnRaw}".`,
         };
       }
       const failOn = failOnRaw as import('./guard.js').FailOn | undefined;
@@ -674,6 +673,13 @@ export async function main(args: string[]): Promise<{ exitCode: number; output: 
         return failOn ? { exitCode: 1, output: noKey.output } : noKey;
       }
 
+      const warnUngrounded = (name: string | undefined): void => {
+        process.stderr.write(
+          `faultline guard: provider "${name}" does not retrieve sources — verdicts ` +
+            'will carry no evidence. Use gemini for source-backed verification.\n',
+        );
+      };
+
       const guardText = (await readStdin()).trim();
       if (!guardText) {
         return {
@@ -681,7 +687,7 @@ export async function main(args: string[]): Promise<{ exitCode: number; output: 
           output:
             'Error: guard reads the text to check from stdin, and nothing was piped in.\n\n' +
             '  Example:\n' +
-            '    claude -p "summarise the release" | npx @nxtg/faultline guard --fail-on refuted\n' +
+            '    claude -p "summarise the release" | npx @nxtg/faultline guard --fail-on contradicted\n' +
             '    cat report.md | npx @nxtg/faultline guard --json',
         };
       }
@@ -691,11 +697,8 @@ export async function main(args: string[]): Promise<{ exitCode: number; output: 
           'faultline guard: --provider mock returns SYNTHETIC results and verifies nothing. ' +
             'Use it for CI wiring only.\n',
         );
-      } else if (!isGrounded(guardProvider)) {
-        process.stderr.write(
-          `faultline guard: provider "${guardProvider}" does not retrieve sources — verdicts ` +
-            'will carry no evidence. Use gemini for source-backed verification.\n',
-        );
+      } else if (guardTransport.mode === 'local' && !isGrounded(guardProvider)) {
+        warnUngrounded(guardProvider);
       }
 
       let guardResult;
@@ -711,6 +714,11 @@ export async function main(args: string[]): Promise<{ exitCode: number; output: 
             `faultline guard: verification could not run — ${detail}\n` +
             'No claims were checked. This is not a pass and not a failure of the text.',
         };
+      }
+
+      // The hosted API may run another provider than the one named, so its warning waits for the reply.
+      if (guardTransport.mode === 'hosted' && !isGrounded(guardResult.provider ?? guardProvider)) {
+        warnUngrounded(guardResult.provider ?? guardProvider);
       }
 
       const guardReport = evaluateGuard(guardResult, failOn);

@@ -14,13 +14,17 @@ import { GeminiGroundingRetriever } from '../providers/gemini_provider.js';
 import { OpenAIWebSearchRetriever } from '../providers/openai_web_search_retriever.js';
 import { ParallelSearchRetriever } from '../providers/parallel_search_retriever.js';
 import { RetrievalError } from '../providers/retrieval-error.js';
+import { contextEntries, contextSearchTerms, type SecondOpinion } from '../lib/claim-context.js';
+import { dispositionOf } from '../lib/disposition.js';
+import { COPY_NOTE, copiesExplanation, partitionCopies } from '../lib/self-copy.js';
 import { sanitizeVerifyError } from '../services/verify-error.js';
 import type { GroundingMode } from './grounding.js';
 import { consensusVerify, type NamedProvider } from '../consensus/consensus_engine.js';
 import { classifyApiError } from '../providers/extraction-error.js';
 import { OUT_OF_CREDITS_VERIFY_MESSAGE } from '../services/verify-error.js';
-import { abstainWithoutSource, guardVerdict, isNotCheckable, referenceNotFoundVerdict, unnamedReferenceVerdict } from '../lib/verdict-guard.js';
-import { isUnnamedReference } from '../lib/citation.js';
+import { abstainWithoutSource, firstPersonVerdict, guardVerdict, isNotCheckable, otherSubjectVerdict, referenceNotFoundVerdict, unnamedReferenceVerdict, KNOWN_RIGHT_NOTE, SECOND_OPINION_NOTE } from '../lib/verdict-guard.js';
+import { isCitationClaim, isUnnamedReference } from '../lib/citation.js';
+import { farOpenFigure, onlyRounded, OPEN_FIGURE_NOTE } from '../lib/open-figure.js';
 import { attachEvidence, type EvidenceOptions } from '../evidence/passage.js';
 import { attachIndependentEvidence, type IndependentEvidenceOptions } from '../evidence/independent.js';
 import { checkCitationDoi, DOI_RETRIEVER, resolveDoiCheck, type DoiCheckOptions } from '../evidence/doi.js';
@@ -457,6 +461,11 @@ export interface RunVerificationOptions {
    * boot). `false`: no DOI check. FAULTLINE_DOI_CHECK=off turns it off either way.
    */
   doi?: DoiCheckOptions | false;
+  /**
+   * What to keep of a verdict once it has been reported to onClaimVerified; omitted, all of it.
+   * A caller that stores each verdict as it lands need not hold its sources' excerpts twice.
+   */
+  keep?: (verdict: VerificationResult) => VerificationResult;
 }
 
 /** What one verify-stage run produced. */
@@ -553,6 +562,23 @@ function notCheckedResult(claim: Claim, explanation: string, reason: Verificatio
 }
 
 /**
+ * The second opinion on a claim just called contradicted: a neutral question, a search of its
+ * own, and an answer from what that found and what the model knows. A copy of the text under
+ * check is no finding. Undefined when the provider or the search cannot give one, or when a
+ * step failed: the first evidence then decides alone.
+ */
+async function secondOpinionOn(claim: Claim, provider: LLMProvider, retriever: Retriever): Promise<SecondOpinion | undefined> {
+  if (!provider.askClaimQuestion || !provider.askSecondOpinion || !retriever.lookUp) return undefined;
+  try {
+    const { question, queries } = await provider.askClaimQuestion(claim);
+    const { kept } = partitionCopies(await retriever.lookUp(question, queries), claim.sourceSentences);
+    return kept.length > 0 ? await provider.askSecondOpinion(claim, kept) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Retrieve, then judge: the parallel grounding mode for one claim: one search
  * and one judge call (plus at most one rate-limit fallback call on the judge),
  * no other retry. The retriever finds the sources; the provider judges the
@@ -568,7 +594,24 @@ function notCheckedResult(claim: Claim, explanation: string, reason: Verificatio
  * gemini-grounding), `retrieverModel` its mode label, and both timestamps.
  * The judge may retry once on its rate-limit fallback model
  * (`rateLimitFallback`, Gemini only); the verdict then names that model and
- * carries `judgeFallback: true`.
+ * carries `judgeFallback: true`. *
+ * A claim with context fields (Claim.context) is searched with the context
+ * terms its text lacks (contextSearchTerms) and judged with the context
+ * block in the prompt (`claimContext`). A claim without them is searched and
+ * judged exactly as before. A claim with `ownLink` (its source sentence holds
+ * its own link) is judged with the own-link line (`ownLinkRule`); any other
+ * claim's judge request is unchanged.
+ *
+ * A claim that comes back contradicted gets one more question, when the provider
+ * can answer it (askSameSubject): is that evidence about the same subject and time?
+ * Beside it a second opinion runs its own search for the fact (secondOpinionOn). When the
+ * first evidence is about something else, a second opinion with a page to show decides, and
+ * without one the claim reads unverified (otherSubjectVerdict). When it is about the same
+ * thing and the second opinion holds the claim to be right, the claim reads mixed, never
+ * contradicted. When the first source only rounds the text's figure
+ * (onlyRounded), the page the second opinion found supports the claim. A
+ * supported claim with an open figure far from one in the judge's explanation gets one
+ * question too (askOpenFigure): is that figure a fair way to put it? If not, it is contradicted.
  */
 export async function retrieveThenVerify(
   claim: Claim,
@@ -578,7 +621,10 @@ export async function retrieveThenVerify(
 ): Promise<VerificationResult> {
   let sources: Source[];
   try {
-    sources = await retriever.retrieve(claim.text);
+    // The context terms the claim text lacks go to the search with it; with none,
+    // the call is exactly as before (the claim text alone).
+    const terms = contextSearchTerms(claim);
+    sources = terms === '' ? await retriever.retrieve(claim.text) : await retriever.retrieve(claim.text, terms);
   } catch (err) {
     const failure = RetrievalError.fromError(err);
     return notCheckedResult(claim, failure.message, failure.reason);
@@ -588,26 +634,89 @@ export async function retrieveThenVerify(
     const failure = new RetrievalError('provider_error', new Error(`${retriever.name} resolved no source`));
     return notCheckedResult(claim, failure.message, failure.reason);
   }
+  // Self-copy guard (lib/self-copy.ts): a source holding the claim's source sentence AND a
+  // neighbouring sentence verbatim is a copy of the text under check. It is not shown to
+  // the judge and is returned marked, so the reader sees why it did not count. With no
+  // copy found the judge request is exactly as before.
+  const { kept, copies } = partitionCopies(sources, claim.sourceSentences);
+  const markedCopies: Source[] = copies.map((c) => ({ ...c, copyOfInput: true, note: COPY_NOTE }));
+  if (copies.length > 0 && kept.length === 0) {
+    return {
+      claimId: claim.id,
+      status: 'unverified',
+      explanation: `The only sources found were copies of the text under check, so nothing independent was found. ${copiesExplanation(copies.length)}`,
+      sources: markedCopies,
+      provenance: { provider: providerName, model: provider.modelId, verifiedAt: new Date().toISOString(), retriever: retriever.name, retrievedAt },
+    } as VerificationResult;
+  }
+  sources = kept;
   if (typeof provider.verifyClaimGrounded !== 'function') {
     return notCheckedResult(claim, 'The verify provider cannot judge a claim against supplied sources, so this claim was not checked.', 'provider_error');
   }
   let judged: VerificationResult;
   try {
-    judged = await provider.verifyClaimGrounded(claim, sources, { withExcerpts: true, sourcesRule: true, rateLimitFallback: true });
+    // claimContext only for a claim with context, so a claim without it is judged exactly as before.
+    const withContext = contextEntries(claim).length > 0 ? { claimContext: true } : {};
+    // ownLinkRule only for a claim whose source sentence holds its own link, likewise.
+    const withOwnLink = claim.ownLink === true ? { ownLinkRule: true } : {};
+    judged = await provider.verifyClaimGrounded(claim, sources, { withExcerpts: true, sourcesRule: true, rateLimitFallback: true, ...withContext, ...withOwnLink });
   } catch (err) {
     return notCheckedResult(claim, sanitizeVerifyError(err), classifyApiError(err));
   }
   if (!judged || typeof judged !== 'object') return notCheckedResult(claim, 'Verify failed.', 'provider_error');
   // A judge that reported its own failure (a 429, an unreadable reply) is not checked; it keeps its reason.
   if (judged.apiError === true) return { ...judged, claimId: claim.id, provenance: undefined };
+  // "Contradicted" stands only on evidence about the same subject and time, and not against
+  // a second search that found the claim right. Asked after the judge, whose request is
+  // unchanged, and only then. No answer to the first question: the claim is not checked.
+  if (judged.status === 'contradicted' && !isCitationClaim(claim) && typeof provider.askSameSubject === 'function') {
+    try {
+      // Both are waited for, also when the first fails: a call still running would miss the scan's cost record.
+      const [asked, opinion] = await Promise.allSettled([
+        provider.askSameSubject(claim, judged.explanation ?? '', sources),
+        secondOpinionOn(claim, provider, retriever),
+      ]);
+      if (asked.status === 'rejected') throw asked.reason;
+      const answer = asked.value;
+      const second = opinion.status === 'fulfilled' ? opinion.value : undefined;
+      // Only when it is clear what the claim is about: with 'cannot tell', a second search guesses too.
+      const bySecond = answer === 'no' && second && second.verdict !== 'unknown' && second.fact !== '' && second.sources.length > 0;
+      if (answer !== 'yes') {
+        if (bySecond) {
+          judged = { ...judged, status: second.verdict as 'supported' | 'contradicted', explanation: second.fact };
+          sources = second.sources;
+        } else judged = otherSubjectVerdict(judged, answer);
+      } else if (second?.verdict === 'supported' && second.fact !== '' && second.sources.length > 0 && onlyRounded(claim.text, judged.explanation ?? '')) {
+        // The figures alone cannot tell "rose 10.3%" from "fell 10%": the second opinion's page and its fact carry the verdict.
+        judged = { ...judged, status: 'supported', explanation: second.fact };
+        sources = second.sources;
+      } else if (second?.verdict === 'supported') {
+        judged = { ...judged, status: 'mixed', explanation: `${judged.explanation} ${second.sources.length > 0 ? SECOND_OPINION_NOTE : KNOWN_RIGHT_NOTE}${second.fact ? ` It says: ${second.fact}` : ''}` };
+        const seen = new Set(second.sources.map((s) => s.uri));
+        sources = [...second.sources, ...sources.filter((s) => !seen.has(s.uri))];
+      }
+    } catch (err) {
+      return notCheckedResult(claim, sanitizeVerifyError(err), classifyApiError(err));
+    }
+  } else if (judged.status === 'supported' && !isCitationClaim(claim) && typeof provider.askOpenFigure === 'function' && farOpenFigure(claim.text, judged.explanation ?? '')) {
+    // "Over 11 million" when the judge found 1.4 billion: true word for word, and not what a reader takes from it.
+    try {
+      if (await provider.askOpenFigure(claim, judged.explanation ?? '') === 'no') judged = { ...judged, status: 'contradicted', explanation: `${judged.explanation} ${OPEN_FIGURE_NOTE}` };
+    } catch (err) {
+      return notCheckedResult(claim, sanitizeVerifyError(err), classifyApiError(err));
+    }
+  }
   const own = judged.provenance;
   const retrieverModel = (retriever as { model?: unknown }).model;
   return {
     ...judged,
     claimId: claim.id,
-    // The retrieved set, whatever the judge echoed back. None on a claim the
-    // judge said the sources do not address (notCheckableVerdict).
-    sources: isNotCheckable(judged) ? [] : sources,
+    ...(copies.length > 0 && typeof judged.explanation === 'string'
+      ? { explanation: `${judged.explanation} ${copiesExplanation(copies.length)}`.trim() } : {}),
+    // The retrieved set the judge saw, whatever it echoed back, then any copies of the
+    // text under check, marked. None on a claim the judge said the sources do not
+    // address (notCheckableVerdict).
+    sources: isNotCheckable(judged) ? [] : [...sources, ...markedCopies],
     provenance: {
       provider: providerName,
       model: typeof own?.model === 'string' && own.model.length > 0 ? own.model : provider.modelId,
@@ -678,6 +787,22 @@ async function verifyOneClaimByMode(
 }
 
 /**
+ * The first-person gate (firstPersonVerdict), with one question before it takes a
+ * "contradicted" away: is the wrong part about the speaker? A public fact in the same sentence
+ * is as wrong whoever wrote it. Without a clear 'other', and for every other status, the gate
+ * decides as before.
+ */
+async function firstPersonOutcome(claim: Claim, result: VerificationResult, provider: LLMProvider | undefined): Promise<VerificationResult> {
+  const gated = firstPersonVerdict(claim, result);
+  if (gated === result || result.status !== 'contradicted' || typeof provider?.askAboutSpeaker !== 'function') return gated;
+  try {
+    return await provider.askAboutSpeaker(claim, result.explanation ?? '') === 'other' ? result : gated;
+  } catch {
+    return gated;
+  }
+}
+
+/**
  * Verify `claims` in order with `options.concurrency` workers (default
  * VERIFY_CONCURRENCY). Every claim is
  * attempted unless `signal` aborts, in which case the rest are reported in
@@ -688,7 +813,7 @@ export async function runVerification(
   verifier: Verifier,
   options: RunVerificationOptions = {},
 ): Promise<VerificationRun> {
-  const { onProgress, onClaimVerified, signal, flagExhaustedRetries = true } = options;
+  const { onProgress, onClaimVerified, signal, flagExhaustedRetries = true, keep = (verdict) => verdict } = options;
   const concurrency = resolveVerifyConcurrency(options.concurrency ?? VERIFY_CONCURRENCY);
   const doi = resolveDoiCheck(options.doi);
   const verifications: Record<string, VerificationResult> = {};
@@ -701,7 +826,9 @@ export async function runVerification(
       // The raw provider result is shape-checked first (guardVerdict): any malformed source
       // entry makes the whole result a provider error. Only a well-formed verdict then has
       // its unopenable sources dropped, and is reported as unverified when none remain
-      // (abstainWithoutSource), before anything reads or bills it.
+      // (abstainWithoutSource), before anything reads or bills it. A first-person
+      // claim then reads unverified unless a source names its speaker (firstPersonVerdict),
+      // on every verify path (grounded, sources, consensus, DOI).
       // A coverage re-check is never billed, so the caller may bound how many run
       // (lib/recheck-allowance.ts). A refused one makes no provider call and says why.
       if (claims[i].coverageRecheck === true) {
@@ -717,7 +844,7 @@ export async function runVerification(
           continue;
         }
       }
-      const guarded = abstainWithoutSource(guardVerdict(await verifyOneClaim(claims[i], verifier, flagExhaustedRetries, doi), claims[i].id));
+      const guarded = await firstPersonOutcome(claims[i], abstainWithoutSource(guardVerdict(await verifyOneClaim(claims[i], verifier, flagExhaustedRetries, doi), claims[i].id)), verifier.consensusRig ? undefined : verifier.provider);
       // A reference with no title and no DOI: support for "a work by these authors
       // exists" says nothing about the cited one.
       const checked = guarded.status === 'supported' && isUnnamedReference(claims[i].citation) ? unnamedReferenceVerdict(guarded) : guarded;
@@ -728,10 +855,13 @@ export async function runVerification(
         ? await attachIndependentEvidence(withSources, claims[i].text, options.independentEvidence)
         : withSources;
       // A coverage re-check's verdict is marked, so no billing path counts it (isBillableVerdict).
-      const marked = claims[i].coverageRecheck === true ? { ...result, coverageRecheck: true } : result;
-      verifications[claims[i].id] = marked;
-      results[i] = marked;
+      const disposition = dispositionOf(claims[i], result);
+      const labelled = disposition ? { ...result, disposition } : result;
+      const marked = claims[i].coverageRecheck === true ? { ...labelled, coverageRecheck: true } : labelled;
       onClaimVerified?.(claims[i], marked, i, claims.length);
+      const kept = keep(marked);
+      verifications[claims[i].id] = kept;
+      results[i] = kept;
     }
   };
   await Promise.all(Array.from({ length: Math.min(concurrency, claims.length) }, runSlot));

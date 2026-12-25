@@ -39,7 +39,7 @@ _All providers ran against mock scan engine (no API keys configured). Latency re
 **Measured hit ratio**: 49.5%
 **Speedup factor** (MISS p50 ÷ HIT p50): **1.7×** (in-process with mock engine)
 
-> With a real LLM provider (500 ms – 5 s per scan), cache hits are **100–1000× faster**.
+> With a real provider a scan of eight claims takes 20 to 35 seconds on the hosted API (two texts, 2026-12-24: 23 and 32 s); a cache hit answers at once.
 > Cache TTL default: 24 hours (configurable via `FAULTLINE_CACHE_TTL_MS`).
 
 ---

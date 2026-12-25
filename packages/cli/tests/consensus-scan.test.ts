@@ -86,7 +86,7 @@ describe('scan — consensus mode (additive opt-in)', () => {
 
     const verdicts: VerificationResult[] = [];
     const r = await scan(
-      'A single factual claim about the subject matter.',
+      'Verifiable factual claim number 1 about the subject matter.',
       'gemini',
       undefined,
       undefined,
@@ -114,7 +114,7 @@ describe('scan — consensus mode (additive opt-in)', () => {
     mockExtract.mockResolvedValue(claims(1));
     mockVerify.mockResolvedValue({ claimId: 'c1', status: 'supported', explanation: 's', sources: [] });
 
-    const r = await scan('A single factual claim about the subject matter.', 'gemini');
+    const r = await scan('Verifiable factual claim number 1 about the subject matter.', 'gemini');
 
     const verdict = r.verifications['c1'];
     expect(verdict.apiError).toBeUndefined();
@@ -134,7 +134,7 @@ describe('scan — consensus mode (additive opt-in)', () => {
       .mockRejectedValueOnce(new Error('400 Bad Request')); // claude dead
 
     const r = await scan(
-      'A single factual claim about the subject matter.',
+      'Verifiable factual claim number 1 about the subject matter.',
       'gemini',
       undefined, undefined, undefined, undefined,
       { consensus: true, consensusProviders: ['gemini', 'openai', 'claude'] },

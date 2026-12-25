@@ -14,6 +14,7 @@ import { validateConsensusVoters, consensusHadNoVoters, consensusUnavailableBody
 import { isConsensusUnavailableError } from '@nxtg/faultline/cli/verify-runner.js';
 import { meterScan } from '../lib/scan-quota.js';
 import { scanWithSpend } from '../lib/scan-spend.js';
+import { scanPersonOf } from '../lib/person.js';
 import { resolveVerifyPolicy, withVerificationTier } from '../plugins/verify-cap.js';
 import { isExtractionError } from '@nxtg/faultline/providers/extraction-error.js';
 import { extractionFailedBody } from '../lib/extraction-failure.js';
@@ -233,7 +234,7 @@ export async function streamRoutes(fastify: FastifyInstance): Promise<void> {
 
       try {
         // Spend is recorded inside scanWithSpend, also when the scan throws after a provider call.
-        const spend = { text, provider: effectiveProvider, keyId, startTime, tier: resolveTierFromRequest(keyId, request.headers['x-user-tier']) };
+        const spend = { text, provider: effectiveProvider, keyId, startTime, person: scanPersonOf(request), tier: resolveTierFromRequest(keyId, request.headers['x-user-tier']) };
         const result = await scanWithSpend(spend, () => scan(
           text,
           effectiveProvider,
@@ -369,7 +370,7 @@ export async function streamRoutes(fastify: FastifyInstance): Promise<void> {
 
       try {
         // Spend is recorded inside scanWithSpend, also when the scan throws after a provider call.
-        const spend = { text, provider: effectiveProvider, pipelineConfig, keyId, startTime, tier: resolveTierFromRequest(keyId, request.headers['x-user-tier']) };
+        const spend = { text, provider: effectiveProvider, pipelineConfig, keyId, startTime, person: scanPersonOf(request), tier: resolveTierFromRequest(keyId, request.headers['x-user-tier']) };
         const result = await scanWithSpend(spend, () => scan(
           text,
           effectiveProvider,

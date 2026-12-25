@@ -24,12 +24,12 @@ The hosted API ships three governance records as code: a risk register export (`
 | Item | State | How checked |
 |---|---|---|
 | Release stage | **Alpha.** Limits and features may change; no SLA | `GET /health` reports `stage: alpha` |
-| CLI on npm | `@nxtg/faultline` 0.12.6 | `npm view @nxtg/faultline version` |
-| Hosted API | `https://faultline-api.fly.dev`, version 0.12.6 | `curl https://faultline-api.fly.dev/health` |
+| CLI on npm | `@nxtg/faultline` 0.13.0 | `npm view @nxtg/faultline version` |
+| Hosted API | `https://faultline-api.fly.dev`, version 0.13.0 | `curl https://faultline-api.fly.dev/health` |
 | Hosted MCP endpoint | `https://faultline-api.fly.dev/mcp` (streamable HTTP, header `X-API-Key`, tool `verify_claims`); listed in the official MCP Registry as `io.github.nxtg-ai/faultline`. A request without a key gets `401` | `server.json`; live `initialize` 2026-11-20 |
 | Web app | https://faultline.nxtg.ai (separate repo, `faultline-web`, on Vercel) | live pricing page read 2026-11-20 |
 | Plans | Free 5 scans/month (3 without an account). Personal $19/mo, 100 scans. Pro $49/mo, 500 scans. No plan includes an API key today. Enterprise: custom, scan allowance set in the contract | https://faultline.nxtg.ai/pricing |
-| API key | $10 a month with 100 billed claims included, then $0.10 per billed claim; a key stops at 1,000 billed claims a month. A claim is billed only when it gets a verdict backed by a source | https://faultline.nxtg.ai/pricing; live claim-cap check 2026-11-20 (402 `claim_cap_reached` at the cap) |
+| API key | Issued by hand during alpha, request one at https://nxtg.ai/contact?ref=faultline-api-key. $10 a month with 100 billed claims included, then $0.10 per billed claim; a key stops at 1,000 billed claims a month. A claim is billed only when it gets a verdict backed by a source | https://faultline.nxtg.ai/pricing; live claim-cap check 2026-11-20 (402 `claim_cap_reached` at the cap) |
 | Judge and extraction models | Judge `gemini-3.1-pro-preview` (rate-limit fallback `gemini-4-carbon` from the fly-ops switch after the argon deprecation; `gemini-4-argon` before), extraction `gemini-3.5-flash-lite` | `GET /health` `models` |
 | Multi-model consensus | **Enterprise only.** The API returns `403 consensus_not_in_plan` to any caller below Enterprise, before the stream opens | `packages/api/src/plugins/consensus-entitlement.ts`; live Enterprise consensus scan 2026-11-20: OpenAI, Gemini and Claude voted |
 | `POST /critique` | Needs an API key. Rate limited. Covered by the provider-spend cap and written to the spend ledger | `packages/api/src/routes/critique.ts` |
@@ -43,10 +43,10 @@ The hosted API ships three governance records as code: a risk register export (`
 | Capability | Description |
 |---|---|
 | Atomic claim extraction | Decomposes AI output into fact / opinion / interpretation with importance scoring |
-| Per-claim verification | Verdict: supported / contradicted / mixed / unverified + confidence score |
+| Per-claim verification | Verdict: supported / contradicted / mixed / unverified, with the sources found |
 | Scan comparison | `POST /scan/compare` + `faultline compare` — new/removed claims, verdict changes, trust score delta |
-| CI gate | `faultline compliance-report --ci` exits 1 when the scan's overall risk is high or critical, an article check in the report has failed, the report's domain checklist item has not passed, or the report score is below `--threshold`; `--strict` also fails on partly met article checks and on checklist items not assessed. Otherwise it exits 0 |
-| Weakest-link detection | Per-claim fragility scoring — finds the claim that most undermines the argument |
+| CI gate | `faultline compliance-report --ci` exits 1 when the scan's overall risk is high or critical, an article check in the report has failed, the report's domain checklist item has not passed, or the report score is below `--threshold`; `--strict` also fails on partly met article checks and on checklist items not assessed. Otherwise it exits 0. It reports what the scan found in one text, not an assessment of your AI system: an article the text says nothing about can still read COMPLIANT and counts in the score |
+| Weakest-link detection | Finds the claim that most undermines the argument |
 | Claim dependency graph | Mermaid and Graphviz DOT visualizations |
 | Rules engine | YAML-defined rules; built-in PII, bias, toxicity rulesets |
 | CI gate | `--fail-on high` returns exit code 1; SARIF output for GitHub Code Scanning |
@@ -137,7 +137,7 @@ Switch providers with `--provider <name>`. No code changes required. With no pro
 
 **Step 1:** Get a Gemini key: [aistudio.google.com/apikey](https://aistudio.google.com/apikey). Turn on billing for it: without billing no claim is checked, because Google refuses every request with web search (2026-12-24, 61 of 61).
 
-Each claim takes one search request, a second one when the first finds no page, and one judge request: about 0.22 USD for a text with 8 claims at Google's list prices (0.028 USD a claim in a run of 183 checks, 2026-12-24, `gemini-3.5-flash-lite`), nearly all of it web searches past the 5,000 free ones a month.
+Each claim takes one search request, a second one when the first finds no page, and one judge request: about 0.22 USD for a text with 8 claims at Google's list prices (0.028 USD a claim in a run of 183 checks, 2026-12-24, `gemini-3.5-flash-lite`), nearly all of it web searches past the 5,000 free ones a month. Since 0.13.0 one more short request asks for the context of the claims, less than one cent for a text of that size.
 
 **Step 2:**
 
@@ -146,17 +146,23 @@ export GEMINI_API_KEY="your-key"
 npx @nxtg/faultline scan --input your-ai-output.txt --provider gemini
 ```
 
-**Expected output (excerpt):**
+**Example.** The text checked, on 2026-12-24:
+
+> We moved the build to Node.js 22, which became the long-term support release in October 2024. The database now runs on PostgreSQL 17, released in September 2024. We also moved to Python 3.13, which removed the global interpreter lock by default.
+
+The output (excerpt; the wording, and sometimes a verdict, changes from run to run):
 
 ```
 Provider:     Google Gemini
 Overall Risk: HIGH
 
 --- Claim Verifications ---
-  [OK] c1: supported     — Confirmed by census data. (confidence: 0.82)
-  [!!] c2: contradicted  — Audit found significant bias. (confidence: 0.91)
-  [??] c3: mixed         — Evidence varies by region. (confidence: 0.63)
+  [OK] c2: supported — Multiple search findings confirm that PostgreSQL 17 was officially released on September 26, 2024, directly supporting the claim. (confidence: 0.30)
+  [--] c1: unverified — First-person claim: the text does not name the speaker, so no source can be tied to them. (confidence: 0.30)
+  [!!] c3: contradicted — The search findings clearly refute the claim, showing that Python 3.13 made the removal of the global interpreter lock an optional, experimental feature rather than removing it by default. (confidence: 0.85)
 ```
+
+The number after `confidence` does not say how sure the verdict is. It is a fixed value that belongs to the claim's EU AI Act category: 0.30 for an ordinary supported claim, 0.85 for an ordinary contradicted one.
 
 **Other providers:**
 
@@ -181,7 +187,7 @@ npx @nxtg/faultline scan --file screenshot.png --provider gemini
 **Check piped agent output:**
 
 ```bash
-claude -p "..." | npx @nxtg/faultline guard --fail-on refuted
+claude -p "..." | npx @nxtg/faultline guard --fail-on contradicted
 ```
 
 **CI gate (no API key required, synthetic verdicts, wiring test only):**
@@ -280,7 +286,7 @@ Input: AI-generated text / PDF / image
   │
   ▼ Verify
   Per-claim verdict (supported / contradicted / mixed / unverified)
-  Confidence score (0.0–1.0)
+  Sources found for the claim
   │
   ▼ Synthesize
   Weakest-link detection — which claim collapses the argument?
@@ -294,12 +300,12 @@ Input: AI-generated text / PDF / image
 
 ```
 packages/
-├── cli/                  # @nxtg/faultline (npm 0.12.6): CLI + scan engine
+├── cli/                  # @nxtg/faultline (npm 0.13.0): CLI + scan engine
 │   ├── cli/              # Commands: scan, guard, report, watch, critique, graph, weakest, compare…
 │   ├── providers/        # Gemini, Claude, OpenAI, Perplexity, Mock adapters
 │   ├── compliance/       # EU AI Act risk categories
 │   ├── rules/            # Rule engine (PII, bias, shell injection…)
-│   ├── analysis/         # Weakest-link scoring, claim graph
+│   ├── analysis/         # Weakest link, claim graph
 │   ├── history/          # Scan history store
 │   ├── consensus/        # Multi-model consensus engine
 │   └── templates/        # Red-team prompt template library
@@ -366,7 +372,7 @@ faultline graph    --input doc.txt --format mermaid    # claim dependency graph
 faultline critique --input doc.txt --provider gemini   # critique + improved prompt
 
 # Agent output
-claude -p "..." | faultline guard --fail-on refuted    # verify piped text, gate on the verdict
+claude -p "..." | faultline guard --fail-on contradicted # verify piped text, gate on the verdict
 
 # Red-team
 faultline scan --templates injection,bias              # template library
@@ -480,7 +486,6 @@ Promptfoo tests your prompts. DeepEval scores your RAG pipeline. **Faultline aud
 |---|---|---|---|
 | Decomposes AI output into atomic claims | Yes | No | No |
 | Verifies claims against live evidence | Yes | No | No |
-| Confidence calibration per claim | Yes | No | No |
 | Weakest-link detection | Yes | No | No |
 | Claim dependency graph | Yes | No | No |
 | Scan comparison (diff two outputs) | Yes | No | No |

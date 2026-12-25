@@ -6,6 +6,7 @@ import { getJobStore } from '../store/jobs.js';
 import type { Provider } from '../store/jobs.js';
 import { outboundUrlRefusal } from '../lib/outbound-url.js';
 import { requestOwner } from '../lib/cache-caller.js';
+import { personOf } from '../lib/person.js';
 
 const POST_SCHEMA = {
   type: 'object',
@@ -41,6 +42,7 @@ export async function jobRoutes(fastify: FastifyInstance): Promise<void> {
       const job = getJobStore().create({
         text, provider, schedule, webhookUrl, owner: requestOwner(request),
         spendCapTier: resolveSpendCapTier(request.keyId, request.headers['x-user-tier']),
+        person: personOf(request),
       });
       return reply.status(201).send(job);
     },

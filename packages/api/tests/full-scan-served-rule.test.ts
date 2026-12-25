@@ -14,7 +14,7 @@ function jobWith(verdicts: Array<VerificationResult | undefined>, charged: numbe
   return {
     jobId: 'fsj_test', keyId: 'k', userRef: null, estimateId: 'e', idempotencyKey: 'idem-key-1',
     createdAt: 0, provider: 'gemini', tier: 'pro', factClaims: verdicts.length, charged,
-    claims: [], text: '', factIds: verdicts.map((_, i) => `f${i + 1}`), verdicts,
+    spendCapTier: 'pro', factIds: verdicts.map((_, i) => `f${i + 1}`), verdicts,
     status: 'done', controller: new AbortController(), finishedAt: '2026-10-28T00:00:00.000Z',
   } as FullScanJob;
 }

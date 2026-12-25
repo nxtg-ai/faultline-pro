@@ -134,6 +134,39 @@ describe('the search', () => {
   });
 });
 
+describe('the context of a claim, in the search', () => {
+  const ABOUT = 'the coastal branch';
+  /** The two searches sent for a claim when the first brings no page. */
+  const searchesFor = async (claim: Claim): Promise<string[]> => {
+    sdk.requests = [];
+    sdk.searches = [search('', [], 100), search(FOUND, [PAGE], 200)];
+    await captureUsage(() => verifyClaim(claim, 'key'));
+    expect(kinds()).toEqual(['search', 'search', 'judge']);
+    return requests().slice(0, 2).map((r) => r.contents);
+  };
+  const RETURN = 'one line for each source, with its site and what it says about the claim, in a full sentence with its exact figures, dates and names.';
+  const PLAIN = [
+    `Search the web for evidence relevant to this claim. Return what you found: ${RETURN}\n\nClaim: "${CLAIM.text}"`,
+    `Use Google Search now. Search query: ${CLAIM.text}\n\nReturn what the results say: ${RETURN}`,
+  ];
+
+  it('both wordings carry the terms the claim text lacks, and only those', async () => {
+    // The claim's own text already names the office, so only the subject is added.
+    expect(await searchesFor({ ...CLAIM, context: { subject: ABOUT, scope: 'Harbour office' } })).toEqual([
+      `${PLAIN[0]}\nThe claim is about, copied from the text it was taken from: ${ABOUT}`,
+      PLAIN[1].replace('Search query: ', `Search query: ${ABOUT} `),
+    ]);
+  });
+
+  it.each<[string, Claim]>([
+    ['no context', CLAIM],
+    ['an empty context', { ...CLAIM, context: {} }],
+    ['a context its own text already holds', { ...CLAIM, context: { scope: 'Harbour office', time: '2019' } }],
+  ])('a claim with %s sends the plain wording', async (_name, claim) => {
+    expect(await searchesFor(claim)).toEqual(PLAIN);
+  });
+});
+
 describe('a search Google blocked or stopped', () => {
   const NOT_CHECKED = { status: 'unverified', apiError: true, apiErrorReason: 'provider_error', sources: [] };
   const noCandidate = { text: '', candidates: [], usageMetadata: {} };

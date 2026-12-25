@@ -8,8 +8,9 @@
  *
  * Within the same priority level, items are processed FIFO (by createdAt).
  *
- * Max pending queue size: 10,000 items.
- * Completed/failed items are retained for 1,000 most-recent (for result retrieval).
+ * Waiting items are counted in places.queued. The last 500 finished ones are kept for
+ * result retrieval: when a newer one needs the place, those already fetched go first, then
+ * the oldest of whoever has the most.
  * Max concurrency: FAULTLINE_QUEUE_CONCURRENCY env var (default: 3).
  */
 
@@ -22,6 +23,10 @@ import { ENGINE_VERIFY_CAP, meteredScan } from '../lib/claim-meter.js';
 import { scanWithSpend } from '../lib/scan-spend.js';
 import { PROVIDER_BUDGET_EXHAUSTED, providerBudgetRefuses } from '../plugins/provider-spend-cap.js';
 import type { ManagedScanCostEvent } from './costs.js';
+import { BusyError } from '../lib/extraction-failure.js';
+import { personOfKey } from '../lib/person.js';
+import { PackedJson } from '../lib/packed-json.js';
+import { places, type Place } from './places.js';
 import { registerAcceptedWork } from '../lib/payer-binding.js';
 
 export type QueueItemStatus = 'pending' | 'processing' | 'completed' | 'failed' | 'cancelled';
@@ -41,6 +46,11 @@ export interface ScanQueueItem {
   error?:       string;
 }
 
+/** An item as it is kept: text and result packed, its place while it waits, and whether its owner has fetched the result. */
+type KeptItem = Omit<ScanQueueItem, 'text' | 'result'> & { text: PackedJson<string>; result?: PackedJson; place?: Place; fetched?: boolean };
+
+const isFinished = (item: KeptItem): boolean => item.status !== 'pending' && item.status !== 'processing';
+
 export interface QueueStats {
   pending:    number;
   processing: number;
@@ -55,14 +65,14 @@ export interface QueueStats {
  * definite verdict without an openable source reads as unverified. The stored
  * item is not rewritten.
  */
-function guardedItem(item: ScanQueueItem): ScanQueueItem {
+function guardedItem({ place: _place, fetched: _fetched, ...kept }: KeptItem): ScanQueueItem {
+  const item: ScanQueueItem = { ...kept, text: kept.text.value(), ...(kept.result === undefined ? {} : { result: kept.result.value() }) } as ScanQueueItem;
   if (item.result === undefined) return item;
   const result = abstainScanWithoutSource(item.result);
   return result === item.result ? item : { ...item, result };
 }
 
-const MAX_PENDING   = 10_000;
-const MAX_COMPLETED = 1_000;
+const MAX_FINISHED = 500;
 
 export function tierToPriority(tier: 'admin' | 'pro' | 'free'): QueuePriority {
   if (tier === 'admin') return 0;
@@ -72,7 +82,7 @@ export function tierToPriority(tier: 'admin' | 'pro' | 'free'): QueuePriority {
 
 class ScanQueue {
   /** All items — pending, processing, completed, failed, cancelled */
-  private items: Map<string, ScanQueueItem> = new Map();
+  private items: Map<string, KeptItem> = new Map();
   /** IDs of pending items in insertion order — sorted by priority on dequeue */
   private pendingIds: string[] = [];
   /**
@@ -94,15 +104,16 @@ class ScanQueue {
     text: string,
     provider: string,
     spendCapTier?: ManagedScanCostEvent['tier'],
+    person = personOfKey(keyId),
   ): ScanQueueItem {
-    if (this.pendingIds.length >= MAX_PENDING) {
-      throw new Error(`Queue is full (max ${MAX_PENDING} pending items).`);
-    }
-    const item: ScanQueueItem = {
+    const place = places.queued.take(1, person);
+    if (place === undefined) throw new BusyError();
+    const item: KeptItem = {
+      place,
       id:        randomUUID(),
       keyId,
       priority,
-      text,
+      text:      PackedJson.of(text),
       provider,
       status:    'pending',
       createdAt: new Date().toISOString(),
@@ -110,7 +121,7 @@ class ScanQueue {
     this.items.set(item.id, item);
     if (spendCapTier) this.tiers.set(item.id, spendCapTier);
     this.pendingIds.push(item.id);
-    return item;
+    return guardedItem(item);
   }
 
   /** True when `keyId` has an item waiting or running (every item, not a capped listing). */
@@ -125,13 +136,21 @@ class ScanQueue {
     const item = this.items.get(id);
     if (!item || item.status !== 'pending') return false;
     item.status = 'cancelled';
+    item.place?.free();
     this.pendingIds = this.pendingIds.filter(pid => pid !== id);
+    this.pruneFinished();
     return true;
   }
 
   get(id: string): ScanQueueItem | undefined {
     const item = this.items.get(id);
     return item === undefined ? undefined : guardedItem(item);
+  }
+
+  /** Its owner has the result of this item now. */
+  markFetched(id: string): void {
+    const item = this.items.get(id);
+    if (item !== undefined && isFinished(item)) item.fetched = true;
   }
 
   list(keyId?: string, limit = 50): ScanQueueItem[] {
@@ -154,32 +173,33 @@ class ScanQueue {
 
   /** Return position in queue (1-based) for a pending item. -1 if not pending. */
   getPosition(id: string): number {
-    // Sort pending by priority then createdAt
-    const sorted = this.pendingIds
-      .map(pid => this.items.get(pid)!)
-      .filter(Boolean)
-      .sort((a, b) => a.priority - b.priority || new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
-    const idx = sorted.findIndex(i => i.id === id);
-    return idx === -1 ? -1 : idx + 1;
+    const at = this.pendingIds.indexOf(id);
+    if (at === -1) return -1;
+    // Pending items stand in the order they came; one of a higher priority goes first.
+    const { priority } = this.items.get(id)!;
+    return 1 + this.pendingIds.filter((other, i) => {
+      const its = this.items.get(other)!.priority;
+      return its < priority || (its === priority && i < at);
+    }).length;
   }
 
-  private dequeueNext(): ScanQueueItem | null {
-    if (this.pendingIds.length === 0) return null;
-    // Sort by priority ASC then createdAt ASC
-    const sorted = this.pendingIds
-      .map(pid => this.items.get(pid)!)
-      .filter(Boolean)
-      .sort((a, b) => a.priority - b.priority || new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
-    const next = sorted[0];
+  private dequeueNext(): KeptItem | null {
+    let next: KeptItem | undefined;
+    for (const pid of this.pendingIds) {
+      const item = this.items.get(pid)!;
+      if (next === undefined || item.priority < next.priority) next = item;
+    }
     if (!next) return null;
     this.pendingIds = this.pendingIds.filter(id => id !== next.id);
+    next.place?.free();
     next.status = 'processing';
     next.startedAt = new Date().toISOString();
     return next;
   }
 
-  private async processItem(item: ScanQueueItem): Promise<void> {
+  private async processItem(item: KeptItem): Promise<void> {
     this.processingCount++;
+    const place = await places.background.turn();
     try {
       // No request at run time: the tier stored at enqueue decides. A refused
       // item fails without a provider call.
@@ -189,31 +209,38 @@ class ScanQueue {
         return;
       }
       // Metered when it runs, against the key that queued it.
+      const text = item.text.value();
       const result = await meteredScan(item.keyId, ENGINE_VERIFY_CAP, randomUUID(), item.provider,
-        () => scanWithSpend({ text: item.text, provider: item.provider, keyId: item.keyId }, () => scanInRequestMode(item.text, item.provider as Parameters<typeof scan>[1])));
+        () => scanWithSpend({ text, provider: item.provider, keyId: item.keyId, placed: true }, () => scanInRequestMode(text, item.provider as Parameters<typeof scan>[1])));
       item.status = 'completed';
       // Stamped like every delivered scan, so the queued result names the engine commit too.
-      item.result = withEngineCommit(result);
+      item.result = PackedJson.of(withEngineCommit(result));
     } catch (err) {
       item.status = 'failed';
       item.error = err instanceof Error ? err.message : String(err);
     } finally {
       item.completedAt = new Date().toISOString();
       this.processingCount--;
-      this.pruneCompleted();
+      place.free();
+      this.pruneFinished();
     }
   }
 
-  private pruneCompleted(): void {
-    const terminal = Array.from(this.items.values())
-      .filter(i => i.status === 'completed' || i.status === 'failed' || i.status === 'cancelled')
-      .sort((a, b) => new Date(b.completedAt ?? b.createdAt).getTime() - new Date(a.completedAt ?? a.createdAt).getTime());
-    if (terminal.length > MAX_COMPLETED) {
-      terminal.slice(MAX_COMPLETED).forEach(i => {
-        this.items.delete(i.id);
-        this.tiers.delete(i.id);
-      });
-    }
+  private pruneFinished(): void {
+    const finished = [...this.items.values()].filter(isFinished);
+    if (finished.length <= MAX_FINISHED) return;
+    const perKey = new Map<string, number>();
+    for (const { keyId } of finished) perKey.set(keyId, (perKey.get(keyId) ?? 0) + 1);
+    const most = Math.max(...perKey.values());
+    const age = (item: KeptItem): number => Date.parse(item.completedAt ?? item.createdAt);
+    const oldestOf = (some: KeptItem[]): KeptItem | undefined =>
+      some.reduce<KeptItem | undefined>((oldest, item) => (oldest === undefined || age(item) < age(oldest) ? item : oldest), undefined);
+    this.drop((oldestOf(finished.filter((item) => item.fetched === true)) ?? oldestOf(finished.filter((item) => perKey.get(item.keyId) === most)))!);
+  }
+
+  private drop(item: KeptItem): void {
+    this.items.delete(item.id);
+    this.tiers.delete(item.id);
   }
 
   /** The spend-gate tier stored at enqueue, or undefined when none was stored. */
@@ -243,6 +270,7 @@ class ScanQueue {
 
   reset(): void {
     this.stop();
+    for (const item of this.items.values()) item.place?.free();
     this.items = new Map();
     this.pendingIds = [];
     this.processingCount = 0;

@@ -1,7 +1,8 @@
 
+import { isWholeJson } from '../lib/whole-json';
 import { GoogleGenAI } from "@google/genai";
 import { CITATION_EXTRACTION_RULE, GEMINI_CITATION_SCHEMA } from '../lib/citation';
-import type { Claim, VerificationResult } from '../types';
+import type { Claim, Source, VerificationResult } from '../types';
 import { sanitizeVerifyError } from './verify-error';
 import { recordUsage } from '../lib/usage-sink';
 import { ExtractionError, classifyApiError, isRateLimitError, parseExtractedClaims } from '../providers/extraction-error';
@@ -11,6 +12,8 @@ import { isGeminiTruncated, OutputTruncatedError } from '../providers/output-tru
 import type { RetrievalOutcome } from '../providers/base_provider';
 import { RetrievalError } from '../providers/retrieval-error';
 import { abstainWithoutSource, notCheckableVerdict } from '../lib/verdict-guard';
+import { GEMINI_OPEN_FIGURE_SCHEMA, openFigureAnswerOf, openFigurePrompt } from '../lib/open-figure';
+import { GEMINI_CONTEXT_CALL_SCHEMA, GEMINI_SAME_SUBJECT_SCHEMA, GEMINI_ABOUT_SPEAKER_SCHEMA, GEMINI_CLAIM_QUESTION_SCHEMA, GEMINI_SECOND_OPINION_SCHEMA, contextCallPrompt, contextJudgeBlock, contextSearchTerms, ownLinkJudgeLine, sameSubjectAnswerOf, sameSubjectPrompt, aboutSpeakerOf, aboutSpeakerPrompt, claimQuestionOf, claimQuestionPrompt, secondOpinionOf, secondOpinionPrompt, type AboutSpeakerAnswer, type ClaimQuestion, type SameSubjectAnswer, type SecondOpinion } from '../lib/claim-context';
 
 /**
  * The model used when FAULTLINE_GEMINI_MODEL is unset, and the one taken when
@@ -220,6 +223,7 @@ const count = (n: unknown): number => (typeof n === 'number' && Number.isFinite(
 // Helper to sanitize JSON strings by finding the first { or [ and last } or ]
 const cleanJson = (text: string): string => {
   if (!text) return '';
+  if (isWholeJson(text)) return text;
 
   // First try to extract from markdown code blocks
   const match = text.match(/```json\s*([\s\S]*?)\s*```/);
@@ -261,8 +265,6 @@ const getClient = (apiKey: string) => {
 export const extractClaims = async (text: string, apiKey: string, image?: { data: string, mimeType: string }): Promise<Claim[]> => {
   if ((!text && !image) || !apiKey) return [];
 
-  const model = GEMINI_EXTRACTION_MODEL;
-
   const prompt = `
     Analyze the following ${image ? 'image and text' : 'text'} and decompose it into "structural elements" (atomic claims).
     Focus on extracting assertions that bear the weight of the argument.
@@ -287,8 +289,21 @@ export const extractClaims = async (text: string, apiKey: string, image?: { data
     parts.unshift({ inlineData: { mimeType: image.mimeType, data: image.data } });
   }
 
+  // A reply to a short text that fills the whole output limit is a model repeating itself, not a long
+  // list of claims (2 of about 40 on texts under 2,000 characters, 2026-12-24): asked once more.
+  const response = await askForClaims(apiKey, parts, text.length <= RUNAWAY_TEXT_CHARS ? 2 : 1);
+  // An empty reply (a blocked or cut-off response) is a failed extraction, not "no claims".
+  if (!response.text?.trim()) throw new ExtractionError('invalid_output', new Error('empty extraction reply'));
+  return parseExtractedClaims(cleanJson(response.text));
+};
+
+/** Up to this many characters, a text cannot need the extraction output limit (32,768 visible tokens). */
+const RUNAWAY_TEXT_CHARS = 20_000;
+
+/** The extraction call, made again while the reply is cut off at its limit and `attempts` are left. Every call's usage is recorded. */
+async function askForClaims(apiKey: string, parts: any[], attempts: number): Promise<any> {
   let response: any;
-  let answeredBy = model;
+  let answeredBy: string = GEMINI_EXTRACTION_MODEL;
   try {
     const ai = getClient(apiKey);
     ({ response, model: answeredBy } = await callExtraction(ai, (m) => ({
@@ -320,16 +335,50 @@ export const extractClaims = async (text: string, apiKey: string, image?: { data
   recordGeminiUsage(response, false, 'extraction', answeredBy);
   // Checked before the empty-reply test: a reply cut at its ceiling is a truncated
   // extraction, never fewer claims and never "unreadable" (GoPMO 1.18.11.7.18).
-  if (isGeminiTruncated(response)) throw new ExtractionError('output_truncated', new OutputTruncatedError('gemini', 'extract'));
-  // An empty reply (a blocked or cut-off response) is a failed extraction, not "no claims".
-  if (!response.text?.trim()) throw new ExtractionError('invalid_output', new Error('empty extraction reply'));
-  return parseExtractedClaims(cleanJson(response.text));
+  if (!isGeminiTruncated(response)) return response;
+  if (attempts > 1) return askForClaims(apiKey, parts, attempts - 1);
+  throw new ExtractionError('output_truncated', new OutputTruncatedError('gemini', 'extract'));
+}
+
+/**
+ * The context call: one small request for a text and the claims taken from it
+ * (cli/scan.ts addClaimContext). Separate
+ * from extractClaims, whose request it never changes. Same model, retry and
+ * fallback as extraction, usage recorded as extraction. Resolves to the parsed
+ * reply (untrusted: the scan checks every field against the text); throws
+ * on a failed call, a truncated reply or an unreadable one, and the scan then
+ * gives those claims no context.
+ */
+export const extractClaimContext = async (
+  text: string,
+  claims: ReadonlyArray<{ id: string; text: string }>,
+  apiKey: string,
+): Promise<unknown> => {
+  if (!apiKey || !text || claims.length === 0) return [];
+  const ai = getClient(apiKey);
+  const { response, model } = await callExtraction(ai, (m) => ({
+    model: m,
+    contents: { parts: [{ text: contextCallPrompt(text, claims) }] },
+    config: {
+      ...geminiCeilingConfig('extract'),
+      responseMimeType: 'application/json',
+      responseSchema: GEMINI_CONTEXT_CALL_SCHEMA,
+    },
+  }));
+  recordGeminiUsage(response, false, 'extraction', model);
+  if (isGeminiTruncated(response)) throw new OutputTruncatedError('gemini', 'extract');
+  if (!response.text?.trim()) return [];
+  return JSON.parse(cleanJson(response.text));
 };
 
-/** How a claim's search is asked for. The second wording runs only when the first came back without a source. */
-const SEARCH_REQUESTS: ReadonlyArray<(claim: string) => string> = [
-  (claim) => `Search the web for evidence relevant to this claim. Return what you found: one line for each source, with its site and what it says about the claim, in a full sentence with its exact figures, dates and names.\n\nClaim: "${claim}"`,
-  (claim) => `Use Google Search now. Search query: ${claim}\n\nReturn what the results say: one line for each source, with its site and what it says about the claim, in a full sentence with its exact figures, dates and names.`,
+/**
+ * How a claim's search is asked for. The second wording runs only when the first came back
+ * without a source. `about` is what the claim's text lacks of its context ('' when it lacks
+ * nothing, and the requests are then as without it).
+ */
+const SEARCH_REQUESTS: ReadonlyArray<(claim: string, about: string) => string> = [
+  (claim, about) => `Search the web for evidence relevant to this claim. Return what you found: one line for each source, with its site and what it says about the claim, in a full sentence with its exact figures, dates and names.\n\nClaim: "${claim}"${about ? `\nThe claim is about, copied from the text it was taken from: ${about}` : ''}`,
+  (claim, about) => `Use Google Search now. Search query: ${about ? `${about} ` : ''}${claim}\n\nReturn what the results say: one line for each source, with its site and what it says about the claim, in a full sentence with its exact figures, dates and names.`,
 ];
 
 /** The model Google says answered, or the one that was asked when the reply does not say. */
@@ -379,14 +428,15 @@ class SearchRefusedError extends Error {}
  * pages and says nothing about them, is no answer: the second wording is tried, and
  * when no request finished, this throws RetrievalError and the claim is not checked.
  */
-async function searchForClaim(claimText: string, ai: ReturnType<typeof getClient>, seen: { searched: boolean }): Promise<{ reply: any; model: string; fallback: boolean; sources: Array<{ title: string; uri: string }>; truncated: boolean }> {
+async function searchForClaim(claim: Claim, ai: ReturnType<typeof getClient>, seen: { searched: boolean }): Promise<{ reply: any; model: string; fallback: boolean; sources: Array<{ title: string; uri: string }>; truncated: boolean }> {
   let last: { reply: any; model: string; fallback: boolean } = { reply: undefined, model: GEMINI_MODEL, fallback: false };
   let finished = false;
   let failure = '';
+  const about = contextSearchTerms(claim);
   for (const ask of SEARCH_REQUESTS) {
     const answered = await callJudge(ai, (model) => ({
       model,
-      contents: ask(claimText),
+      contents: ask(claim.text, about),
       config: { ...geminiCeilingConfig('verify'), tools: [{ googleSearch: {} }] },
     }), true).catch((error: unknown) => { if (!isRateLimitError(error)) throw error;
       process.stderr.write(`Google refused the web search of a claim: ${rateLimitQuotaOf(error)}\n`);
@@ -428,7 +478,7 @@ const searchThenJudge = async (claim: Claim, apiKey: string, seen: { searched: b
 
   try {
     const ai = getClient(apiKey);
-    const search = await searchForClaim(claim.text, ai, seen);
+    const search = await searchForClaim(claim, ai, seen);
     // A search cut at its ceiling is not a search that found nothing.
     if (search.truncated) return truncatedVerdict(claim.id);
     const retrievedAt = new Date().toISOString();
@@ -444,7 +494,7 @@ const searchThenJudge = async (claim: Claim, apiKey: string, seen: { searched: b
     You are a structural engineer for information integrity.
     Stress-test this claim using ONLY the search findings below. Do not use your own knowledge.
 
-    Claim: "${claim.text}"
+    Claim: "${claim.text}"${contextJudgeBlock(claim, '    ')}${ownLinkJudgeLine(claim, '    ')}
 
     Search findings:
     ${String(search.reply.text ?? '').trim()}
@@ -720,6 +770,20 @@ export const groundedSourceLine = (
   return excerpt ? `${line}\n    Excerpt: ${excerpt}` : line;
 };
 
+/** How a consensus vote reads the shared sources: from them alone. */
+const ONLY_SOURCES_RULE = `Stress-test this claim using ONLY the retrieved sources below. Do not perform
+    your own search; judge against the shared evidence set.`;
+
+/**
+ * How the Parallel mode's judge reads them: with what the model knows. Told to judge from the
+ * excerpts alone, it took another company's figure for this one's (GoPMO 1.18.11.38: 5 true
+ * statements of six reports called false in the first build that did so, 0 with this rule).
+ */
+const KNOWING_JUDGE_RULE = `Stress-test this claim with the retrieved sources below and with what you know
+    yourself. Do not perform your own search. "contradicted" only when a source about
+    the very same subject and time gives another fact and you do not know the claim to
+    be right. Where the sources and your own knowledge disagree, say "mixed".`;
+
 /**
  * Verify a claim AGAINST a shared, pre-retrieved set of sources.
  * Unlike `verifyClaim` (which runs its own googleSearch), this judges using
@@ -730,7 +794,7 @@ export const verifyClaimGrounded = async (
   claim: Claim,
   sources: Array<{ title: string; uri: string; snippet?: string }>,
   apiKey: string,
-  opts: { withExcerpts?: boolean; sourcesRule?: boolean; rateLimitFallback?: boolean } = {},
+  opts: { withExcerpts?: boolean; sourcesRule?: boolean; rateLimitFallback?: boolean; claimContext?: boolean; ownLinkRule?: boolean } = {},
 ): Promise<VerificationResult> => {
   if (!apiKey) throw new Error('API Key required');
 
@@ -743,10 +807,9 @@ export const verifyClaimGrounded = async (
 
   const prompt = `
     You are a structural engineer for information integrity.
-    Stress-test this claim using ONLY the retrieved sources below. Do not perform
-    your own search; judge against the shared evidence set.
+    ${sourcesRule ? KNOWING_JUDGE_RULE : ONLY_SOURCES_RULE}
 
-    Claim: "${claim.text}"
+    Claim: "${claim.text}"${opts.claimContext === true ? contextJudgeBlock(claim, '    ') : ''}${opts.ownLinkRule === true ? ownLinkJudgeLine(claim, '    ') : ''}
 
     Retrieved sources:
     ${sourceBlock}
@@ -818,6 +881,56 @@ ${sourcesRule ? `
     };
   }
 };
+
+/**
+ * One short question to the judge about its own verdict: the judge's model, ceiling and
+ * rate-limit fallback, held to `schema`. Resolves to the answer `read` finds; throws when
+ * the call failed, was cut off or gave none.
+ */
+async function askJudge<A>(apiKey: string, prompt: string, schema: unknown, callType: string, read: (reply: unknown) => A | undefined): Promise<A> {
+  if (!apiKey) throw new Error('API Key required');
+  const { response, model } = await callJudge(getClient(apiKey), (judgeModel) => ({
+    model: judgeModel,
+    contents: prompt,
+    config: { ...geminiCeilingConfig('verifyGrounded'), responseMimeType: 'application/json', responseSchema: schema as any },
+  }), true);
+  recordGeminiUsage(response, false, callType, model);
+  if (isGeminiTruncated(response)) throw new OutputTruncatedError('gemini', 'verifyGrounded');
+  const answer = read(JSON.parse(cleanJson(response.text || '')));
+  if (answer === undefined) throw new Error(`The ${callType} question gave no answer`);
+  return answer;
+}
+
+/** Asked about a claim the judge has just called contradicted: is the evidence about the same subject and time (lib/claim-context.ts sameSubjectPrompt)? */
+export const askSameSubject = (claim: Claim, explanation: string, sources: Array<{ title: string; uri: string; snippet?: string }>, apiKey: string): Promise<SameSubjectAnswer> =>
+  askJudge(apiKey, sameSubjectPrompt(claim, explanation, sources), GEMINI_SAME_SUBJECT_SCHEMA, 'same-subject:gemini', sameSubjectAnswerOf);
+
+/** Asked about a contradicted first-person claim no source ties to its speaker: is the wrong part about the speaker (lib/claim-context.ts aboutSpeakerPrompt)? */
+export const askAboutSpeaker = (claim: Claim, explanation: string, apiKey: string): Promise<AboutSpeakerAnswer> =>
+  askJudge(apiKey, aboutSpeakerPrompt(claim, explanation), GEMINI_ABOUT_SPEAKER_SCHEMA, 'about-speaker:gemini', aboutSpeakerOf);
+
+/** A second opinion on a claim the judge has just called contradicted, from the findings of its own search and what the model knows (lib/claim-context.ts secondOpinionPrompt). */
+export const askSecondOpinion = (claim: Claim, sources: Source[], apiKey: string): Promise<SecondOpinion> =>
+  askJudge(apiKey, secondOpinionPrompt(claim, sources), GEMINI_SECOND_OPINION_SCHEMA, 'second-opinion:gemini', (reply) => secondOpinionOf(reply, sources));
+
+/** The question behind a claim and the searches for it, from the extraction model (lib/claim-context.ts claimQuestionPrompt). */
+export const askClaimQuestion = async (claim: Claim, apiKey: string): Promise<ClaimQuestion> => {
+  if (!apiKey) throw new Error('API Key required');
+  const { response, model } = await callExtraction(getClient(apiKey), (m) => ({
+    model: m,
+    contents: claimQuestionPrompt(claim),
+    config: { ...geminiCeilingConfig('verifyGrounded'), responseMimeType: 'application/json', responseSchema: GEMINI_CLAIM_QUESTION_SCHEMA as any },
+  }));
+  recordGeminiUsage(response, false, 'extraction', model);
+  if (isGeminiTruncated(response)) throw new OutputTruncatedError('gemini', 'verifyGrounded');
+  const question = claimQuestionOf(JSON.parse(cleanJson(response.text || '')));
+  if (!question) throw new Error('No question came back for the second search');
+  return question;
+};
+
+/** Asked about a supported claim with a far-off open figure: is it a fair way to put it (lib/open-figure.ts openFigurePrompt)? */
+export const askOpenFigure = (claim: Claim, explanation: string, apiKey: string): Promise<'yes' | 'no'> =>
+  askJudge(apiKey, openFigurePrompt(claim.text, explanation), GEMINI_OPEN_FIGURE_SCHEMA, 'open-figure:gemini', openFigureAnswerOf);
 
 export const generateCritiqueAndPrompt = async (originalText: string, failedClaims: Claim[], apiKey: string): Promise<{ critique: string; improvedPrompt: string }> => {
   if (!apiKey) return { critique: "Auth Error", improvedPrompt: "Missing API Key" };

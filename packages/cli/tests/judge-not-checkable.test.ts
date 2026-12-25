@@ -30,6 +30,8 @@ vi.mock('@google/genai', () => ({
         const claim = sdk.claims.find((c) => prompt.includes(`Claim: "${c.text}"`));
         if (!claim) return { text: JSON.stringify(sdk.claims), candidates: [{ finishReason: 'STOP' }] };
         const text = sdk.replies[claim.text];
+        // Asked after a "contradicted" verdict on the parallel path.
+        if (isSameSubjectQuestion(params)) return { text: SAME_SUBJECT, candidates: [{ finishReason: 'STOP' }] };
         return searchThenJudge({
           text, modelVersion: 'gemini-2.5-flash',
           candidates: [{
@@ -46,7 +48,7 @@ vi.mock('@google/genai', () => ({
   },
 }));
 
-import { requestKind, searchThenJudge } from './gemini-search-judge';
+import { SAME_SUBJECT, isSameSubjectQuestion, requestKind, searchThenJudge } from './gemini-search-judge';
 import { scan } from '../cli/scan';
 import { verifyClaimGrounded } from '../services/geminiService';
 import { retrieveThenVerify } from '../cli/verify-runner';
@@ -142,8 +144,8 @@ describe.each(['google', 'parallel'] as const)('the %s grounding mode', (groundi
     expect(billingSummary(result.verifications, ['d1', 'w1'])).toEqual({
       billedClaims: 1, unbilledClaims: 1, unbilled: [{ claimId: 'd1', reason: 'not_checkable' }],
     });
-    // Shown as not checked, not as a failure.
-    expect(toClaimVerdict(DOC, doc)).toMatchObject({ verdict: 'UNCHECKED', unchecked_reason: 'not_verifiable', evidence_urls: [] });
+    // Shown with the API's word, UNVERIFIED, and not_verifiable: not a failure, and no verdict.
+    expect(toClaimVerdict(DOC, doc)).toMatchObject({ verdict: 'UNVERIFIED', unchecked_reason: 'not_verifiable', evidence_urls: [] });
     const gate = evaluateGuard(result, 'unsupported');
     expect(gate.exitCode).toBe(0);
     expect(gate.degraded).toBe(false);
@@ -165,11 +167,12 @@ describe.each(['google', 'parallel'] as const)('the %s grounding mode', (groundi
     const result = await runScan(grounding, WRONG);
     const v = result.verifications.w2;
     expect(v.status).toBe('contradicted');
+    expect(sdk.configs.filter((config) => isSameSubjectQuestion({ config }))).toHaveLength(grounding === 'parallel' ? 1 : 0);
     expect('notCheckable' in v).toBe(false);
     expect(v.sources.length).toBeGreaterThan(0);
     expect(result.overallRisk).toBe('high');
     expect(isBillableVerdict(v)).toBe(true);
-    expect(toClaimVerdict(WRONG, v).verdict).toBe('REFUTED');
+    expect(toClaimVerdict(WRONG, v).verdict).toBe('CONTRADICTED');
   });
 
   it('a world claim with sources that do not address it becomes not checkable (intended)', async () => {
@@ -297,13 +300,15 @@ describe('what a not-checkable claim does downstream', () => {
     expect(calculateRisk({ a: { ...nc, apiError: true }, b: base({ status: 'supported' }), c: base({ status: 'supported' }) })).toBe('medium');
   });
 
-  it('maps to UNCHECKED / not_verifiable, which is not a provider failure', () => {
+  it('maps to UNVERIFIED / not_verifiable (the API word, no verdict), which is not a provider failure', () => {
     const entry = toClaimVerdict(DOC, nc);
-    expect(entry.verdict).toBe('UNCHECKED');
+    expect(entry.verdict).toBe('UNVERIFIED');
     expect(entry.unchecked_reason).toBe('not_verifiable');
     expect(isProviderUnchecked(entry.unchecked_reason)).toBe(false);
-    // A plain unverified is still UNSUPPORTED.
-    expect(toClaimVerdict(DOC, base({ status: 'unverified', sources: [] })).verdict).toBe('UNSUPPORTED');
+    // A plain unverified is still UNVERIFIED.
+    const plain = toClaimVerdict(DOC, base({ status: 'unverified', sources: [] }));
+    expect(plain.verdict).toBe('UNVERIFIED');
+    expect(plain).not.toHaveProperty('unchecked_reason');
   });
 
   it('is not a failed claim for the critique, and not the weakest link', () => {

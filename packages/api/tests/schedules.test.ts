@@ -171,7 +171,8 @@ describe('ScheduleStore CRUD', () => {
   });
 
   it('update recomputes nextRunAt when cron changes', () => {
-    const s = getScheduleStore().create({ name: 'T', cron: '* * * * *', text: 'x' }, 'k1');
+    // Not every minute: at 11:59 its next run is 12:00 too.
+    const s = getScheduleStore().create({ name: 'T', cron: '0 3 * * *', text: 'x' }, 'k1');
     const oldNext = s.nextRunAt;
     const updated = getScheduleStore().update(s.id, { cron: '0 12 * * *' });
     expect(updated?.nextRunAt).not.toBe(oldNext);
