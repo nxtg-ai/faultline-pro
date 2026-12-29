@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate the 30 documents for the extraction-M run from the fixed prompts.json (one call each, no edits).
 Keys come from ~/.config/FP/provider-keys.env and are sent only in request headers."""
-import json, os, sys, urllib.request
+import hashlib, json, os, sys, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'docs', 'research', 'data', 'extraction-m')
@@ -11,6 +11,9 @@ for ln in open(os.path.expanduser('~/.config/FP/provider-keys.env')):
     if '=' in ln:
         k, v = ln.split('=', 1)
         keys[k] = v.strip().strip('"').strip("'")
+# The same lock as scripts/lib/measurement-guard.mjs: only the measurement key runs.
+if hashlib.sha256(keys.get('GEMINI_API_KEY', '').encode()).hexdigest()[:12] != os.environ.get('FAULTLINE_MEASUREMENT_GEMINI_SHA12'):
+    sys.exit('REFUSED: GEMINI_API_KEY is not the key named by FAULTLINE_MEASUREMENT_GEMINI_SHA12. Nothing was sent.')
 spec = json.load(open(os.path.join(HERE, 'prompts.json')))
 
 def post(url, body, headers):

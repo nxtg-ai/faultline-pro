@@ -295,14 +295,14 @@ describe('N-210 H7d — renderComplianceReportSarif annex deep-structure fields'
     });
   }
 
-  it('H7d-1: fullDescription.text contains item.evidence (kills fullDescription ObjectLiteral→{})', () => {
+  it('H7d-1: fullDescription.text says what the line is (kills fullDescription ObjectLiteral→{})', () => {
     const report = makeAnnexSarifReport();
     const gate = makeGate();
     const sarif = JSON.parse(renderComplianceReportSarif(report, gate));
     const rules = sarif.runs[0].tool.driver.rules;
     const rule = rules.find((r: { id: string }) => r.id.includes('annex-iii-1'));
     expect(rule).toBeDefined();
-    expect(rule.fullDescription.text).toContain('Article 9 status: partial');
+    expect(rule.fullDescription.text).toContain('A line of the old checklist.');
   });
 
   it('H7d-2: defaultConfiguration.level === level (kills defaultConfiguration ObjectLiteral→{})', () => {
@@ -316,14 +316,14 @@ describe('N-210 H7d — renderComplianceReportSarif annex deep-structure fields'
     expect(rule.defaultConfiguration.level).toBe('error');
   });
 
-  it('H7d-3: result message.text contains "Annex III conformity gap" (kills ObjectLiteral/StringLiteral at 1618)', () => {
+  it('H7d-3: result message.text names the open line (kills ObjectLiteral/StringLiteral at 1618)', () => {
     const report = makeAnnexSarifReport();
     const gate = makeGate();
     const sarif = JSON.parse(renderComplianceReportSarif(report, gate));
     const results = sarif.runs[0].results;
     const res = results.find((r: { ruleId: string }) => r.ruleId.includes('annex-iii-1'));
     expect(res).toBeDefined();
-    expect(res.message.text).toContain('Annex III conformity gap');
+    expect(res.message.text).toContain('Checklist line annex-iii-1');
     expect(res.message.text).toContain('Article 9');
   });
 

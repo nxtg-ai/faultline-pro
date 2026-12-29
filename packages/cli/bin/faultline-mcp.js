@@ -20,6 +20,7 @@ import { resolve, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { nodeNotice } from './node-notice.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const entry = resolve(__dirname, '..', 'cli', 'mcp', 'index.ts');
@@ -35,6 +36,10 @@ try {
   );
   process.exit(1);
 }
+
+// On stderr, never stdout. An MCP server is started without arguments, so it is named here.
+const notice = nodeNotice(['mcp']);
+if (notice) process.stderr.write(`${notice}\n`);
 
 const child = spawn(process.execPath, ['--import', tsxLoaderUrl, entry, ...process.argv.slice(2)], {
   stdio: 'inherit',

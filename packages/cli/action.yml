@@ -29,7 +29,7 @@ inputs:
     required: false
     default: 'high'
   min-confidence:
-    description: 'Minimum confidence threshold (0.0–1.0)'
+    description: 'Filters the legal sorting of the claims by a fixed value, not the verdicts (0.0–1.0). It will be removed in 0.14.0.'
     required: false
     default: '0.0'
   rules:
@@ -47,22 +47,22 @@ inputs:
     description: 'AI provider API key (for Gemini: GEMINI_API_KEY, OpenAI: OPENAI_API_KEY, etc.)'
     required: false
   compliance-gate:
-    description: 'Run EU AI Act compliance gate after scan (true/false). Fails workflow if non-compliant.'
+    description: 'Sort what the scan found by EU AI Act article (true/false) and fail the workflow when a stop rule is met. It assesses no AI system.'
     required: false
     default: 'false'
   compliance-sarif:
-    description: 'Generate and upload compliance SARIF to GitHub Code Scanning (true/false). Requires compliance-gate: true.'
+    description: 'Upload the EU AI Act word check as SARIF to GitHub Code Scanning (true/false). Requires compliance-gate: true.'
     required: false
     default: 'true'
   compliance-threshold:
-    description: 'Minimum compliance score (0–100) to pass. Default: 0 (only non-compliant articles fail).'
+    description: 'Compares an old score that says nothing about an AI system. It will be removed in 0.14.0. Default: 0 (off).'
     required: false
   compliance-strict:
-    description: 'Require all articles to be compliant or not-applicable (true/false)'
+    description: 'Stop at less (true/false). With a real provider this always stops: an old rule counts the provider itself. It goes with the old score.'
     required: false
     default: 'false'
   project-name:
-    description: 'Project name for the compliance report (used when compliance-gate is true)'
+    description: 'Project name for the EU AI Act word check (used when compliance-gate is true)'
     required: false
 
 outputs:
@@ -73,7 +73,7 @@ outputs:
     description: 'Number of claims flagged at or above the fail-on threshold'
     value: ${{ steps.scan.outputs.findings-count }}
   compliance-status:
-    description: 'EU AI Act compliance gate result: pass or fail (only set when compliance-gate is true)'
+    description: 'pass: no stop rule of the EU AI Act word check was met; fail: one was. Not a statement that a system meets the Act (only set when compliance-gate is true)'
     value: ${{ steps.compliance.outputs.compliance-status }}
 
 runs:
@@ -119,12 +119,13 @@ runs:
         sarif_file: results.sarif
       continue-on-error: true
 
-    - name: EU AI Act Compliance Gate
+    - name: EU AI Act word check
       id: compliance
       if: inputs.compliance-gate == 'true'
       shell: bash
       env:
         INPUT_PROJECT_NAME: ${{ inputs.project-name }}
+        INPUT_INPUT: ${{ inputs.input }}
         INPUT_PROVIDER: ${{ inputs.provider }}
         INPUT_THRESHOLD: ${{ inputs.compliance-threshold }}
         INPUT_STRICT: ${{ inputs.compliance-strict }}
@@ -134,14 +135,18 @@ runs:
         ANTHROPIC_API_KEY: ${{ inputs.api-key }}
       run: |
         SCAN_FILE="scan-result.json"
-        faultline scan --dir . --provider "$INPUT_PROVIDER" --output-format json > "$SCAN_FILE" 2>/dev/null || true
+        if [ -z "$INPUT_INPUT" ]; then
+          echo "::error::EU AI Act word check: it could not run. It reads one text: set 'input'."
+          exit 1
+        fi
+        faultline scan --input "$INPUT_INPUT" --provider "$INPUT_PROVIDER" --output-format json > "$SCAN_FILE"
         CR_ARGS="compliance-report --input $SCAN_FILE --ci"
         if [ -n "$INPUT_PROJECT_NAME" ]; then CR_ARGS="$CR_ARGS --project-name $INPUT_PROJECT_NAME"; fi
         if [ -n "$INPUT_THRESHOLD" ]; then CR_ARGS="$CR_ARGS --threshold $INPUT_THRESHOLD"; fi
         if [ "$INPUT_STRICT" = "true" ]; then CR_ARGS="$CR_ARGS --strict"; fi
         CR_ARGS="$CR_ARGS --output eu-compliance-report.json"
-        OUTPUT=$(faultline $CR_ARGS)
-        EXIT_CODE=$?
+        EXIT_CODE=0
+        OUTPUT=$(faultline $CR_ARGS) || EXIT_CODE=$?
         echo "$OUTPUT"
         # Generate SARIF for Code Scanning upload
         if [ "$INPUT_COMPLIANCE_SARIF" = "true" ]; then
@@ -155,6 +160,7 @@ runs:
           echo "compliance-status=pass" >> "$GITHUB_OUTPUT"
         else
           echo "compliance-status=fail" >> "$GITHUB_OUTPUT"
+          grep -q '^Stop rules met:' <<< "$OUTPUT" || echo "::error::EU AI Act word check: it could not run. The log above says why."
           exit 1
         fi
 

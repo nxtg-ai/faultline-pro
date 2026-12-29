@@ -6,11 +6,11 @@
  * Covers formatWeakestLinkAnalysis() in cli/weakest.ts — a pure formatter with
  * zero prior tests (13% branch coverage). Tests cover every branch:
  *   WF1–WF3  : null-weakestClaim guard (short-circuit return)
- *   WF4–WF7  : fragilityBar clamping (ratio < 0, > 1, = 0, = 1, = 0.5)
+ *   WF4      : no percentage, no score and no grade (GoPMO 1.18.11.45)
  *   WF8–WF11 : statusIcon — all 4 known statuses + unknown fallback
  *   WF12–WF13: isWeakest label (true → "<< WEAKEST LINK", false → no label)
  *   WF14     : topN default (5) and custom slice
- *   WF15     : blank-line separator between entries; summary line at end
+ *   WF15     : blank-line separator between entries
  */
 
 import { describe, it, expect } from 'vitest';
@@ -76,43 +76,15 @@ describe('formatWeakestLinkAnalysis — null guard', () => {
 });
 
 // ---------------------------------------------------------------------------
-// WF4–WF7 — fragilityBar clamping via output inspection
+// WF4 — no figure and no grade
 // ---------------------------------------------------------------------------
 
-describe('formatWeakestLinkAnalysis — fragilityBar via output', () => {
-  it('WF4: fragilityScore=0 renders all-empty bar [░░░░░░░░░░]', () => {
-    const result = formatWeakestLinkAnalysis(makeAnalysis({
-      rankedClaims: [makeClaim({ fragilityScore: 0 })],
-      weakestClaim: makeClaim({ fragilityScore: 0 }),
-    }));
-    // All 10 chars should be light shade (░), none filled (█)
-    expect(result).toContain('Fragility: [' + '\u2591'.repeat(10) + '] 0%');
-  });
-
-  it('WF5: fragilityScore=1.0 renders all-filled bar [██████████]', () => {
-    const result = formatWeakestLinkAnalysis(makeAnalysis({
-      rankedClaims: [makeClaim({ fragilityScore: 1.0 })],
-      weakestClaim: makeClaim({ fragilityScore: 1.0 }),
-    }));
-    expect(result).toContain('Fragility: [' + '\u2588'.repeat(10) + '] 100%');
-  });
-
-  it('WF6: fragilityScore=-0.5 clamps bar AND pct to 0 (Math.max branch)', () => {
-    // Both bar and pct now consistently clamped — bar all-empty, pct shows 0%
-    const result = formatWeakestLinkAnalysis(makeAnalysis({
-      rankedClaims: [makeClaim({ fragilityScore: -0.5 })],
-      weakestClaim: makeClaim({ fragilityScore: -0.5 }),
-    }));
-    expect(result).toContain('Fragility: [' + '\u2591'.repeat(10) + '] 0%');
-  });
-
-  it('WF7: fragilityScore=1.5 clamps bar AND pct to 1 (Math.min branch)', () => {
-    // Both bar and pct now consistently clamped — bar all-filled, pct shows 100%
-    const result = formatWeakestLinkAnalysis(makeAnalysis({
-      rankedClaims: [makeClaim({ fragilityScore: 1.5 })],
-      weakestClaim: makeClaim({ fragilityScore: 1.5 }),
-    }));
-    expect(result).toContain('Fragility: [' + '\u2588'.repeat(10) + '] 100%');
+describe('formatWeakestLinkAnalysis — no figure that nobody measured', () => {
+  it.each(['contradicted', 'mixed', 'unverified', 'supported', 'loading'])('WF4: %s: a verdict in words, no percentage, no score, no grade', (status) => {
+    const c = makeClaim({ status, confidenceScore: 0.85, fragilityScore: 0.66 });
+    const result = formatWeakestLinkAnalysis(makeAnalysis({ weakestClaim: c, rankedClaims: [c], argumentStrength: 'critical', strengthScore: 0.34, summary: 'x (fragility: 0.66). Argument strength: CRITICAL.' }));
+    expect(result).not.toMatch(/%|0\.\d|1\.00|confidence|fragil|critical|strength|\u2588/i);
+    expect(result).toMatch(/^     (Contradicted by its sources|Its sources disagree|No source settles it|Supported by its sources|Not checked)$/m);
   });
 });
 
@@ -194,7 +166,7 @@ describe('formatWeakestLinkAnalysis — topN limit', () => {
       makeClaim({ claimId: 'c4', claimText: 'Claim four about safety.' }),
     ];
     const result = formatWeakestLinkAnalysis(makeAnalysis({ rankedClaims: claims, weakestClaim: claims[0] }), 2);
-    expect(result).toContain('Top 2 fragile claims:');
+    expect(result).toContain('The 2 weakest claims:');
     expect(result).toContain('"Claim one about AI."');
     expect(result).toContain('"Claim two about data."');
     expect(result).not.toContain('"Claim three about models."');
@@ -214,39 +186,7 @@ describe('formatWeakestLinkAnalysis — structure', () => {
     ];
     const result = formatWeakestLinkAnalysis(makeAnalysis({ rankedClaims: claims, weakestClaim: claims[0] }));
     // blank line between entries: "First entry." is followed by a blank line before "2."
-    expect(result).toMatch(/"First entry\."\n.*\n.*\n\n\s+2\./s);
-  });
-
-  it('WF16: Summary line present at end of output', () => {
-    const analysis = makeAnalysis({ summary: 'Most fragile: test claim (contradicted, importance 3/5)' });
-    const result = formatWeakestLinkAnalysis(analysis);
-    expect(result).toContain('Summary: Most fragile: test claim (contradicted, importance 3/5)');
-    // Summary should be near the end
-    const lines = result.split('\n');
-    const summaryLine = lines.findIndex(l => l.startsWith('Summary:'));
-    expect(summaryLine).toBeGreaterThan(lines.length - 5);
-  });
-
-  it('WF17: all four argumentStrength icons render correctly', () => {
-    for (const [strength, icon] of [
-      ['resilient', '[OK]'],
-      ['stable', '[~~]'],
-      ['fragile', '[!]'],
-      ['critical', '[!!]'],
-    ] as const) {
-      const result = formatWeakestLinkAnalysis(makeAnalysis({
-        argumentStrength: strength,
-        rankedClaims: [makeClaim()],
-        weakestClaim: makeClaim(),
-      }));
-      expect(result).toContain(icon);
-      expect(result).toContain(strength.toUpperCase());
-    }
-  });
-
-  it('WF18: strengthScore formatted to 2 decimal places', () => {
-    const result = formatWeakestLinkAnalysis(makeAnalysis({ strengthScore: 0.3 }));
-    expect(result).toContain('0.30/1.00');
+    expect(result).toMatch(/"First entry\."\n[^\n]+\n\n\s+2\./);
   });
 
   it('WF19: header and separator line always present when weakestClaim exists', () => {

@@ -165,8 +165,10 @@ describe('Config: generateSampleConfig()', () => {
   it('should contain valid JSON with all config keys', () => {
     generateSampleConfig(tmpDir);
     const content = JSON.parse(readFileSync(join(tmpDir, '.faultlinerc.json'), 'utf-8'));
-    expect(content.provider).toBeDefined();
-    expect(content['min-confidence']).toBeDefined();
+    // 0.12.6 wrote "mock" here, and every scan was made up from then on, also with a real key (1.18.11.54).
+    expect(content).not.toHaveProperty('provider');
+    // On its way out (1.18.11.45): a new file does not start with it.
+    expect(content).not.toHaveProperty('min-confidence');
     expect(content['output-format']).toBeDefined();
     expect(content.rules).toBeDefined();
     expect(Array.isArray(content.rules)).toBe(true);
@@ -181,8 +183,7 @@ describe('Config: generateSampleConfig()', () => {
   it('should be loadable by loadConfig', () => {
     generateSampleConfig(tmpDir);
     const config = loadConfig(tmpDir);
-    expect(config.provider).toBe('mock');
-    expect(config['min-confidence']).toBe(0.5);
+    expect(config.provider).toBeUndefined();
     expect(config.rules).toEqual(['pii', 'bias', 'toxicity']);
   });
 });

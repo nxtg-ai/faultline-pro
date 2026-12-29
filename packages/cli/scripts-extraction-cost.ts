@@ -12,9 +12,16 @@ import path from 'node:path';
 import { getProvider } from './providers/registry';
 import { guaranteeClaimPerSentence } from './cli/scan';
 import { captureUsage } from './lib/usage-sink';
+import { measurementRefusal } from '../../scripts/lib/measurement-guard.mjs';
 
 const USD_PER_M_INPUT = 0.3;
 const USD_PER_M_OUTPUT = 2.5;
+
+const refusal = measurementRefusal({ geminiKey: process.env.GEMINI_API_KEY ?? '' });
+if (refusal) {
+  console.error(refusal);
+  process.exit(2);
+}
 
 const [dir, out] = process.argv.slice(2);
 const provider = getProvider(process.env.GEMINI_API_KEY ?? '', 'gemini');

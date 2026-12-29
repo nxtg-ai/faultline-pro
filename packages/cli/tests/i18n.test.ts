@@ -13,7 +13,7 @@ describe('t() — English defaults', () => {
   });
 
   it('t("report.header") equals the expected English string exactly', () => {
-    expect(t('report.header')).toBe('=== FAULTLINE COMPLIANCE REPORT ===');
+    expect(t('report.header')).toBe('=== FAULTLINE REPORT ===');
   });
 
   it('t("scan.verifying", { n: 3, total: 8 }) contains both interpolated values', () => {
@@ -53,7 +53,7 @@ describe('setLang() — language switching', () => {
     setLang('xx');
     const result = t('report.header');
     expect(result.length).toBeGreaterThan(0);
-    expect(result).toBe('=== FAULTLINE COMPLIANCE REPORT ===');
+    expect(result).toBe('=== FAULTLINE REPORT ===');
   });
 
   it('afterEach resets lang — subsequent call uses English again', () => {
@@ -111,7 +111,7 @@ describe('tLang() — stateless per-language translation', () => {
     // Module is reset to 'en' by afterEach, but tLang should never change it.
     tLang('report.header', 'es');
     // If singleton were mutated we'd get 'es' output; English string is the proof.
-    expect(t('report.header')).toBe('=== FAULTLINE COMPLIANCE REPORT ===');
+    expect(t('report.header')).toBe('=== FAULTLINE REPORT ===');
   });
 });
 

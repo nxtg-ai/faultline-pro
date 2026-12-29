@@ -2,7 +2,7 @@
 
 > **Audience**: FPW consumer teams building UIs against the Faultline Pro API.
 > **Version**: API v0.2.0
-> **Base URL**: `https://faultline-api.fly.dev` (production) · `http://localhost:3000` (local)
+> **Base URL**: `https://faultline-api.fly.dev` (production) · `http://localhost:3010` (local)
 > **Swagger UI**: `{base}/docs` — live, explorable, always current
 
 ---
@@ -303,7 +303,7 @@ Accepts PDF, PNG, JPEG, or WebP. OCR extracts text, then runs the standard scan 
 
 **Response**: Same as `POST /scan`.
 
-**Errors**: `400` if the file is missing, its type is not supported, it is larger than the limit, or it is a picture that cannot be opened (damaged). `500` if no text is found in it (`error` says so) or it cannot be read for another reason. A file that is too much to read, a text without a fact and a busy server answer as in `extraction_failed` below.
+**Errors**: `400` if the file is missing, its type is not supported, it is larger than the limit, it cannot be opened (damaged, or locked with a password), or no text is found in it (`error` says which). `500` if it cannot be read for another reason. A file that is too much to read, a text without a fact and a busy server answer as in `extraction_failed` below.
 
 ---
 
@@ -504,7 +504,7 @@ interface Claim {
 }
 ```
 
-**Context fields.** A claim may carry `context`: what it is about, when its sentence alone does not say so ("Their spend rose 7%", or "Twelve keepers lived there." under a heading that names the lighthouse). The claim extraction request does not ask for it and is unchanged. Context comes from a second, separate call with the whole text and every claim that is not a citation, up to 40 claims in one call and at most four calls at once; a text over 40,000 characters goes in parts, each with the opening of the text and what stands around its claims. A call that fails is asked again once, as two halves. A sentence the text holds twice gets no context, since nobody can tell which one a claim means. The call is made by the Gemini extraction provider; with another extraction provider no claim gets context. A `context` a model puts on an extracted claim is removed. The claim text is never rewritten. Each field is kept only when it is an exact substring of the text the call was given, after whitespace, quote-mark and markdown normalisation; anything else is dropped, so a field the model invented never survives. A time whose year is not one the claim itself gives is dropped too. A claim whose call gave no answer has no context, and the scan goes on. When a claim has context, its Parallel search adds the terms the claim text lacks, and the Gemini judge is told to judge the claim as applying to that subject, scope, time and baseline, with evidence about a different one neither supporting nor contradicting it. A claim without context is searched and judged with exactly the same request as before. Context does not change coverage or the verify cap. Consensus votes do not use it. The context call is a provider call: its spend is recorded with extraction.
+**Context fields.** A claim may carry `context`: what it is about, when its sentence alone does not say so ("Their spend rose 7%", or "Twelve keepers lived there." under a heading that names the lighthouse). The claim extraction request does not ask for it and is unchanged. Context comes from a second, separate call with the whole text and every claim that is not a citation, up to 40 claims in one call and at most four calls at once; a text over 40,000 characters goes in parts, each with the opening of the text and what stands around its claims. A scan that checks only some claims asks about those, and the claims of the three sentences before each, when the whole list would need more than one call; the other claims of such a text come back without `context`. A full check asks about every claim. A call that fails is asked again once, as two halves. A sentence the text holds twice gets no context, since nobody can tell which one a claim means. The call is made by the Gemini extraction provider; with another extraction provider no claim gets context. A `context` a model puts on an extracted claim is removed. The claim text is never rewritten. Each field is kept only when it is an exact substring of the text the call was given, after whitespace, quote-mark and markdown normalisation; anything else is dropped, so a field the model invented never survives. A time whose year is not one the claim itself gives is dropped too. A claim whose call gave no answer has no context, and the scan goes on. When a claim has context, its Parallel search adds the terms the claim text lacks, and the Gemini judge is told to judge the claim as applying to that subject, scope, time and baseline, with evidence about a different one neither supporting nor contradicting it. A claim without context is searched and judged with exactly the same request as before. Context does not change coverage or the verify cap. Consensus votes do not use it. The context call is a provider call: its spend is recorded with extraction.
 
 **What the judge may use.** In the Parallel mode the judge reads the sources with what the model knows. `contradicted` needs a source about the very same subject and time; where the sources and that knowledge disagree, the claim reads `mixed`. A verdict without a source is still never given.
 
@@ -1009,16 +1009,23 @@ These are available if your UI needs them.
 | `POST /templates` | API key | Create a scan template |
 | `GET /templates/compliance` | None | Built-in compliance templates (HIPAA, SOX, FERPA, Gov) |
 
+**Fields that are fixed values and will be removed in 0.14.0.** They do not say how sure a verdict is, and nobody measured them:
+
+- `complianceReport.claimMappings[].confidenceScore` and `confidence`: one value per legal category and verdict (0.95, 0.9, 0.85, 0.7, 0.6, 0.3). An ordinary supported claim has 0.3.
+- `complianceReport.confidenceDistribution`: counts of those values.
+- `confidence` in the SARIF of a scan.
+- `POST /weakest`: `confidenceScore`, `fragilityScore`, `strengthScore`, `argumentStrength`, and the figures in `summary`. The order of `rankedClaims` stays.
+
 **EU AI Act compliance endpoints** (N-159–N-175):
 
 | Endpoint | Auth | Returns |
 |----------|------|---------|
-| `POST /scan/compliance-gate` | API key | Scan + evaluate EU AI Act compliance in one call; `200`=pass, `422`=fail |
-| `GET /scan/:id/compliance` | API key | Evaluate compliance for an existing scan (supports `?threshold=N&strict=true`) |
-| `POST /scan/compliance-diff` | API key | Compare compliance between two scans; per-article trend (improved/regressed/unchanged) |
-| `GET /scan/:id/compliance/badge` | None | SVG compliance badge for README embedding |
-| `GET /compliance/history` | API key | Time-series compliance gate history (filter by `?project=&since=&limit=`) |
-| `GET /compliance/trend` | API key | Compliance score direction (`up`/`down`/`stable`) for a project |
+| `POST /scan/compliance-gate` | API key | Scan a text and sort what was found by EU AI Act article. `200` no stop rule met, `422` one is met. Read `reading` and `hints` of each article; `status`, `complianceScore` and `annexIIIChecklist` are the old fields and will be removed in 0.14.0 |
+| `GET /scan/:id/compliance` | API key | The same for a stored scan (supports `?threshold=N&strict=true`) |
+| `POST /scan/compliance-diff` | API key | Compare two scans by article; trend (improved/regressed/unchanged) |
+| `GET /scan/:id/compliance/badge` | API key | A small image: `not assessed` or `see report`. No score since 0.13.1 |
+| `GET /compliance/history` | API key | History of the word checks (filter by `?project=&since=&limit=`) |
+| `GET /compliance/trend` | API key | Direction of the old score (`up`/`down`/`stable`) for a project |
 | `GET /compliance/deadlines` | None | Upcoming EU AI Act, GDPR, NIST enforcement dates |
 
 **GDPR endpoints** (N-178):

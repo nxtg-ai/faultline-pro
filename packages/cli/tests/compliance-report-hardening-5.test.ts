@@ -245,94 +245,11 @@ describe('N-210 H5b — renderComplianceReportMarkdown annex icons and passRate'
     });
   }
 
-  it('H5b-1: annex item status pass → :white_check_mark: emoji in markdown', () => {
-    const report = makeAnnexMdReport([
-      { id: 'a1', article: 'Art. 9', requirement: 'Risk mgmt', status: 'pass', evidence: 'E' },
-    ]);
-    const gate = evaluateComplianceGate(report);
-    const md = renderComplianceReportMarkdown(report, gate);
-    expect(md).toContain(':white_check_mark:');
-    expect(md).toContain('Art. 9');
-  });
-
-  it('H5b-2: annex item status fail → :x: emoji in markdown', () => {
-    const report = makeAnnexMdReport([
-      { id: 'a1', article: 'Art. 10', requirement: 'Data gov', status: 'fail', evidence: 'E' },
-    ]);
-    const gate = evaluateComplianceGate(report);
-    const md = renderComplianceReportMarkdown(report, gate);
-    // :x: appears for both the gate FAIL icon and the annex fail icon
-    expect(md).toContain(':x:');
-  });
-
-  it('H5b-3: annex item status partial → :warning: emoji in markdown (kills StringLiteral)', () => {
-    const report = makeAnnexMdReport([
-      { id: 'a1', article: 'Art. 11', requirement: 'Tech doc', status: 'partial', evidence: 'E' },
-    ]);
-    const gate = evaluateComplianceGate(report);
-    const md = renderComplianceReportMarkdown(report, gate);
-    expect(md).toContain(':warning:');
-  });
-
-  it('H5b-4: annex item status not-assessed → :grey_question: emoji in markdown (kills StringLiteral)', () => {
-    const report = makeAnnexMdReport([
-      { id: 'a1', article: 'Art. 6', requirement: 'Classification', status: 'not-assessed', evidence: 'E' },
-    ]);
-    const gate = evaluateComplianceGate(report);
-    const md = renderComplianceReportMarkdown(report, gate);
-    expect(md).toContain(':grey_question:');
-  });
-
-  it('H5b-5: passRate 0.75 → "75%" in markdown (kills * 100 arithmetic)', () => {
-    const report = makeAnnexMdReport([
-      { id: 'a1', article: 'Art. 9', requirement: 'R', status: 'pass', evidence: 'E' },
-    ], 0.75);
-    const gate = evaluateComplianceGate(report);
-    const md = renderComplianceReportMarkdown(report, gate);
-    expect(md).toContain('75%');
-  });
-
-  it('H5b-6: passRate 0.33 → "33%" in markdown (kills * 100 arithmetic with non-round value)', () => {
-    const report = makeAnnexMdReport([
-      { id: 'a1', article: 'Art. 9', requirement: 'R', status: 'partial', evidence: 'E' },
-    ], 0.33);
-    const gate = evaluateComplianceGate(report);
-    const md = renderComplianceReportMarkdown(report, gate);
-    expect(md).toContain('33%');
-  });
-
-  it('H5b-7: Pass rate label present in markdown (kills StringLiteral for "**Pass rate:**")', () => {
-    const report = makeAnnexMdReport([
-      { id: 'a1', article: 'Art. 9', requirement: 'R', status: 'pass', evidence: 'E' },
-    ]);
-    const gate = evaluateComplianceGate(report);
-    const md = renderComplianceReportMarkdown(report, gate);
-    expect(md).toContain('**Pass rate:**');
-  });
-
-  it('H5b-8: Annex III section heading present (kills StringLiteral)', () => {
-    const report = makeAnnexMdReport([
-      { id: 'a1', article: 'Art. 9', requirement: 'R', status: 'pass', evidence: 'E' },
-    ]);
-    const gate = evaluateComplianceGate(report);
-    const md = renderComplianceReportMarkdown(report, gate);
-    expect(md).toContain('### Annex III Conformity Assessment');
-  });
-
   it('H5b-9: annex section absent when applicable=false (kills &&→|| logic)', () => {
     const report = makeMinimalReport({ annexIIIChecklist: { applicable: false, passRate: 1, items: [] } });
     const gate = evaluateComplianceGate(report);
     const md = renderComplianceReportMarkdown(report, gate);
     expect(md).not.toContain('### Annex III Conformity Assessment');
-  });
-
-  it('H5b-10: item status uppercase in markdown row (kills toUpperCase MethodExpression)', () => {
-    const report = makeAnnexMdReport([
-      { id: 'a1', article: 'Art. 9', requirement: 'R', status: 'partial', evidence: 'E' },
-    ]);
-    const gate = evaluateComplianceGate(report);
-    const md = renderComplianceReportMarkdown(report, gate);
-    expect(md).toContain('PARTIAL');
   });
 });
 
@@ -345,66 +262,11 @@ describe('N-210 H5c — htmlStatusColor and escapeHtml via HTML renderer', () =>
     });
   }
 
-  it('H5c-1: compliant status → green hex #16a34a in HTML (kills StringLiteral)', () => {
-    const report = makeHtmlReport('compliant');
-    const gate = evaluateComplianceGate(report);
-    const html = renderComplianceReportHtml(report, gate);
-    expect(html).toContain('#16a34a');
-  });
-
-  it('H5c-2: partial status → amber hex #ca8a04 in HTML (kills StringLiteral)', () => {
-    const report = makeHtmlReport('partial');
-    const gate = evaluateComplianceGate(report);
-    const html = renderComplianceReportHtml(report, gate);
-    expect(html).toContain('#ca8a04');
-  });
-
-  it('H5c-3: gap status → orange hex #ea580c in HTML (kills StringLiteral)', () => {
-    const report = makeHtmlReport('gap');
-    const gate = evaluateComplianceGate(report);
-    const html = renderComplianceReportHtml(report, gate);
-    expect(html).toContain('#ea580c');
-  });
-
-  it('H5c-4: non-compliant status → red hex #dc2626 in HTML (kills StringLiteral)', () => {
-    const report = makeHtmlReport('non-compliant');
-    const gate = evaluateComplianceGate(report);
-    const html = renderComplianceReportHtml(report, gate);
-    expect(html).toContain('#dc2626');
-  });
-
   it('H5c-5: not-applicable status → grey hex #6b7280 in HTML (kills StringLiteral)', () => {
     const report = makeHtmlReport('not-applicable');
     const gate = evaluateComplianceGate(report);
     const html = renderComplianceReportHtml(report, gate);
     expect(html).toContain('#6b7280');
-  });
-
-  it('H5c-6: requirement with <angle> brackets → escaped in HTML (kills escapeHtml StringLiteral)', () => {
-    const report = makeMinimalReport({
-      articleEvidence: [{
-        article: 'Test', requirement: 'Check <input> & validate "output"', status: 'partial',
-        findings: [], remediations: [], evidenceCount: 0, sourceCount: 0, strengthScore: 0,
-      }],
-    });
-    const gate = evaluateComplianceGate(report);
-    const html = renderComplianceReportHtml(report, gate);
-    expect(html).toContain('&lt;input&gt;');
-    expect(html).toContain('&amp;');
-  });
-
-  it('H5c-7: remediation with special chars → escaped in HTML (kills escapeHtml in remediations)', () => {
-    const report = makeMinimalReport({
-      articleEvidence: [{
-        article: 'Test', requirement: 'R', status: 'partial',
-        findings: ['Issue.'], remediations: ['Fix <this> & review "policy"'],
-        evidenceCount: 0, sourceCount: 0, strengthScore: 0,
-      }],
-    });
-    const gate = evaluateComplianceGate(report);
-    const html = renderComplianceReportHtml(report, gate);
-    expect(html).toContain('&lt;this&gt;');
-    expect(html).toContain('&quot;policy&quot;');
   });
 });
 

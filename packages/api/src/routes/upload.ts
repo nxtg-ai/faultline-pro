@@ -12,7 +12,7 @@ import { places } from '../store/places.js';
 import { isExtractionError } from '@nxtg/faultline/providers/extraction-error.js';
 import { textOfFile } from '../lib/file-reader.js';
 import { bodyOver, takeBody } from '../lib/request-body.js';
-import { BusyError, DamagedFileError, isRefusedText, sendExtractionFailed } from '../lib/extraction-failure.js';
+import { BusyError, UnusableFileError, isRefusedText, sendExtractionFailed } from '../lib/extraction-failure.js';
 import { commitClaims, engineVerifyCap, reserveClaims } from '../plugins/claim-meter.js';
 import { isClaimLedgerUnavailable } from '../store/claim-meter.js';
 import { getAnalyticsStore } from '../store/analytics.js';
@@ -91,7 +91,7 @@ export async function uploadRoutes(fastify: FastifyInstance): Promise<void> {
         } catch (extractErr) {
           if (isRefusedText(extractErr)) return sendExtractionFailed(reply, extractErr);
           const message = extractErr instanceof Error ? extractErr.message : String(extractErr);
-          return reply.status(extractErr instanceof DamagedFileError ? 400 : 500).send({ error: message });
+          return reply.status(extractErr instanceof UnusableFileError ? 400 : 500).send({ error: message });
         } finally {
           waiting.free();
         }

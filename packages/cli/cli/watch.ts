@@ -7,7 +7,7 @@ import { renderReportAs, type OutputFormat } from './report.js';
 const DEFAULT_DEBOUNCE_MS = 500;
 
 /** File extensions that watch mode will scan. */
-export const WATCHED_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.jsx', '.py', '.md']);
+export const WATCHED_EXTENSIONS = new Set(['.txt', '.md', '.ts', '.tsx', '.js', '.jsx', '.py']);
 
 export interface WatchOptions {
   dir: string;
@@ -225,7 +225,7 @@ export async function processFileChange(
 /**
  * Start watching a directory for file changes.
  * Scans modified files incrementally with debounce.
- * Only watches supported file types (.ts, .tsx, .js, .jsx, .py, .md).
+ * Only watches supported file types (WATCHED_EXTENSIONS).
  * Gracefully shuts down on SIGINT/SIGTERM.
  */
 export function startWatch(options: WatchOptions): WatchHandle {

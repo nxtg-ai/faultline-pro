@@ -19,6 +19,7 @@
  *   means opting in to "unchecked is not the same as fine".
  */
 
+import { noticeOf } from './practice.js';
 import type { ScanResult } from './scan.js';
 import { toClaimVerdict, hasVerdict, isProviderUnchecked, type Verdict, type ClaimVerdict } from './verdict.js';
 import { auditTrail, type AuditTrail } from './audit-trail.js';
@@ -72,6 +73,8 @@ export interface GuardClaim extends ClaimVerdict {
 }
 
 export interface GuardReport {
+  /** Set when the practice provider made this up: printed first. */
+  notice?: string;
   provider: string;
   overallRisk: string;
   claims: GuardClaim[];
@@ -122,7 +125,9 @@ export function evaluateGuard(result: ScanResult, failOn?: FailOn): GuardReport 
     }
   }
 
+  const notice = noticeOf(result);
   return {
+    ...(notice !== undefined ? { notice } : {}),
     provider: result.provider,
     overallRisk: result.overallRisk,
     claims,
@@ -167,6 +172,7 @@ function truncate(s: string, n: number): string {
 /** Render the human-readable verdict table. */
 export function formatGuardReport(report: GuardReport, failOn?: FailOn): string {
   const lines: string[] = [];
+  if (report.notice) lines.push(report.notice, '');
   lines.push('=== FAULTLINE GUARD ===');
   lines.push(`Provider:     ${report.provider}`);
   lines.push(`Overall Risk: ${report.overallRisk.toUpperCase()}`);
@@ -227,8 +233,10 @@ export function formatGuardReport(report: GuardReport, failOn?: FailOn): string 
 
 /** Machine-readable form, for CI steps and hooks that parse rather than read. */
 export function formatGuardJson(report: GuardReport, failOn?: FailOn): string {
+  const synthetic = report.provider === 'Mock Provider';
   return JSON.stringify(
     {
+      ...(synthetic ? { synthetic: true, note: 'Made up by the practice provider (mock). Nothing was checked.' } : {}),
       provider: report.provider,
       overall_risk: report.overallRisk,
       claims_total: report.claimsTotal,
@@ -240,7 +248,7 @@ export function formatGuardJson(report: GuardReport, failOn?: FailOn): string {
       claims: report.claims.map((c) => ({
         claim: c.claim,
         verdict: c.verdict,
-        real_verdict: hasVerdict(c),
+        real_verdict: !synthetic && hasVerdict(c),
         evidence_url: c.evidence_url ?? null,
         evidence_urls: c.evidence_urls,
         note: c.note,

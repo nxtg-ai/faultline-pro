@@ -7,9 +7,76 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [v0.13.1] — 2027-01-01
+
+**A build can turn red with this version, on purpose.** An option the command does not know now stops it with exit code 2, and the message names it. Before, a mistyped `--failon low` was ignored without a word and the gate always passed. `--fail-on=low` was ignored too; it works now.
+
+These stop it as well: a settings file that is not valid JSON or has a mistyped entry, such as `"failon"` in a template; a `--config` file or an `--output` folder that is not there; a word that belongs to no option; a value that is not a number where one is needed (`--threshold high`); a `--format` that `compliance-report` does not have; `compliance-report --text` without a key; two sources of text at once, such as `--input` and `--dir`; `--rules ","`, which names no rule; and a folder gate with a text it cannot read. `scan` with an empty `--fail-on ""` still has no gate, and says so; `guard` still refuses it.
+
+**Some things can turn a build green that was red.** A folder gate with `--rules` or a template runs only the rules named there. An option written as `--rules=pii` was ignored and counts now. A PDF, a picture or an Office file in a folder is named and left out; before, its bytes were read as text. A settings file with a byte-order mark, as some Windows editors write it, is read now, so its settings apply.
+
+**Check that your build does not run on the practice provider.** `--provider=mock`, `FAULTLINE_PROVIDER=mock` and `"provider": "mock"` in a settings file with a byte-order mark were ignored, and without a key the build stopped. They work now: nothing is checked, the build can turn green, and the result says on top that it is made up.
+
+To go back: `npm install -g @nxtg/faultline@0.13.0`. In the GitHub action `nxtg-ai/faultline-action`, which installs the newest version by itself, set `version: '0.13.0'`.
+
+**For gates in CI: no stop rule of `faultline compliance-report` changes.** The same saved scan gives the same exit code. The text it prints is different: a script that looks for `PASS`, `FAIL` or `Score:` in it has to read the exit code or the JSON form.
+
+The `faultline-mcp` bin starts as before: `npx -y -p @nxtg/faultline faultline-mcp`, with `FAULTLINE_API_KEY` for the hosted API.
+
+### Fixed: the command
+
+- **A key with a line break in it was printed.** In 0.13.0 and earlier, if `FAULTLINE_API_KEY` had a line break inside it, for example after a bad copy, the error message showed the whole key, and the MCP server put it into its answer to the assistant. The message now says what is wrong with the key and does not show it. If you ever got such an error, your key may stand in a log or in a chat with an assistant: make a new one on [your account page](https://faultline.nxtg.ai/account/api-key). The old key goes on working for a while after that. To stop it at once, write to faultline.web@nxtg.ai.
+- **`faultline init` led to made-up results.** It wrote the practice provider `mock` into the settings file, and from then on every scan was made up, also with a real key set. It writes no provider now. **Open your `.faultlinerc.json`: if it says `"provider": "mock"`, take that line out.** Until you do, the first line of each report says so.
+- **Every report made with the practice provider says on top that it is made up**: Markdown, HTML, PDF and text on the first line, JSON as the first field `notice`, SARIF in the `properties` of the run, and `guard --json` with `synthetic: true`. That holds for every command that shows verdicts or risk, for a report made later from a saved scan, and for a scan on the hosted API. `history` and `trend` say which stored scans are made up, `export` says so on the error stream.
+- **The built-in demo named sources that cannot be opened.** `faultline scan --demo` showed a made-up hiring system. Several of its links lead nowhere, and it gave a confidence figure for each claim and a legal grade. It is now one prepared example. Its sources are real and were read for each verdict, and its first line says that nothing was checked. `faultline demo` shows the same example; before, it ran the practice provider on another text.
+- **The confidence number was a fixed value and is out of every printed report.** It looked like a measurement of how sure a verdict was. It was one value per legal category: 0.30 for every ordinary supported claim, 0.85 for every ordinary contradicted one. The fragility percentage and the grade of `faultline weakest` were worked out from it. `weakest` now shows the claims in the same order, with their verdicts and no figure.
+- **`scan --dir` left out `--rules`** and the rules of a `--template`, and checked with all of them. It uses them now and names them on the error stream, **so a folder gate with one of the two can turn green.** `rules` in the settings file still does not take a rule away from a folder. It also prints the format you ask for (`--output-format sarif` gave JSON), and names pictures and PDFs it left out. A text it cannot read, such as UTF-16 from Windows, does not pass a gate.
+- `scan` with two sources of text, such as `--input` and `--dir`, ignored one of them. It stops now. `compare` with a mistyped file name, such as `befor.txt`, checked the file name as if it were the text. It now says that the file is not there when it is given one word that begins like a path (`./befor`), points into a folder that is there (`texts/befor`), or ends like a text file (`.txt`, `.md`, `.pdf` and others). Anything else is still taken as the text.
+- `export --provider gemini` finds the scans of Gemini. It found none.
+- A settings file saved by a Windows editor with a byte-order mark is read. It was ignored without a word, so every rule ran and no other setting counted.
+- `keys`, `scans`, `stream` and `stats --costs` ask `http://localhost:3010` when no address is given, the port the API uses. It was 3000.
+- `FAULTLINE_PROVIDER` is the default provider, as the help says. Until now only the MCP server read it.
+- **A command that was killed counts as failed.** It exited with 0. Stopping it also stops the command behind it.
+- The `--output` folder is checked before the scan starts.
+- **`faultline watch` keeps watching.** It used to end at once. It now looks at `.txt` files too.
+- `weakest`, `graph` and `watch` say what is missing when there is no key. A folder as `--input`, a broken picture and a provider that does not exist each get one plain sentence. Set `FAULTLINE_DEBUG=1` to see a stack trace.
+- Messages go to the error stream. `faultline scan ... > result.json` no longer writes an error into the file.
+- The SARIF files name the version of the command (they said 0.1.0 and 0.4.1).
+- **The action in this repository (`.github/actions/faultline-scan`) always passed its threshold.** Messages of the command went into the result file, which then could not be read and counted as 0 findings. A result that cannot be read fails the step now. The published action `nxtg-ai/faultline-action` never had this fault.
+
+### Fixed: the EU AI Act report
+
+- **The report claimed what nobody had checked.** It printed COMPLIANT for an article when the text held nothing about it, counted Faultline's own notes as "technical documentation" and "record-keeping" of the system, and gave a score, a pass rate and a badge out of that. The PDF of `POST /scan/eu-report` said that "the system has been classified" under the Regulation. Now every printed form says what the words of the text show: `not assessed`, `partial evidence`, `gap`. Articles 9 to 14 and 53 always read `not assessed`, because a text cannot show whether you keep logs or have a person in charge. The report says on top that it sorts sentences and does not assess an AI system. The score, pass rate, checklist and advice are gone from the printed forms, and the badge reads `not assessed` or `see report`.
+- **`faultline compliance-report --text` without a key** made up a full report. It says now that nothing was checked, and exits 1.
+- `compliance-report` refuses a `--format` it does not have, writes `--diff` into `--output`, and says when `--threshold`, `--strict` or `--ci` have no effect.
+- The gate names the rule that stopped it. `--ci --strict` always stops with a real provider, because an old rule counts the provider itself; the output says so now.
+- **Article names follow the final law.** What was printed as Article 52, its number in the draft, is now Article 50.
+- The PDF had an almost empty page after every page and an invisible risk label.
+- The page `GET /compliance/dashboard` counted down to a date that has passed. The countdown is gone.
+
+### Fixed: the hosted API
+
+- **The hosted API runs on Node 22 (22.24.0), live since 2026-12-30.** The service does not start on another Node line or an older version, and the tests run on the same version. Nothing changes for callers.
+- **A normal scan of a very long text no longer waits for sentences it does not check.** The step that finds out what each sentence is about asked for every sentence of the text, also when only eight are checked: nine to eleven requests for a text of 34,000 characters, now one. A text whose sentences fit in one request sends the same request as before, and a full check still asks about every sentence. The same holds for the command with your own key.
+- An upload in which no text is found, and a PDF that is damaged or locked with a password, get `400` and one plain sentence. They got `500`.
+- Each run of a schedule or a recurring job is started once.
+- What a request had reserved of a claim limit is given back when its caller leaves before the answer.
+
+### Added
+
+- **`faultline` and `faultline-mcp` say when your own Node has a known security flaw in how it unpacks compressed web pages (CVE-2026-111497).** One line on the error stream names your Node and asks you to install the newest version of Node 22, 24 or 26. The first fixed versions were 22.23.4, 24.22.1 and 26.12.1, but later security releases fixed more, so take the newest. Node 20 gets no fix. Nothing is refused, no exit code changes, and results on standard output stay as they are.
+- `--name=value`, `faultline <command> --help`, and `--output <file>` for `scan` and `report`.
+
+### Deprecated
+
+- **`confidenceScore`, `confidence`, `confidenceDistribution`, and `fragilityScore`, `strengthScore`, `argumentStrength` of the weakest-link analysis.** They are still in the JSON of this version and will be removed in 0.14.0. So will `--min-confidence`: it filters by legal category, says so now, and works as before until then. `faultline init` no longer writes it into a new config file.
+- In the JSON and SARIF forms of the EU AI Act report: `status`, `findings`, `remediations`, `strengthScore`, `complianceScore`, `annexIIIChecklist`, `summary`, and the option `--threshold`. They still work and will be removed in 0.14.0. Read `reading` and `hints`.
+
 ### Changed
 
-- The hosted API runs on Node 22 (22.24.0). The image names that version and its digest, and the service does not start on another Node line or an older version. The tests run on the same version. Nothing changes for callers.
+- **A printed report shows the words of each claim and the pages behind its verdict.** Before, the Markdown and web forms showed `c1`, `c2` and no page. In Markdown the claims are now a list and no longer a table. Its head reads "Faultline report" and no longer "Faultline Compliance Report". The JSON of a real scan is the same as before, and so is the SARIF apart from the version it names.
+- The EU AI Act table is left out of a printed report when no claim was sorted.
+- The line after a scan with high risk offers "a report", no longer "an audit-ready report". The report sorts the words of a text; nobody audited it.
 
 ## [v0.13.0] — 2026-12-29
 

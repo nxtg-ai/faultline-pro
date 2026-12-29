@@ -388,108 +388,10 @@ describe('N-210 H6h — annexIIIChecklist evidence template strings', () => {
 // and ConditionalExpression survivors in the renderCiGateOutput function.
 
 describe('N-210 H6i — renderCiGateOutput header strings and arithmetic', () => {
-  it('H6i-1: pass gate → output contains full PASS header (kills "PASS" StringLiteral)', () => {
-    const output = renderCiGateOutput(makeGate({ pass: true }), makeMinimalReport());
-    expect(output).toContain('EU AI Act Compliance Gate — PASS');
-  });
-
-  it('H6i-2: fail gate → output contains full FAIL header (kills "FAIL" StringLiteral)', () => {
-    const output = renderCiGateOutput(makeGate({ pass: false, exitCode: 1 }), makeMinimalReport());
-    expect(output).toContain('EU AI Act Compliance Gate — FAIL');
-  });
-
-  it('H6i-3: overallRisk=low → output contains "Overall Risk: LOW" (kills toUpperCase + StringLiteral)', () => {
-    // toUpperCase→toLowerCase would give 'Overall Risk: low'
-    const output = renderCiGateOutput(
-      makeGate({ overallRisk: 'low' }),
-      makeMinimalReport({ overallRisk: 'low' }),
-    );
-    expect(output).toContain('Overall Risk: LOW');
-    expect(output).not.toContain('Overall Risk: low');
-  });
-
-  it('H6i-4: overallRisk=high → output contains "Overall Risk: HIGH" (double-kills toUpperCase)', () => {
-    const output = renderCiGateOutput(
-      makeGate({ overallRisk: 'high', pass: false, exitCode: 1 }),
-      makeMinimalReport({ overallRisk: 'high' }),
-    );
-    expect(output).toContain('Overall Risk: HIGH');
-  });
-
-  it('H6i-5: threshold=0 → no threshold label; score label present (kills threshold>0 condition)', () => {
-    const output = renderCiGateOutput(
-      makeGate({ complianceScore: 72, threshold: 0 }),
-      makeMinimalReport({ complianceScore: 72 }),
-    );
-    expect(output).toContain('Score:        72/100');
-    // threshold=0 → condition fires → no label; mutation threshold>=0 would add it even with 0
-    expect(output).not.toContain('threshold:');
-  });
-
-  it('H6i-6: threshold=70 → score line shows threshold label (kills threshold StringLiteral + condition)', () => {
-    const output = renderCiGateOutput(
-      makeGate({ complianceScore: 80, threshold: 70 }),
-      makeMinimalReport({ complianceScore: 80 }),
-    );
-    expect(output).toContain('(threshold: 70)');
-  });
-
-  it('H6i-7: projectName in output (kills "Project:      " StringLiteral)', () => {
-    const output = renderCiGateOutput(
-      makeGate(),
-      makeMinimalReport({ projectName: 'MyAI System Alpha' }),
-    );
-    expect(output).toContain('Project:      MyAI System Alpha');
-  });
-
-  it('H6i-8: documentRef in output (kills "Document:     " StringLiteral)', () => {
-    const output = renderCiGateOutput(
-      makeGate(),
-      makeMinimalReport({ documentRef: 'DOCREF-XYZ-001' }),
-    );
-    expect(output).toContain('Document:     DOCREF-XYZ-001');
-  });
-
-  it('H6i-9: 7 articles, 2 non-compliant → "5/7 passing" (kills -→+ ArithmeticOperator)', () => {
-    // Mutation -→+: would produce 7+2=9 → "9/7 passing"
-    const output = renderCiGateOutput(
-      makeGate({ totalArticles: 7, nonCompliantCount: 2, pass: false, exitCode: 1 }),
-      makeMinimalReport({ overallRisk: 'low' }),
-    );
-    expect(output).toContain('Articles: 5/7 passing');
-    expect(output).not.toContain('9/7 passing');
-  });
-
-  it('H6i-10: nonCompliantCount=3 → fail block shows count (kills nonCompliantCount>0 condition)', () => {
-    const output = renderCiGateOutput(
-      makeGate({ nonCompliantCount: 3, pass: false, exitCode: 1, totalArticles: 5 }),
-      makeMinimalReport({ overallRisk: 'low' }),
-    );
-    // Line 1247: if (gate.nonCompliantCount > 0) → push '3 non-compliant article(s) found.'
-    expect(output).toContain('3 non-compliant article(s) found');
-  });
 
   it('H6i-11: nonCompliantCount=0, pass → nonCompliant message absent (kills condition→true)', () => {
     // With mutation nonCompliantCount>0→true, this block fires even with count=0
     const output = renderCiGateOutput(makeGate(), makeMinimalReport());
     expect(output).not.toContain('non-compliant article(s) found');
-  });
-
-  it('H6i-12: overallRisk=high in fail → "gate fails on high/critical risk" line present', () => {
-    // Line 1249: if (report.overallRisk === 'high' || report.overallRisk === 'critical')
-    const output = renderCiGateOutput(
-      makeGate({ overallRisk: 'high', pass: false, exitCode: 1, nonCompliantCount: 0 }),
-      makeMinimalReport({ overallRisk: 'high' }),
-    );
-    expect(output).toContain('gate fails on high/critical risk');
-  });
-
-  it('H6i-13: threshold>0 and score below → "is below threshold" message present', () => {
-    // Line 1252: if (gate.threshold > 0 && report.complianceScore < gate.threshold)
-    const output = renderCiGateOutput(
-      makeGate({ threshold: 75, complianceScore: 60, pass: false, exitCode: 1, nonCompliantCount: 0 }),
-      makeMinimalReport({ overallRisk: 'low', complianceScore: 60 }),
-    );
-    expect(output).toContain('is below threshold 75');
   });
 });

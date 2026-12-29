@@ -20,10 +20,10 @@ export class FileTooLargeError extends ExtractionError {
   }
 }
 
-/** The picture cannot be opened: sending it again does not help. */
-export class DamagedFileError extends Error {
-  constructor() {
-    super('This picture cannot be opened. It may be damaged. Nothing was checked and nothing was charged.');
+/** The file gives no text and never will: sending it again does not help. `message` is a sentence of ours. */
+export class UnusableFileError extends Error {
+  static damaged(picture: boolean): UnusableFileError {
+    return new UnusableFileError(`${picture ? 'This picture cannot be opened. It may be damaged.' : 'This file cannot be opened. It may be damaged or locked with a password.'} Nothing was checked and nothing was charged.`);
   }
 }
 

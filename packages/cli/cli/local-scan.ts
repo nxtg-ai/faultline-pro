@@ -10,9 +10,14 @@
  */
 import { scan } from './scan.js';
 import { groundingFromEnv } from './grounding.js';
+import { PRACTICE_NOTICE, practiceHint } from './practice.js';
 
-export function scanLocal(...args: Parameters<typeof scan>): ReturnType<typeof scan> {
+export { PRACTICE_NOTICE, setPracticeHint } from './practice.js';
+
+export async function scanLocal(...args: Parameters<typeof scan>): ReturnType<typeof scan> {
   const [text, providerName, minConfidence, ruleNames, onProgress, onClaimVerified, pipelineConfig, options] = args;
-  if (options?.grounding !== undefined || groundingFromEnv() !== 'parallel') return scan(...args);
-  return scan(text, providerName, minConfidence, ruleNames, onProgress, onClaimVerified, pipelineConfig, { ...options, grounding: 'parallel' });
+  const result = options?.grounding !== undefined || groundingFromEnv() !== 'parallel'
+    ? await scan(...args)
+    : await scan(text, providerName, minConfidence, ruleNames, onProgress, onClaimVerified, pipelineConfig, { ...options, grounding: 'parallel' });
+  return providerName === 'mock' ? { notice: PRACTICE_NOTICE + practiceHint(), ...result } : result;
 }

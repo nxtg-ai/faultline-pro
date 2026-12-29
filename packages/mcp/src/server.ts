@@ -17,6 +17,7 @@ import { createRequire } from 'node:module';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
+import { hideKeys, hideKeysInOutput } from '@nxtg/faultline/lib/hide-key.js';
 import {
   verifyClaims,
   autoDetectProvider,
@@ -114,7 +115,7 @@ export function buildServer(deps: VerifyDeps = {}): McpServer {
           structuredContent: result as unknown as Record<string, unknown>,
         };
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
+        const message = hideKeys(err instanceof Error ? err.message : String(err));
         return {
           isError: true,
           content: [
@@ -156,7 +157,7 @@ export function startupNotice(env: NodeJS.ProcessEnv = process.env): string {
     return (
       'faultline-mcp: no FAULTLINE_API_KEY and no provider key found, so verify_claims refuses ' +
       'every call and verifies nothing. Set FAULTLINE_API_KEY to a Faultline API key ' +
-      '(https://faultline.nxtg.ai/account/api-key) to verify on the hosted API, or GEMINI_API_KEY ' +
+      '(https://nxtg.ai/contact?ref=faultline-api-key) to verify on the hosted API, or GEMINI_API_KEY ' +
       '(https://aistudio.google.com/apikey; web search needs billing turned on) to verify locally.\n'
     );
   }
@@ -172,6 +173,7 @@ export function startupNotice(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 export async function main(): Promise<void> {
+  hideKeysInOutput();
   process.stderr.write(startupNotice());
 
   const server = buildServer();

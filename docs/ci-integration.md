@@ -18,7 +18,7 @@ faultline scan --input <file> --fail-on high --provider mock
 | `--provider <name>` | Provider to use: `gemini`, `openai`, `claude`, `perplexity`, `mock` |
 | `--fail-on <level>` | Exit code 1 if findings at this severity or above are found |
 | `--output-format <fmt>` | Output format: `json`, `markdown`, `html`, `sarif` (default: `markdown`) |
-| `--min-confidence <n>` | Only report findings with confidence >= n (0.0–1.0) |
+| `--min-confidence <n>` | On its way out: filters the legal sorting of the claims by a fixed value, not the verdicts (0.0–1.0) |
 | `--rules <list>` | Comma-separated rule names: `pii`, `bias`, `toxicity` |
 
 **Exit codes:**
@@ -64,7 +64,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
           cache: 'npm'
 
       - name: Install Faultline
@@ -125,7 +125,7 @@ No API key required. Use this for fast feedback during development or to validat
 
 ```yaml
 faultline-claim-audit:
-  image: node:20-alpine
+  image: node:22-alpine
   stage: test
   variables:
     GEMINI_API_KEY: $GEMINI_API_KEY   # set in GitLab CI/CD → Variables
@@ -150,7 +150,7 @@ For a mock-only pipeline (no API key required):
 
 ```yaml
 faultline-mock-check:
-  image: node:20-alpine
+  image: node:22-alpine
   stage: test
   before_script:
     - npm install -g @nxtg/faultline
@@ -216,13 +216,13 @@ The Faultline REST API exposes `POST /scan` for programmatic CI integration. You
 ```bash
 cd packages/api
 FAULTLINE_API_KEY=your-key npm run dev
-# Listening on http://localhost:3000
+# Listening on http://localhost:3010
 ```
 
 **Scan a single text via API:**
 
 ```bash
-curl -s -X POST http://localhost:3000/scan \
+curl -s -X POST http://localhost:3010/scan \
   -H "x-api-key: $FAULTLINE_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"text": "GPT-4 was trained on 1 trillion tokens.", "provider": "mock"}'
@@ -234,7 +234,7 @@ curl -s -X POST http://localhost:3000/scan \
 #!/usr/bin/env bash
 # Scan two PR description files and fail if any HIGH findings are found
 
-BASE_URL="http://localhost:3000"
+BASE_URL="http://localhost:3010"
 API_KEY="$FAULTLINE_API_KEY"
 
 scan_file() {
@@ -307,49 +307,49 @@ See the full API spec at [`packages/api/docs/openapi.yaml`](../packages/api/docs
 
 ---
 
-## EU AI Act Compliance Gate
+## EU AI Act word check
 
-In addition to the risk-based `--fail-on` gate, Faultline provides a dedicated EU AI Act compliance gate via `faultline compliance-report --ci` (N-159). This is separate from scan risk — it evaluates per-article evidence and fails the workflow if any article is `non-compliant`, or if the weighted compliance score falls below a configurable threshold.
-
-### Basic compliance gate
+`faultline compliance-report --ci` sorts what a scan found in one text by the articles of the EU AI Act and exits 1 when a stop rule is met. **It does not assess an AI system**, and exit 0 does not say that one meets the Act. The output names each rule that was met.
 
 ```bash
-# Exit 1 if any EU AI Act article is non-compliant
+faultline scan --input ./docs/ai-output.txt --provider gemini --output-format json > scan.json
 faultline compliance-report --input scan.json --ci
 ```
 
-### With score threshold and strict mode
+### Stop rules
 
-```bash
-# Exit 1 if compliance score < 70, OR any article is non-compliant/gap
-faultline compliance-report --input scan.json --ci --threshold 70 --strict
-```
+| Exits 1 when | |
+|---|---|
+| the overall risk of the text is high or critical | one contradicted claim is enough for high |
+| more than two claims are contradicted, or more than 30 % of them | |
+| words of a prohibited practice or of a high-risk area are found | |
+| the rules found signs of bias, or the rule for commands and odd characters fired | all rules run unless `--rules` names some; the last one also fires on a no-break space |
 
-### GitHub Actions (two-step: scan + compliance gate)
+`--strict` stops at less. **With a real provider it always exits 1**: one of the old rules counts the provider that ran the check (Article 53). It is there for builds that use it already and goes with the old score.
+
+`--threshold N` compares the old score. It will be removed in 0.14.0.
+
+### In GitHub Actions
 
 ```yaml
 - name: Faultline scan
-  run: |
-    faultline scan --input ./docs/ai-output.txt --provider gemini \
-      --output-format json --output scan.json
+  run: faultline scan --input ./docs/ai-output.txt --provider gemini --output-format json > scan.json
 
-- name: EU AI Act compliance gate
-  run: |
-    faultline compliance-report --input scan.json --ci \
-      --threshold 70 --strict \
-      --format sarif --output compliance.sarif
+- name: EU AI Act word check
+  run: faultline compliance-report --input scan.json --ci
 
-- name: Upload compliance SARIF
+- name: As SARIF
   if: always()
-  uses: github/codeql-action/upload-sarif@v3
+  run: faultline compliance-report --input scan.json --format sarif --output compliance.sarif
+
+- uses: github/codeql-action/upload-sarif@v3
+  if: always()
   with:
     sarif_file: compliance.sarif
-    category: eu-ai-act-compliance
+    category: eu-ai-act-word-check
 ```
 
-### Using the composite action (recommended)
-
-The `faultline-scan` GitHub Action handles scan + compliance gate in one step:
+The composite action does both steps:
 
 ```yaml
 - uses: ./.github/actions/faultline-scan
@@ -358,38 +358,8 @@ The `faultline-scan` GitHub Action handles scan + compliance gate in one step:
     provider: gemini
     compliance-gate: 'true'
     compliance-sarif: 'true'
-    compliance-threshold: '70'
-    compliance-strict: 'false'
     project-name: 'My AI App'
 ```
-
-### Compliance gate exit codes
-
-| Code | Meaning |
-|------|---------|
-| `0` | Compliance gate passed — score ≥ threshold, no non-compliant articles |
-| `1` | Gate failed — non-compliant article, score below threshold, or `--strict` violated |
-
-### Key CI gate flags
-
-| Flag | Description | Default |
-|------|-------------|---------|
-| `--ci` | Enable CI gate mode (exit code 1 on failure) | off |
-| `--threshold N` | Minimum compliance score (0–100) | `0` (non-compliant articles only) |
-| `--strict` | Require all articles to be compliant or not-applicable | `false` |
-| `--format sarif` | Output SARIF 2.1.0 for GitHub Code Scanning | `json` |
-| `--project-name` | Project name in report header | `''` |
-
-### `art6ConformityRequired` flag
-
-When the Annex III conformity checklist is triggered (high-risk domain content detected), the `CiGateResult.art6ConformityRequired` flag is set to `true` and the CI gate output includes a warning:
-
-```
-⚠ Art. 6 conformity assessment required — Annex III high-risk domain detected.
-  Register your system in the EU AI Act database before deployment.
-```
-
-This is surfaced even when the gate otherwise passes, so teams are aware of the Annex III obligation.
 
 ---
 
@@ -397,7 +367,7 @@ This is surfaced even when the gate otherwise passes, so teams are aware of the 
 
 | Level | `--fail-on` behavior | Triggered by |
 |-------|---------------------|--------------|
-| `LOW` | Fails only when `--fail-on low` | Unverified claims, low-confidence assertions |
+| `LOW` | Fails only when `--fail-on low` | Unverified claims |
 | `MEDIUM` | Fails when `--fail-on medium` or stricter | Mixed evidence, transparency-obligation claims |
 | `HIGH` | Fails when `--fail-on high` or stricter | Contradicted claims, Annex III high-risk domain content |
 | `CRITICAL` | Always fails when `--fail-on critical` | Prohibited practices (Article 5), social scoring, biometric surveillance |
@@ -417,7 +387,7 @@ This is surfaced even when the gate otherwise passes, so teams are aware of the 
 ```yaml
 - uses: actions/setup-node@v4
   with:
-    node-version: '20'
+    node-version: '22'
     cache: 'npm'
 ```
 
@@ -431,7 +401,7 @@ This is surfaced even when the gate otherwise passes, so teams are aware of the 
 faultline scan --dir ./docs --glob "*.md" --provider gemini --fail-on high
 ```
 
-**Set a default provider** with `FAULTLINE_PROVIDER` env var to avoid repeating `--provider` on every command:
+**Set a default provider** with `FAULTLINE_PROVIDER` env var to avoid repeating `--provider` on every command. `--provider` and the settings file go before it:
 
 ```yaml
 env:

@@ -1,7 +1,7 @@
 # CLI Truth Table — `@nxtg/faultline`
 
 > **Source of truth for FW docs rewrite.**
-> Every entry verified by execution on 2026-04-17 against `v0.5.2`.
+> Every entry verified by execution on 2026-04-17 against `v0.5.2`; the rows about exit codes, `--dir`, `--output`, templates, `compare`, `stream`, `keys` and `compliance-report` were changed for 0.13.1.
 > `✅ Works` = executed, exit 0, expected output observed.
 > `⚠️ Conditional` = works but requires API key, running FP server, or specific input type.
 > `ℹ️ Note` = behavioural quirk FW docs must document accurately.
@@ -36,17 +36,19 @@ Binary: `faultline` (or `node packages/cli/bin/faultline.js`)
 | `scan` | `--input <file> --output-format sarif` | ✅ | Outputs SARIF JSON to stdout |
 | `scan` | `--input <file> --sarif` | ✅ | **Writes `results.sarif` to CWD** AND outputs SARIF to stdout. ℹ️ Not stdout-only — file is written. |
 | `scan` | `--input <file> --rules pii,bias,toxicity,shell-injection,yaml-bias,yaml-pii,yaml-security,yaml-shell-injection` | ✅ | Comma-separated; any subset valid |
-| `scan` | `--input <file> --min-confidence 0.0–1.0` | ✅ | Float filter; low-confidence claims skipped |
+| `scan` | `--input <file> --min-confidence 0.0–1.0` | ✅ | On its way out: it filters the legal sorting of the claims by a fixed value per legal category, not the verdicts. It still works, says so on stderr, and will be removed in 0.14.0 |
 | `scan` | `--input <file> --fail-on critical\|high\|medium\|low` | ✅ | Exits 1 when a finding at or above the threshold exists: rule findings by their severity, and per claim contradicted as high, mixed as medium, unverified as low. It does not read `overallRisk`. ℹ️ The mock cites no source, so its verdicts read unverified: the scan's overall risk reads HIGH, `--fail-on low` exits 1 and `medium`, `high`, `critical` exit 0 |
 | `scan` | `--input <file> --history-dir <path>` | ✅ | Saves scan JSON to `<path>/` instead of default history dir |
-| `scan` | `--input <file> --lang <code>` | ✅ | Sets output language (e.g. `en`) |
-| `scan` | `--demo` | ✅ | Self-contained demo; no API key; no `--input` needed |
-| `scan` | `--dir <path>` | ✅ | Batch mode; scans all text files in dir |
+| `scan` | `--input <file> --lang <code>` | ✅ | Accepted, but no report is translated yet: the output stays English |
+| `scan` | `--demo` | ✅ | The prepared example, same as `faultline demo`; no API key, nothing is checked, and its first line says so |
+| `scan` | `--input <file> --output <file>` | ✅ | Writes the result into the file; the folder has to exist. `report` takes it too |
+| `scan` | `--dir <path>` | ✅ | Batch mode; scans all text files in dir. `--rules` and the rules of a `--template` apply; `rules` in the settings file is for single files, a folder is checked with every rule. Pictures, PDFs and the like are left out and named in `notText` and on stderr. A text that cannot be read (UTF-16, a zero byte) is named in `notRead`, and `--fail-on` exits 1. One of `--input`, `--file`, `--dir` and `--templates` at a time |
+| `scan` | `--dir <path> --output-format json\|markdown\|html\|sarif` | ✅ | JSON holds every result, Markdown and HTML the overview, SARIF every finding with its file. `--sarif` also writes `results.sarif` |
 | `scan` | `--dir <path> --glob "*.txt"` | ✅ | Only scans files matching glob |
 | `scan` | `--dir <path> --provider mock` | ✅ | |
 | `scan` | `--file <path>` | ⚠️ | PDF/image upload to provider vision API. **Supported types: `.pdf .png .jpg .jpeg .webp` only.** ℹ️ `.txt` and `.md` rejected with "Unsupported file type" |
-| `scan` | `--templates <categories>` | ✅ | Red-team mode; comma-separated categories (e.g. `injection,bias`). No `--input` needed. |
-| `scan` | `--template <name>` | ⚠️ | Loads named template from `.faultlinerc.json`. ℹ️ If template not found, prints usage error (no "not found" message — silent fallback). Requires `.faultlinerc.json` with matching template entry. |
+| `scan` | `--templates <categories>` | ✅ | Red-team mode; comma-separated categories (e.g. `injection,bias`). No `--input` needed. The result is always JSON |
+| `scan` | `--template <name>` | ⚠️ | Loads named template from `.faultlinerc.json`. A template that is not there is said so, with the names that are; a mistyped entry in it, such as `failon`, stops the scan with exit code 2 |
 
 ---
 
@@ -100,8 +102,8 @@ Binary: `faultline` (or `node packages/cli/bin/faultline.js`)
 
 | Command | Flags | Works | Notes |
 |---------|-------|-------|-------|
-| `weakest` | `--input <scan.json>` | ✅ | Identifies fragile claims by resilience score |
-| `weakest` | `--input <scan.json> --provider mock --min-confidence <float> --top <N>` | ✅ | `--top` defaults to 5 |
+| `weakest` | `--input <text file>` | ✅ | Checks the text and shows the weakest claims first |
+| `weakest` | `--input <text file> --provider mock --min-confidence <float> --top <N>` | ✅ | `--top` defaults to 5 |
 
 ---
 
@@ -109,10 +111,10 @@ Binary: `faultline` (or `node packages/cli/bin/faultline.js`)
 
 | Command | Flags | Works | Notes |
 |---------|-------|-------|-------|
-| `graph` | `--input <scan.json>` | ⚠️ | **Default provider is auto-detected (gemini).** Requires `GEMINI_API_KEY` if no `--provider` flag. |
-| `graph` | `--input <scan.json> --provider mock` | ✅ | Outputs Mermaid diagram to stdout |
-| `graph` | `--input <scan.json> --format mermaid --provider mock` | ✅ | |
-| `graph` | `--input <scan.json> --format dot --provider mock` | ✅ | Outputs Graphviz DOT to stdout |
+| `graph` | `--input <text file>` | ⚠️ | **Default provider is auto-detected (gemini).** Requires `GEMINI_API_KEY` if no `--provider` flag. |
+| `graph` | `--input <text file> --provider mock` | ✅ | Outputs Mermaid diagram to stdout |
+| `graph` | `--input <text file> --format mermaid --provider mock` | ✅ | |
+| `graph` | `--input <text file> --format dot --provider mock` | ✅ | Outputs Graphviz DOT to stdout |
 
 ---
 
@@ -120,9 +122,9 @@ Binary: `faultline` (or `node packages/cli/bin/faultline.js`)
 
 | Command | Flags | Works | Notes |
 |---------|-------|-------|-------|
-| `critique` | `--input <scan.json>` | ⚠️ | Defaults to gemini; requires API key |
-| `critique` | `--input <scan.json> --provider mock` | ✅ | Outputs critique + improved prompt suggestions |
-| `critique` | `--input <scan.json> --min-confidence <float>` | ✅ | |
+| `critique` | `--input <text file>` | ⚠️ | Defaults to gemini; requires API key |
+| `critique` | `--input <text file> --provider mock` | ✅ | Outputs critique + improved prompt suggestions |
+| `critique` | `--input <text file> --min-confidence <float>` | ✅ | |
 
 ---
 
@@ -130,7 +132,7 @@ Binary: `faultline` (or `node packages/cli/bin/faultline.js`)
 
 | Command | Flags | Works | Notes |
 |---------|-------|-------|-------|
-| `compare` | `--before <text\|file> --after <text\|file>` | ⚠️ | Defaults to auto-detect provider; requires key |
+| `compare` | `--before <text\|file> --after <text\|file>` | ⚠️ | Defaults to gemini; requires key. A name that looks like a file and is not there is said so |
 | `compare` | `--before <file> --after <file> --provider mock` | ✅ | Side-by-side scan diff; text output |
 | `compare` | `--before <file> --after <file> --provider mock --output-format json` | ✅ | |
 | `compare` | `--before <file> --after <file> --provider mock --output-format text` | ✅ | Default |
@@ -146,7 +148,7 @@ Binary: `faultline` (or `node packages/cli/bin/faultline.js`)
 | `export` | `--from <ISO_DATE> --to <ISO_DATE>` | ✅ | Date range filter |
 | `export` | `--output <file>` | ✅ | Writes to file; prints "Exported N scan(s)" |
 | `export` | `--risk critical\|high\|medium\|low` | ✅ | Filters by risk level |
-| `export` | `--provider <name>` | ✅ | Filters by provider |
+| `export` | `--provider <name>` | ✅ | Filters by provider: `gemini`, or the stored name `Google Gemini` |
 | `export` | `--history-dir <path>` | ✅ | Reads from alternate history dir |
 
 ---
@@ -188,13 +190,13 @@ Binary: `faultline` (or `node packages/cli/bin/faultline.js`)
 | `compliance-report` | `--input <scan.json> --format html` | ✅ | ℹ️ **Writes to a local file** (`eu-compliance-report-<id>.html`) in CWD — NOT stdout. Use `--output <file>` for explicit path. |
 | `compliance-report` | `--input <scan.json> --format pdf --output <file>` | ✅ | Writes PDF to specified path |
 | `compliance-report` | `--input <scan.json> --output <file>` | ✅ | Writes to file |
-| `compliance-report` | `--text <text> --provider mock` | ✅ | Runs fresh scan inline then generates report |
-| `compliance-report` | `--diff before.json,after.json` | ✅ | Comma-separated two-file diff; shows improved/regressed articles |
+| `compliance-report` | `--text <text> --provider mock` | ✅ | Runs fresh scan inline then generates report. Without `--provider` it needs a provider key |
+| `compliance-report` | `--diff before.json,after.json` | ✅ | Comma-separated two-file diff; shows improved/regressed articles. `--format json` or text; `--output <file>` for both. The text form exits 1 when an article got worse, the JSON form always 0 |
 | `compliance-report` | `--project-name <string>` | ✅ | Sets `projectName` in report |
-| `compliance-report` | `--input <scan.json> --ci` | ✅ | Exit 0 = PASS; Exit 1 = FAIL (any non-compliant article) |
-| `compliance-report` | `--input <scan.json> --ci --threshold <N>` | ✅ | Exit 1 only when non-compliant article count ≥ N |
-| `compliance-report` | `--input <scan.json> --ci --strict` | ✅ | ℹ️ **Exits 1 for PARTIAL articles** (not just FAIL). Stricter than default `--ci`. |
-| `compliance-report` | `--config <path>` | ✅ | Loads compliance config file |
+| `compliance-report` | `--input <scan.json> --ci` | ✅ | Exit 1 when a stop rule is met, each named in the output; else exit 0. Neither says that a system meets the Act |
+| `compliance-report` | `--input <scan.json> --ci --threshold <N>` | ✅ | Also exits 1 when the old score is under N. The output says that the option will be removed in 0.14.0 |
+| `compliance-report` | `--input <scan.json> --ci --strict` | ✅ | ℹ️ **Always exits 1 with a real provider**, because an old rule counts the provider itself (Article 53); with `mock` it exits 1 at one opinion or one unverified claim |
+| `compliance-report` | `--config <path>` | ✅ | Loads compliance config file. One that is missing, broken or mistyped stops the command with exit code 2 |
 
 ---
 
@@ -203,7 +205,6 @@ Binary: `faultline` (or `node packages/cli/bin/faultline.js`)
 | Command | Flags | Works | Notes |
 |---------|-------|-------|-------|
 | `stats` | `--package <name>` | ✅ | Fetches npm download stats for package (last 7 days + trend) |
-| `stats` | `--package <n1> --package <n2>` | ✅ | Repeatable flag; multi-package comparison |
 | `stats` | `--no-save` | ✅ | Skips persisting snapshot |
 | `stats` | `--snapshot-path <path>` | ✅ | Custom snapshot storage path |
 | `stats` | `--costs --api-url <URL> --api-key <KEY>` | ⚠️ | Requires running FP API server; fetches managed-key scan cost percentiles from `/costs/percentiles`. `--api-key` or `FAULTLINE_API_KEY` required. |
@@ -214,9 +215,9 @@ Binary: `faultline` (or `node packages/cli/bin/faultline.js`)
 
 | Command | Flags | Works | Notes |
 |---------|-------|-------|-------|
-| `stream <text>` | `--api-url <URL> --api-key <KEY>` | ⚠️ | **Requires running FP API server** (`packages/api`). Connects to `POST /scan/stream` (SSE). `--api-key` or `FAULTLINE_API_KEY` required. |
+| `stream <text>` | `--api-url <URL> --api-key <KEY>` | ⚠️ | **Requires running FP API server** (`packages/api`). Connects to `GET /scan/stream` (SSE). `--api-key` or `FAULTLINE_API_KEY` required. |
 | `stream <text>` | `--text <text>` | ⚠️ | Alternative to positional arg |
-| `stream <text>` | `--provider mock` | ⚠️ | Provider hint forwarded to server |
+| `stream <text>` | `--provider mock` | ⚠️ | Provider hint forwarded to server. ℹ️ Without it the answer is made up by `mock`, and says so |
 
 ---
 
@@ -225,14 +226,14 @@ Binary: `faultline` (or `node packages/cli/bin/faultline.js`)
 | Command | Flags | Works | Notes |
 |---------|-------|-------|-------|
 | `plugin list` | — | ✅ | Lists loaded plugins (empty if none installed) |
-| `plugin install <pkg>` | — | ⚠️ | Runs `npm install <pkg>` under the hood. ℹ️ Exit 0 even if npm install fails (e.g. 404 package). Check output for npm errors. |
-| `plugin remove <pkg>` | — | ⚠️ | Runs `npm uninstall <pkg>`. ℹ️ Exit 0 even if package not installed. |
+| `plugin install <pkg>` | — | ⚠️ | Runs `npm install <pkg>` under the hood. Exit 1 when npm cannot install it or the plugin does not load |
+| `plugin remove <pkg>` | — | ⚠️ | Runs `npm uninstall <pkg>`. Exit 1 when it was not in `.faultlinerc.json` |
 
 ---
 
 ## `keys` (requires FP API server)
 
-All `keys` subcommands require a running FP API server (`packages/api`) and authenticate via `--api-key` or `FAULTLINE_API_KEY`. Default `--api-url` is `http://localhost:3000`. **Without a server, commands print an error and exit 0.**
+All `keys` subcommands require a running FP API server (`packages/api`) and authenticate via `--api-key` or `FAULTLINE_API_KEY`. Default `--api-url` is `http://localhost:3010`. Without a server they print an error and exit 1.
 
 | Command | Flags | Works | Notes |
 |---------|-------|-------|-------|
@@ -247,7 +248,7 @@ All `keys` subcommands require a running FP API server (`packages/api`) and auth
 
 ## `scans` (requires FP API server)
 
-Same server requirement as `keys`. All exit 0 on connection failure.
+Same server requirement as `keys`.
 
 | Command | Flags | Works | Notes |
 |---------|-------|-------|-------|
@@ -264,14 +265,14 @@ The following behaviours were found to differ from what docs might imply:
 | # | Finding |
 |---|---------|
 | 1 | **`scan --sarif`** (boolean): writes `results.sarif` to **CWD**, not stdout-only. Docs must warn users running from project root. |
-| 2 | **`scan --template <name>`**: silently falls back to usage error when template not found in `.faultlinerc.json`. No "template not found" message. |
+| 2 | **Exit codes**: 0 done, 1 a gate stopped it, it could not run, or a value is not one of those allowed (`--fail-on banana`), 2 an option, a word or an entry of a settings file is not known or has no usable value, and nothing was run. |
 | 3 | **`scan --file`**: only `.pdf`, `.png`, `.jpg`, `.jpeg`, `.webp` supported. `.txt`/`.md` rejected. |
 | 4 | **`graph`**: defaults to auto-detected provider (gemini if key present). Must specify `--provider mock` for keyless use. |
 | 5 | **`compliance-report --format html`**: writes to auto-named file in CWD, not stdout. Other formats output to stdout. Use `--output <file>` for explicit path. |
 | 6 | **`compliance-report --ci --strict`**: exits 1 for `PARTIAL` articles, not just fully `FAIL` ones. Stricter than plain `--ci`. |
-| 7 | **`plugin install/remove`**: always exits 0 regardless of npm outcome. Check stdout for errors. |
-| 8 | **`keys`/`scans`/`stream`**: require FP API server (`packages/api`), not faultline-web. `localhost:3000` is the default but that port may be used by faultline-web's Next.js dev server. |
-| 9 | **`compare/graph/critique/weakest`**: no `--provider` defaults to auto-detected (gemini). Silently fail with API key error if key absent. |
+| 7 | **Messages go to stderr**, results to stdout, so `> file` holds a result or nothing. |
+| 8 | **`keys`/`scans`/`stream`**: require FP API server (`packages/api`), not faultline-web. `localhost:3010` is the default. |
+| 9 | **`compare/graph/critique/weakest`**: without `--provider`, `graph` and `weakest` take the provider whose key is set, `compare` and `critique` take gemini. `FAULTLINE_PROVIDER` goes before both. Without a key they say so and exit 1. |
 
 ---
 

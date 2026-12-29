@@ -205,11 +205,9 @@ describe('POST /scan/upload', () => {
     expect(JSON.parse(res.body).error).toContain('Unsupported file type');
   });
 
-  it('500 when extract throws (corrupt PDF)', async () => {
+  it('500 when the reader fails for a reason that is not the file', async () => {
     const { extractTextFromBuffer } = await import('@nxtg/faultline/cli/extract.js');
-    vi.mocked(extractTextFromBuffer).mockRejectedValueOnce(
-      new Error('PDF contains no extractable text.'),
-    );
+    vi.mocked(extractTextFromBuffer).mockRejectedValueOnce(new Error('the reader failed'));
     const res = await server.inject({
       method: 'POST',
       url: '/scan/upload',
@@ -217,7 +215,7 @@ describe('POST /scan/upload', () => {
       payload: pdfBody(),
     });
     expect(res.statusCode).toBe(500);
-    expect(JSON.parse(res.body).error).toContain('PDF contains no extractable text');
+    expect(JSON.parse(res.body).error).toBe('the reader failed');
   });
 
   it('500 when scan throws after successful extract', async () => {

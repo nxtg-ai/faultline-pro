@@ -1053,6 +1053,118 @@
       "fp": "88a53796948015c5c9f2f84f7c583ce3_3",
       "disposition": "false-positive",
       "reason": "false-positive, triaged 2026-12-24 (fp): a developer script on our own clone; every path is one `git diff` or `git ls-files` lists in the same checkout, or a file under node_modules; no remote input reaches a path"
+    },
+    {
+      "tool": "bearer",
+      "ruleId": "javascript_lang_logger_leak",
+      "uri": ".github/actions/faultline-scan/count.mjs",
+      "fp": "091390d6df9b0759ca7cf19bd37ce95e_0",
+      "disposition": "false-positive",
+      "reason": "false-positive, triaged 2026-12-29 (fp): prints three counts and a fixed word for the next step of the action; no text of the scan"
+    },
+    {
+      "tool": "bearer",
+      "ruleId": "javascript_lang_logger_leak",
+      "uri": "packages/cli/bin/faultline.js",
+      "fp": "4efaa07be7b3299556eae18359e4a563_0",
+      "disposition": "false-positive",
+      "reason": "false-positive, triaged 2026-12-29 (fp): prints the start error of the child process to the terminal of the person who ran the command"
+    },
+    {
+      "tool": "bearer",
+      "ruleId": "javascript_lang_logger_leak",
+      "uri": "packages/cli/cli/extract.ts",
+      "fp": "49b347b9014bbb4100f73321fc7a367e_0",
+      "disposition": "false-positive",
+      "reason": "false-positive, triaged 2026-12-29 (fp): sends the warnings of the PDF reader to stderr, on the machine of the person who ran the command"
+    },
+    {
+      "tool": "bearer",
+      "ruleId": "javascript_lang_logger_leak",
+      "uri": "packages/cli/cli/index.ts",
+      "fp": "2abfe6ecf9455426db963bc44ea258dd_2",
+      "disposition": "false-positive",
+      "reason": "false-positive, triaged 2026-12-29 (fp): prints the output or the error of a command to the terminal of the person who ran it; no address the CLI calls holds a key"
+    },
+    {
+      "tool": "bearer",
+      "ruleId": "javascript_lang_logger_leak",
+      "uri": "packages/cli/scripts-extraction-cost.ts",
+      "fp": "ab900822748af08205367adacace2830_2",
+      "disposition": "false-positive",
+      "reason": "false-positive, triaged 2026-12-29 (fp): prints why a measuring script refuses to start (scripts/lib/measurement-guard.mjs); that text never holds a key or its fingerprint"
+    },
+    {
+      "tool": "bearer",
+      "ruleId": "javascript_lang_logger_leak",
+      "uri": "packages/cli/scripts-extraction-m.ts",
+      "fp": "3f5dfefad68f66720a3c882478096755_2",
+      "disposition": "false-positive",
+      "reason": "false-positive, triaged 2026-12-29 (fp): prints why a measuring script refuses to start (scripts/lib/measurement-guard.mjs); that text never holds a key or its fingerprint"
+    },
+    {
+      "tool": "bearer",
+      "ruleId": "javascript_lang_logger_leak",
+      "uri": "packages/cli/scripts/live-consensus-proof.ts",
+      "fp": "695dc514c09b66f83cfd518066af8698_13",
+      "disposition": "false-positive",
+      "reason": "false-positive, triaged 2026-12-29 (fp): prints why a measuring script refuses to start (scripts/lib/measurement-guard.mjs); that text never holds a key or its fingerprint"
+    },
+    {
+      "tool": "bearer",
+      "ruleId": "javascript_lang_logger_leak",
+      "uri": "scripts/measure-consensus-cost.ts",
+      "fp": "ce1f4d45544b57b89d05ec29b6529455_15",
+      "disposition": "false-positive",
+      "reason": "false-positive, triaged 2026-12-29 (fp): prints why a measuring script refuses to start (scripts/lib/measurement-guard.mjs); that text never holds a key or its fingerprint"
+    },
+    {
+      "tool": "bearer",
+      "ruleId": "javascript_lang_logger_leak",
+      "uri": "scripts/measure-extraction-cost.mts",
+      "fp": "a28d3f1d1b99f66f588e4b5f07c72566_0",
+      "disposition": "false-positive",
+      "reason": "false-positive, triaged 2026-12-29 (fp): prints why a measuring script refuses to start (scripts/lib/measurement-guard.mjs); that text never holds a key or its fingerprint"
+    },
+    {
+      "tool": "bearer",
+      "ruleId": "javascript_lang_logger_leak",
+      "uri": "scripts/measure-verify-cost.mjs",
+      "fp": "2d62362db4f30c8b8ba7b82931ac037c_1",
+      "disposition": "false-positive",
+      "reason": "false-positive, triaged 2026-12-29 (fp): prints why a measuring script refuses to start (scripts/lib/measurement-guard.mjs); that text never holds a key or its fingerprint"
+    },
+    {
+      "tool": "bearer",
+      "ruleId": "javascript_lang_manual_html_sanitization",
+      "uri": "packages/cli/cli/practice.ts",
+      "fp": "fc7abdde36933b53131b1a4d71dbfdbb_0",
+      "disposition": "false-positive",
+      "reason": "false-positive, triaged 2026-12-29 (fp): the escape function itself: &, <, > and double quotes"
+    },
+    {
+      "tool": "bearer",
+      "ruleId": "javascript_lang_manual_html_sanitization",
+      "uri": "packages/cli/cli/practice.ts",
+      "fp": "fc7abdde36933b53131b1a4d71dbfdbb_1",
+      "disposition": "false-positive",
+      "reason": "false-positive, triaged 2026-12-29 (fp): the notice goes through the escape function and stands between two tags, never inside one"
+    },
+    {
+      "tool": "bearer",
+      "ruleId": "javascript_lang_manual_html_sanitization",
+      "uri": "packages/cli/cli/report.ts",
+      "fp": "6e177e0d61d4c27f72b87052b1fa2ce3_1",
+      "disposition": "false-positive",
+      "reason": "false-positive, triaged 2026-12-29 (fp): title of a Markdown link: brackets, backslashes and < are escaped, only http and https addresses are let in; 20 hostile titles and addresses rendered with a CommonMark reader gave no foreign link and no tag"
+    },
+    {
+      "tool": "bearer",
+      "ruleId": "javascript_lang_logger_leak",
+      "uri": "packages/cli/bin/faultline.js",
+      "fp": "4efaa07be7b3299556eae18359e4a563_1",
+      "disposition": "false-positive",
+      "reason": "false-positive, triaged 2026-12-30 (fp): prints a fixed sentence with the version number of the Node that runs the command, to the terminal of the person who ran it (bin/node-notice.js)"
     }
   ]
 }

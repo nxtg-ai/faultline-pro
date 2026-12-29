@@ -148,16 +148,18 @@ print(diff.removed_claims)    # claims removed from 'before'
 print(diff.inline_diff)       # per-claim added/removed/changed/unchanged
 ```
 
-### EU AI Act Compliance
+### EU AI Act word check
+
+The API sorts what it found in one text by article. It assesses no AI system, and `passed` only says that no stop rule was met. `complianceScore` and the old `status` words go in the version after 0.13.1.
 
 #### `compliance_gate(text, provider=None, project_name=None, threshold=None, strict=None) -> ComplianceGateResponse`
 
-Scan text and evaluate EU AI Act compliance in a single call.
+Scan a text and sort what was found by EU AI Act article in a single call.
 
 ```python
-response = client.compliance_gate("AI-generated text.", provider="mock", threshold=80, strict=True)
+response = client.compliance_gate("AI-generated text.", provider="mock")
 if not response.gate.passed:
-    print(f"FAIL: {response.gate.non_compliant_count} non-compliant articles")
+    print("A stop rule is met:")
     for article in response.gate.articles:
         if not article.passed:
             print(f"  {article.article}: {article.status}")
@@ -165,7 +167,7 @@ if not response.gate.passed:
 
 #### `get_scan_compliance(scan_id, project_name=None, threshold=None, strict=None) -> ComplianceGateResponse`
 
-Evaluate compliance for an existing scan result.
+The same for a stored scan.
 
 ```python
 resp = client.get_scan_compliance("scan-abc-123", threshold=80, strict=True)
@@ -174,7 +176,7 @@ print(resp.gate.passed, resp.gate.exit_code)
 
 #### `compliance_diff(before_id, after_id, project_name=None) -> ComplianceDiffResult`
 
-Compare compliance between two scans.
+Compare two scans by article.
 
 ```python
 diff = client.compliance_diff("scan-before", "scan-after")
@@ -184,7 +186,7 @@ print(diff.summary)     # {'improved': 2, 'regressed': 0, 'unchanged': 3}
 
 #### `compliance_badge(scan_id, label=None) -> str`
 
-Fetch an SVG compliance badge for embedding in READMEs.
+Fetch a small image that says "not assessed" or "see report". It gives no score.
 
 ```python
 svg = client.compliance_badge("scan-abc-123")
@@ -194,7 +196,7 @@ with open("badge.svg", "w") as f:
 
 #### `compliance_history(project_name=None, limit=None, since=None) -> dict`
 
-Query compliance gate evaluation history.
+History of the word checks.
 
 ```python
 history = client.compliance_history(project_name="my-app", limit=10)
@@ -204,7 +206,7 @@ for entry in history["entries"]:
 
 #### `compliance_trend(project_name) -> dict`
 
-Get compliance score trend direction for a project.
+Direction of the old score for a project.
 
 ```python
 trend = client.compliance_trend("my-app")

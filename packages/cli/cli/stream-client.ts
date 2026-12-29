@@ -3,6 +3,9 @@
  * HTTP client for GET /scan/stream and output formatter.
  */
 
+import { callWithKey } from '../lib/hide-key.js';
+import { noticeOf, PRACTICE_NOTICE } from './practice.js';
+
 export interface StreamEvent {
   type: 'start' | 'claim_verified' | 'complete' | 'error';
   // start
@@ -54,7 +57,7 @@ export async function streamScan(
   const url = `${apiUrl}/scan/stream?text=${encodeURIComponent(text)}&provider=${encodeURIComponent(provider)}`;
   let res: Response;
   try {
-    res = await fetch(url, { headers: { 'x-api-key': apiKey } });
+    res = await callWithKey(url, apiKey);
   } catch (err) {
     return { events: [], error: err instanceof Error ? err.message : String(err) };
   }
@@ -100,6 +103,8 @@ export function formatStreamResult(result: StreamResult): string {
   const lines: string[] = [];
   const provider = result.provider ?? 'unknown';
   const claimCount = result.claimCount ?? 0;
+  const notice = noticeOf(result) ?? (provider === 'mock' ? PRACTICE_NOTICE : undefined);
+  if (notice !== undefined) lines.push(notice, '');
 
   lines.push(`Scanning via ${provider} provider…`);
   lines.push('');

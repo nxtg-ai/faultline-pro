@@ -61,9 +61,8 @@ describe('printConversionNudge()', () => {
     expect(NUDGE_URL).toContain('?src=cli-nudge');
   });
 
-  // PN8: copy is the swap-ready constant
-  it('PN8: NUDGE_COPY is a non-empty string (swap-ready placeholder)', () => {
-    expect(typeof NUDGE_COPY).toBe('string');
-    expect(NUDGE_COPY.length).toBeGreaterThan(0);
+  // PN8: the sentence is locked: a change of one word is a decision, not an edit
+  it('PN8: NUDGE_COPY is the agreed sentence, word for word', () => {
+    expect(NUDGE_COPY).toBe('Closing a deal? Your buyer will ask how this AI is governed. Generate a report to answer their questionnaire:');
   });
 });

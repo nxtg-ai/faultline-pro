@@ -81,8 +81,7 @@ function buildPdf(result: ScanResult, projectName: string, scanDate: string): Pr
 
     doc.moveDown(4);
     doc.font('Helvetica-Bold').fontSize(26).fillColor(DARK)
-      .text('AI Trust & Safety', { align: 'center' })
-      .text('Compliance Report', { align: 'center' });
+      .text('Scan Report', { align: 'center' });
 
     doc.moveDown(0.5);
     doc.font('Helvetica').fontSize(12).fillColor(GRAY)
@@ -237,7 +236,7 @@ export async function reportRoutes(fastify: FastifyInstance): Promise<void> {
     {
       config: { access: 'key' },
       preHandler: [requireApiKey, enforceMonthlyCap, enforceProviderSpendCap, reserveClaims(engineVerifyCap())],
-      schema: { tags: ['Reports'], summary: 'Generate PDF compliance report from scan result', body: BODY_SCHEMA },
+      schema: { tags: ['Reports'], summary: 'PDF of a scan: claims, verdicts and sources', body: BODY_SCHEMA },
     },
     async (request, reply) => {
       const { text, provider, projectName } = request.body;

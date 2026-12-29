@@ -364,6 +364,91 @@ describe('a scan asks for the context of every claim, from the whole text', () =
     expect(out.map((c) => c.context)).toEqual(['A', 'B', 'C', 'D'].map((r) => ({ subject: 'The Lakeside water board', scope: `Region ${r}` })));
   });
 
+  describe('a scan that checks only some claims', () => {
+    const many = Array.from({ length: CONTEXT_CALL_CLAIMS * 5 }, (_, i) => `Output rose ${i + 1}% against the year before in region ${i + 1}.`);
+    const claimsOf = (list: string[]): Claim[] => list.map((t, i) => ({ id: `c${i + 1}`, text: t, type: 'fact' as const, importance: 2 }));
+    const askedFor = async (list: string[], checked?: ReadonlySet<number>) => {
+      const calls: Array<{ text: string; ids: string[] }> = [];
+      const out = await addClaimContext(list.join(' '), claimsOf(list), { extractContext: async (t: string, cs: ReadonlyArray<{ id: string }>) => { calls.push({ text: t, ids: cs.map((c) => c.id) }); return cs.map((c) => ({ id: c.id, subject: 'Output' })); } }, checked);
+      return { calls, out };
+    };
+
+    it('one call is enough: the same call with every claim, whatever is checked', async () => {
+      const few = many.slice(0, CONTEXT_CALL_CLAIMS);
+      expect((await askedFor(few, new Set([3]))).calls).toEqual((await askedFor(few)).calls);
+      expect((await askedFor(few, new Set([3]))).calls).toHaveLength(1);
+    });
+
+    it('several calls would be needed: only the checked claims and those of the three sentences before each', async () => {
+      const { calls, out } = await askedFor(many, new Set([1, 100]));
+      expect(calls.map((c) => c.ids)).toEqual([['c1', 'c2', 'c98', 'c99', 'c100', 'c101']]);
+      expect(calls[0]!.text).toBe(many.join(' '));
+      expect(out[100]!.context).toEqual({ subject: 'Output' });
+      expect(out[150]!.context).toBeUndefined();
+      expect(out.map((c) => c.text)).toEqual(many);
+    });
+
+    it('nothing said about the checked ones, or a full check: every claim is asked about', async () => {
+      expect((await askedFor(many)).calls.flatMap((c) => c.ids)).toHaveLength(many.length);
+    });
+
+    it('a checked claim that matches no sentence is asked about in its own part of a long text', async () => {
+      const section = (name: string, n: number): string => `${name} annual report.\n\n${Array.from({ length: 90 }, (_, i) => `${name} shipped ${n + i} crates of dried fruit from the northern quay to the inland depot during that week of the season.`).join(' ')}`;
+      const text = `${['Northwind Mills', 'Eastwind Mills', 'Southwind Mills', 'Westwind Mills'].map((n, k) => section(n, 1000 * (k + 1))).join('\n\n')} The number of people hurt at work dropped to 7777.`;
+      expect(text.length).toBeGreaterThan(CONTEXT_TEXT_CHARS);
+      const stated = text.split(/(?<=\.)\s+/).filter((t) => t.includes('shipped'));
+      const claims = claimsOf([...stated, 'There were 7777 workplace injuries.']);
+      const calls: Array<{ text: string; ids: string[] }> = [];
+      await addClaimContext(text, claims, { extractContext: async (t: string, cs: ReadonlyArray<{ id: string }>) => { calls.push({ text: t, ids: cs.map((c) => c.id) }); return []; } }, new Set([0, claims.length - 1]));
+      const own = calls.find((c) => c.ids.includes(`c${claims.length}`))!;
+      expect(own.text).toContain('dropped to 7777');
+      expect(own.text).toContain('Westwind Mills');
+    });
+
+    it('a claim far under its heading in a very long text still sees the heading, as it does when all are asked about', async () => {
+      const filler = (name: string, n: number): string[] => Array.from({ length: n }, (_, i) => `${name} moved ${i + 100} crates of dried fruit from the northern quay to the inland depot in week ${i} of the season.`);
+      const early = filler('Eastwind Mills', 120);
+      const under = filler('It', 190);
+      const text = `${early.join(' ')}\n\n## Lakeside Water Board, annual report 2023\n\n${under.join(' ')}`;
+      const long = `${text} ${filler('The harbour', 120).join(' ')}`;
+      expect(long.length).toBeGreaterThan(CONTEXT_TEXT_CHARS);
+      const claims = claimsOf([...early, ...under, ...filler('The harbour', 120)]);
+      // The whole list asks in groups of 40: this claim is near the end of one that begins 12,500 characters under the heading.
+      const target = early.length + 158;
+      expect(long.indexOf(under[158]!) - long.indexOf('## Lakeside')).toBeGreaterThan(15_000);
+      const shown = async (checked?: ReadonlySet<number>): Promise<string[]> => {
+        const texts: string[] = [];
+        await addClaimContext(long, claims, { extractContext: async (t: string, cs: ReadonlyArray<{ id: string }>) => { if (cs.some((c) => c.id === `c${target + 1}`)) texts.push(t); return cs.map((c) => ({ id: c.id, subject: 'x' })); } }, checked);
+        return texts;
+      };
+      const [all, few] = [await shown(), await shown(new Set([target]))];
+      expect(all[0]).toContain('Lakeside Water Board');
+      expect(few[0]).toContain('Lakeside Water Board');
+    });
+
+    it('scan(): eight checked of two hundred take one call; a full check and its estimate ask about all', async () => {
+      const calls: number[] = [];
+      registerProvider('long-text-fixture', () => ({
+        name: 'Long text fixture', modelId: 'fixture-v1',
+        extractClaims: async () => claimsOf(many).map((c, i) => ({ ...c, importance: i % 25 === 24 ? 3 : 2 })),
+        extractContext: async (_t: string, cs: ReadonlyArray<{ id: string }>) => { calls.push(cs.length); return cs.map((c) => ({ id: c.id, subject: 'Output' })); },
+        verifyClaim: async (c: Claim) => ({ claimId: c.id, status: 'supported', explanation: 'ok', sources: [] }),
+        generateCritiqueAndPrompt: async () => ({ critique: '', improvedPrompt: '' }),
+      }) as never);
+      const saved = process.env.GEMINI_API_KEY; process.env.GEMINI_API_KEY = 'fixture-unused';
+      try {
+        const r = await scan(many.join(' '), 'long-text-fixture');
+        expect(calls).toEqual([32]);
+        const checkedIds = Object.keys(r.verifications);
+        expect(checkedIds).toHaveLength(8);
+        expect(r.claims.filter((c) => checkedIds.includes(c.id)).every((c) => c.context?.subject === 'Output')).toBe(true);
+        calls.length = 0;
+        await extractForFullScan(many.join(' '), 'long-text-fixture');
+        expect(calls.reduce((a, b) => a + b, 0)).toBe(200);
+      } finally { if (saved === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = saved; }
+    });
+  });
+
   it('CONTEXT_CALL_CLAIMS claims at most in one call, at most CONTEXT_CALL_CONCURRENCY calls at once', async () => {
     const sentences = Array.from({ length: CONTEXT_CALL_CLAIMS * 5 + 1 }, (_, i) => `Output rose ${i + 1}% against the year before in region ${i + 1}.`);
     const claims: Claim[] = sentences.map((p, i) => ({ id: `c${i + 1}`, text: p, type: 'fact', importance: 3 }));

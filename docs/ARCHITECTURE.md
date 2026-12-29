@@ -67,36 +67,17 @@ Each verified claim is mapped to an EU AI Act risk category:
 | **Limited** | Contradicted or mixed claims (transparency obligation for AI-generated content) | Article 50 |
 | **Minimal** | Supported or unverified generic claims | Recital 32 |
 
-Pattern matching uses domain-specific regexes against claim text. Contradicted high-importance claims in high-risk domains receive elevated confidence scores.
+Pattern matching uses domain-specific regexes against claim text. Each mapping carries `confidenceScore`, a fixed value of the legal category and the verdict; it measures nothing and goes in the version after 0.13.1.
 
-### 5. Compliance Report
+### 5. EU AI Act word check
 
-`buildEuComplianceReport()` in `packages/cli/cli/compliance-report.ts` aggregates scan output into a full EU AI Act evidence report (N-157–N-209). The engine covers 12 enforcement-deadline articles:
+`buildEuComplianceReport()` in `packages/cli/cli/compliance-report.ts` sorts what a scan found in one text by article. What a person reads comes from one table, `packages/cli/cli/compliance-words.ts`: `not assessed`, `partial evidence`, `gap` (`evidence found` is not given by any rule yet), with the counts behind it. It assesses no AI system. Details: `docs/eu-ai-act-coverage.md`.
 
-| Article | Evidence Source | Status Logic |
-|---------|----------------|--------------|
-| Art. 5 — Prohibited Practices | `claimMappings` unacceptable tier | `non-compliant` if any; else absent |
-| Art. 6 — High-Risk Classification | `claimMappings` high/unacceptable | `partial` if high-risk domains; else `not-applicable` |
-| Art. 9 — Risk Management | `verifications` contradicted/mixed; PII/bias findings | `non-compliant`/`partial`/`compliant` |
-| Art. 10 — Data Governance | `ruleFindings` bias/PII; `verifications` contradicted | `non-compliant` for bias; `partial` otherwise |
-| Art. 11 — Technical Documentation | `verifications` explanation length + source citations | `compliant` if ≥1 explained claim; else absent |
-| Art. 12 — Record-Keeping | `claims` presence + metadata | `compliant` if claims exist; else absent |
-| Art. 13 — Transparency | `verifications` supported/contradicted/mixed split | `compliant`/`partial`/`gap` |
-| Art. 14 — Human Oversight | `claims` interpretation-type | `partial` if interpretation claims; else `compliant` |
-| Art. 15 — Accuracy & Robustness | Contradiction rate >30%; injection/shell `ruleFindings` | `partial` if signals; else `compliant` |
-| Art. 50 — GPAI Transparency | `claims` opinion-type | `partial` if opinion claims; else `not-applicable` |
-| Art. 52 — Specific AI System Types | Emotion/biometric/synthetic `ruleFindings`; opinion claims | `partial` if any signal; else `not-applicable` |
-| Art. 53 — GPAI Provider Obligations | `scan.provider` (real vs mock) | `partial` if real GPAI; else `not-applicable` |
+**Old machine fields.** `status` (`compliant`, `partial`, `gap`, `non-compliant`, `not-applicable`), `findings`, `remediations`, `strengthScore`, `complianceScore`, `annexIIIChecklist` and `summary` are still in the JSON for one version, and the gate still counts with them, so no exit code changed.
 
-Each article entry carries: `status`, `findings[]`, `remediations[]`, `evidenceCount`, `sourceCount`, `strengthScore` (0–1), `owaspRef`.
+**Output formats** (5): JSON, PDF, Markdown, SARIF 2.1.0, HTML.
 
-**Evidence status states**: `compliant` → `partial` → `gap` → `non-compliant` → `not-applicable` (excluded from score)
-
-**Annex III conformity checklist**: 8-item checklist triggered when `overallRisk` is high/critical or Art. 6 is partial/non-compliant. Covers Arts. 6/9/10/11/12/13/14/15.
-
-**Output formats** (5): JSON, PDF (EU-branded PDFKit), Markdown (GFM for PR comments), SARIF 2.1.0 (GitHub Code Scanning), HTML (standalone).
-
-**CI gate** (`--ci`): exits non-zero on compliance failure. Configurable via `--threshold N` (0–100 score) and `--strict` (all articles must be compliant). `art6ConformityRequired` flag in `CiGateResult` surfaces Annex III obligation explicitly.
+**CI gate** (`--ci`): exits 1 when a stop rule is met and names it.
 
 ## Provider Abstraction
 
@@ -187,7 +168,7 @@ The `cli/` directory adds a full command-line interface on top of the core pipel
 |---------|-------------|
 | `faultline scan --input <file>` | Run full pipeline; output JSON/Markdown/HTML/SARIF |
 | `faultline scan --dir <path>` | Batch scan all files in a directory |
-| `faultline weakest --input <file>` | Identify the most fragile claim by fragility score |
+| `faultline weakest --input <file>` | Show the claims in order, the weakest first, with their verdicts |
 | `faultline graph --input <file> --format mermaid\|dot` | Export claim graph grouped by EU risk tier |
 | `faultline watch --dir <path>` | Re-scan on file save with 500ms debounce |
 | `faultline history` | List past scans from `.faultline/history/` |
@@ -209,7 +190,7 @@ The `cli/` directory adds a full command-line interface on top of the core pipel
 
 `analysis/` contains pure-computation modules with no I/O:
 
-- **`weakest-link.ts`**: Per-claim fragility = `(verdictScore × 0.6 + uncertaintyScore × 0.4) × (importance/5)`. Classifies argument strength as resilient/stable/fragile/critical.
+- **`weakest-link.ts`**: Per-claim fragility = `(verdictScore × 0.6 + uncertaintyScore × 0.4) × (importance/5)`. `uncertaintyScore` comes from the fixed `confidenceScore`, so the figure is used for the order only and is not printed.
 - **`claim-graph.ts`**: Maps claims to nodes grouped by EU risk tier; renders Mermaid `graph TD` and Graphviz DOT output.
 
 ## Scan History

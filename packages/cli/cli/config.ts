@@ -1,6 +1,7 @@
 import { readFileSync, existsSync, writeFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import type { OutputFormat } from './report.js';
+import { nearest } from './options.js';
 
 export interface LocalScanTemplate {
   provider?: string;
@@ -28,8 +29,6 @@ const CONFIG_FILENAME = '.faultlinerc.json';
 
 const SAMPLE_CONFIG: FaultlineConfig & { $schema?: string; $comment?: string } = {
   $comment: 'Faultline configuration — CLI flags override these values. See: faultline --help',
-  provider: 'mock',
-  'min-confidence': 0.5,
   'output-format': 'json',
   rules: ['pii', 'bias', 'toxicity'],
   templates: {
@@ -51,12 +50,73 @@ export function loadConfig(startDir?: string): FaultlineConfig {
   if (!configPath) return {};
 
   try {
-    const raw = readFileSync(configPath, 'utf-8');
-    const parsed = JSON.parse(raw);
-    return validateConfig(parsed);
+    return validateConfig(readJson(configPath) as Record<string, unknown>);
   } catch {
     return {};
   }
+}
+
+const isText = (v: unknown): boolean => typeof v === 'string';
+const isTextList = (v: unknown): boolean => Array.isArray(v) && v.every(isText);
+const isShare = (v: unknown): boolean => typeof v === 'number' && v >= 0 && v <= 1;
+
+/** A JSON file. Windows editors put a mark in front that JSON.parse refuses. */
+export const readJson = (path: string): unknown => JSON.parse(readFileSync(path, 'utf-8').replace(/^\uFEFF/, ''));
+
+/** What each entry of the settings file has to be. */
+const TEMPLATE_ENTRIES: Record<string, [(v: unknown) => boolean, string]> = {
+  provider: [isText, 'text'],
+  rules: [isTextList, 'a list such as ["pii", "bias"]'],
+  'fail-on': [(v) => isText(v) && v !== '', 'text such as "high"'],
+  'min-confidence': [isShare, 'a number from 0 to 1'],
+  description: [isText, 'text'],
+};
+const ENTRIES: Record<string, [(v: unknown) => boolean, string]> = {
+  provider: TEMPLATE_ENTRIES.provider!,
+  rules: TEMPLATE_ENTRIES.rules!,
+  'min-confidence': TEMPLATE_ENTRIES['min-confidence']!,
+  'output-format': [(v) => ['json', 'markdown', 'html', 'sarif'].includes(v as string), 'json, markdown, html or sarif'],
+  plugins: [isTextList, 'a list of package names'],
+  templates: [(v) => typeof v === 'object' && v !== null && !Array.isArray(v), 'an object'],
+};
+
+/** What is wrong with the entries of one object. `stop`: probably mistyped, or not readable. `note`: unknown and unused. */
+export function entryProblem(raw: unknown, known: Record<string, [(v: unknown) => boolean, string]>, where: string): { stop?: string; note?: string } {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return { stop: `${where} is no JSON object.` };
+  const unused: string[] = [];
+  for (const [name, value] of Object.entries(raw)) {
+    if (name.startsWith('$')) continue;
+    if (Object.hasOwn(known, name)) {
+      const [fits, form] = known[name]!;
+      if (!fits(value)) return { stop: `"${name}" in ${where} has to be ${form}.` };
+      continue;
+    }
+    // A short word is near to many others: "files" is no mistyped "rules".
+    const meant = nearest(name, Object.keys(known), name.length > 5 ? 2 : 1);
+    if (meant !== undefined) return { stop: `${where} has no entry "${name}". Did you mean "${meant}"?` };
+    unused.push(`"${name}"`);
+  }
+  return unused.length > 0 ? { note: `${where}: ${unused.join(', ')} is not used by faultline.` } : {};
+}
+
+/**
+ * What is wrong with the settings file. A mistyped `fail-on` in it used to be dropped without a word,
+ * and the gate always passed; a file that is no JSON was not read at all.
+ */
+export function settingsProblem(template?: string, startDir?: string): { stop?: string; note?: string } {
+  const path = findConfigFile(startDir || process.cwd());
+  if (!path) return {};
+  let raw: unknown;
+  try {
+    raw = readJson(path);
+  } catch (err) {
+    return { stop: `the settings file ${path} cannot be read: ${(err as Error).message}.` };
+  }
+  const top = entryProblem(raw, ENTRIES, path);
+  const templates = (raw as { templates?: Record<string, unknown> } | null)?.templates;
+  if (top.stop !== undefined || template === undefined || !templates || !Object.hasOwn(templates, template)) return top;
+  const chosen = entryProblem(templates[template], TEMPLATE_ENTRIES, `the template "${template}" in ${path}`);
+  return chosen.stop !== undefined || top.note === undefined ? chosen : { note: [top.note, chosen.note].filter(Boolean).join('\n') };
 }
 
 /**
@@ -204,7 +264,7 @@ export function addPluginToConfig(projectDir: string, packageName: string): stri
   let config: FaultlineConfig = {};
   if (existsSync(configPath)) {
     try {
-      config = validateConfig(JSON.parse(readFileSync(configPath, 'utf-8')));
+      config = validateConfig(readJson(configPath) as Record<string, unknown>);
     } catch { /* start fresh */ }
   }
 
@@ -226,7 +286,7 @@ export function removePluginFromConfig(projectDir: string, packageName: string):
   if (!configPath) return null;
 
   try {
-    const config = validateConfig(JSON.parse(readFileSync(configPath, 'utf-8')));
+    const config = validateConfig(readJson(configPath) as Record<string, unknown>);
     config.plugins = (config.plugins ?? []).filter((p) => p !== packageName);
     writeFileSync(configPath, JSON.stringify(config, null, 2) + '\n', 'utf-8');
     return configPath;

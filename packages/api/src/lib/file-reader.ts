@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { extractTextFromBuffer } from '@nxtg/faultline/cli/extract.js';
 import { ExtractionError } from '@nxtg/faultline/providers/extraction-error.js';
-import { DamagedFileError, FileTooLargeError } from './extraction-failure.js';
+import { FileTooLargeError, UnusableFileError } from './extraction-failure.js';
 import { startReaderProcess } from './reader-process.js';
 
 /**
@@ -14,7 +14,7 @@ const LIMITS = { ms: 60_000, rssMb: 500, waitMs: 60_000 };
 const WATCH_MS = 5;
 const PAGE_BYTES = 4096;
 
-type Answer = { ready: true } | { text: string } | { failed: string } | { damaged: true } | { broken: true };
+type Answer = { ready: true } | { text: string } | { failed: string } | { damaged: true } | { noText: string } | { broken: 'reader_start' | 'reader_crash' };
 
 let apart = false;
 /** Read files in processes of their own from now on. Without it they are read here (tests). */
@@ -44,10 +44,11 @@ function readApart(file: Buffer, mimetype: string, limits: typeof LIMITS): Promi
       if ('ready' in answer) child.send({ file, mimetype });
       else if ('text' in answer) resolve(answer.text);
       else if ('failed' in answer) reject(new Error(answer.failed));
-      else if ('damaged' in answer) reject(new DamagedFileError());
+      else if ('damaged' in answer) reject(UnusableFileError.damaged(mimetype.startsWith('image/')));
+      else if ('noText' in answer) reject(new UnusableFileError(answer.noText));
       else {
-        // Without the reason: it can quote the file.
-        console.error('[file-reader] a file was not read: the reader failed. Pictures need eng.traineddata');
+        // One of two fixed words, never the reason itself: it can quote the file. reader_start: eng.traineddata could not be loaded.
+        console.error(answer.broken === 'reader_start' ? '[file-reader] a file was not read: reader_start' : '[file-reader] a file was not read: reader_crash');
         reject(new Error('The file could not be read just now. Try again later. Nothing was checked and nothing was charged.'));
       }
     });

@@ -10,11 +10,13 @@ Forensic verification of AI-generated claims. Extract atomic facts, verify again
 
 > **Release stage: alpha.** Usable today, with sharp edges. Verdict accuracy was measured on the hosted engine, not pre-registered: on 2026-11-06, 0.755 balanced accuracy [0.678, 0.829] on 193 labelled Factcheck-Bench claims (commit `ba11345`, judge model `gemini-2.5-flash`); four runs on that sample read 0.755 to 0.802. The production judge model changed on 2026-11-14 to `gemini-3.1-pro-preview`, and the hosted engine has not been re-measured since. On the same 193 claims, a pre-registered comparison that day, on a local API and not the hosted engine, measured `gemini-3.1-pro-preview` at 0.782 [0.709, 0.851]; it was not shown better than `gemini-2.5-flash` (paired difference +0.031 [-0.011, +0.076]), and a second pre-registered run that day on the same model is invalid under its pre-registration. The 0.755 figure is for the hosted path (Parallel search, Gemini judge), not for a local run on your own provider key. Anything may change before 1.0.
 
-Version in this repo: 0.13.0. The `faultline-mcp` bin first shipped in 0.12.0; 0.12.1 makes it refuse to answer without a key; 0.12.2 makes `scan --input` and `scan --file` run on the hosted API when `FAULTLINE_API_KEY` is set; 0.12.3 adds `faultline audit-report`, a client audit record of a saved scan; 0.12.4 makes your own Gemini key work again; 0.12.5 searches the web for each claim with it; 0.12.6 makes that search report what each page says; 0.13.0 reads each sentence with the text around it and uses the status words of the API. Check what npm serves with `npm view @nxtg/faultline version`.
+Version in this repo: 0.13.1. The `faultline-mcp` bin first shipped in 0.12.0; 0.12.1 makes it refuse to answer without a key; 0.12.2 makes `scan --input` and `scan --file` run on the hosted API when `FAULTLINE_API_KEY` is set; 0.12.3 adds `faultline audit-report`, a client audit record of a saved scan; 0.12.4 makes your own Gemini key work again; 0.12.5 searches the web for each claim with it; 0.12.6 makes that search report what each page says; 0.13.0 reads each sentence with the text around it and uses the status words of the API; 0.13.1 stops at an option it does not know and says when a result is made up. Check what npm serves with `npm view @nxtg/faultline version`.
 
 ---
 
 ## Quick Start
+
+A check of your own text needs a key: a Google Gemini key with billing turned on (you pay Google, about 0.22 USD for a text with 8 claims), or a Faultline API key.
 
 ```bash
 npm install -g @nxtg/faultline
@@ -22,12 +24,18 @@ export GEMINI_API_KEY=your-key
 faultline scan --input report.txt
 ```
 
+No key yet? `npx @nxtg/faultline demo` prints a prepared example. Nothing is checked in it; its sources are real.
+
 Two things to know with your own Gemini key:
 
 - **Turn on billing for the key.** Without billing no claim is checked: Google refuses every request with web search (2026-12-24, 61 of 61). The scan still lists the claims and says why each was not checked.
 - **What a check costs your key:** each claim takes one search request, a second one when the first finds no page, and one judge request. A text with 8 claims costs about 0.22 USD at Google's list prices (0.028 USD a claim in a run of 183 checks, 2026-12-24, `gemini-3.5-flash-lite`), nearly all of it web searches past the 5,000 free ones a month. Since 0.13.0 one more short request asks for the context of the claims, less than one cent for a text of that size. A claim no search finds a source for reads `unverified`.
 
 With no provider key and no `FAULTLINE_API_KEY`, `scan` and `guard` say that nothing was checked and exit. They do not invent a verdict. `--provider mock` is the explicit, labelled-synthetic option for CI wiring.
+
+Options are written `--name value` or `--name=value`. An option the command does not know stops it with exit code 2, so a mistyped `--fail-on` cannot switch a gate off. `faultline <command> --help` shows the options of one command. Messages go to the error stream, results to the output or into `--output <file>`.
+
+**Go back to an earlier version:** `npm install -g @nxtg/faultline@0.13.0`. Saved scans open in both. 0.12.6 and older do not know the words `contradicted` and `unverified` for `guard --fail-on`; `refuted` and `unsupported` work in every version.
 
 Check piped agent output and gate on the verdict:
 
@@ -96,10 +104,9 @@ Faultline decomposes AI-generated text into atomic claims, then runs a four-phas
 - `scan` — scan a file, text, PDF, or image
 - `guard`: verify piped text, gate on the verdict
 - `audit-report` — AI output audit from a scan file (markdown, HTML or PDF), plus a reviewer CSV and an importer for agreement and error rate. See `docs/audit-report.md`
-- `report` — generate PDF compliance report
+- `report` — a report of a saved scan (plain text, or `--output-format markdown`, `html`, `json` or `sarif`)
 - `watch` — continuous monitoring
 - `critique` — generate improved prompts
-- `--lang` — output in English, Spanish, or French
 - `--template` — reusable scan configurations
 - `--output-format` — sarif, json, markdown, html
 
@@ -142,13 +149,20 @@ Switch providers with `--provider <name>`. No code changes required.
 
 ---
 
-## EU AI Act Compliance
+## EU AI Act word check
 
-Faultline classifies AI outputs by EU AI Act risk tier. High-risk outputs (Article 6 / Annex III) receive article-level findings with recommended mitigations. `POST /scan/eu-report` generates a PDF with sections for Articles 6, 9, 13, 14, and 15.
+`faultline compliance-report` and `POST /scan/eu-report` sort what a scan found in one text by the articles of the EU AI Act: words of a prohibited practice, words of a high-risk area, contradicted claims, opinions, signs of personal data or bias.
 
-**What they do not show.** These reports show what the scan found in one text, sorted by article. They are not an assessment of your AI system. An article the text says nothing about can still read COMPLIANT or PASS, and it counts in the score; read that as "nothing found in this text".
+**They do not assess an AI system.** Each article gets one of these words:
 
-The EU AI Act's high-risk AI system requirements take effect when the regulation enters force. Faultline maps each verified claim to the applicable risk tier and surfaces the triggered articles with evidence.
+| Word | Meaning |
+|---|---|
+| not assessed | The text shows nothing about it, or a text cannot show it. Articles 9 to 14 and 53 always read this: a text cannot show whether you keep logs or have a person in charge. At 9, 10 and 14 what the scan found, such as personal data, stands beside it |
+| partial evidence | Something in the text touches the article |
+| gap | The text goes against it: words of a prohibited practice, or many contradicted claims |
+| evidence found | Kept for later. No rule gives it today, because no rule finds proof that a duty is met |
+
+**For scripts.** The JSON and SARIF forms carry the new word as `reading` and what was found as `hints`. The old fields `status`, `findings`, `remediations`, `strengthScore`, `complianceScore`, `annexIIIChecklist` and `summary` will be removed in 0.14.0, and so will `--threshold`, which compares the old score. Exit codes are the same as before; `--ci --strict` always exits 1 with a real provider (an old rule counts the provider itself). `status` still reads `compliant` when a text holds nothing about an article: read `reading`.
 
 ---
 
@@ -171,7 +185,7 @@ See [`examples/ci-integration.yml`](https://github.com/nxtg-ai/faultline-pro/blo
 
 ## MCP Server (`verify_claims`)
 
-This package also ships the `faultline-mcp` bin: an MCP stdio server with one tool, `verify_claims`, for Claude Code, Cursor and any MCP client. It is the server from `packages/mcp`, with the same tool contract as the hosted MCP endpoint at `POST https://faultline-api.fly.dev/mcp` (Streamable HTTP, `x-api-key` header). On a hosted scan the result also carries `billing`. The bin ships from `@nxtg/faultline@0.12.0`; the current release is `@nxtg/faultline@0.13.0`, and 0.12.1 and later refuse a call made without a key. 0.11.1 and earlier do not have the bin.
+This package also ships the `faultline-mcp` bin: an MCP stdio server with one tool, `verify_claims`, for Claude Code, Cursor and any MCP client. It is the server from `packages/mcp`, with the same tool contract as the hosted MCP endpoint at `POST https://faultline-api.fly.dev/mcp` (Streamable HTTP, `x-api-key` header). On a hosted scan the result also carries `billing`. The bin ships from `@nxtg/faultline@0.12.0`; the current release is `@nxtg/faultline@0.13.1`, and 0.12.1 and later refuse a call made without a key. 0.11.1 and earlier do not have the bin.
 
 **Run it with a key.** One command, nothing to install first. The MCP client starts the server over stdio and passes the key in its environment:
 
@@ -234,11 +248,8 @@ faultline critique --input doc.txt --provider gemini
 # Compare two texts
 faultline compare --before old.txt --after new.txt --provider mock
 
-# Multi-language output
-faultline scan --input doc.txt --provider gemini --lang es
-
-# Reusable scan templates
-faultline scan --input doc.txt --template strict-compliance
+# A named template from .faultlinerc.json (`faultline init` writes this one)
+faultline scan --input doc.txt --template compliance-check
 
 # Product stats
 faultline stats --no-save
@@ -249,8 +260,10 @@ faultline stats --costs --api-url http://localhost:3010 --api-key <key>
 
 ## API Quick Start
 
+The API server is not part of this package. Use the hosted API with a key, or start the server from a clone of the [repository](https://github.com/nxtg-ai/faultline-pro):
+
 ```bash
-# Start the API server
+# In the repository, after npm install
 npx tsx packages/api/src/index.ts
 
 # Scan

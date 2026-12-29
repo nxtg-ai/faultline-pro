@@ -2,6 +2,8 @@ import type { ComplianceReport } from '../compliance/report_generator.js';
 import type { ScanResult } from './scan.js';
 import type { RetrievalStatus, VerificationResult } from '../types.js';
 import { auditTrail } from './audit-trail.js';
+import { DEMO_PROVIDER } from './demo.js';
+import { CLI_VERSION } from './version.js';
 
 export type OutputFormat = 'json' | 'markdown' | 'html' | 'sarif';
 
@@ -45,6 +47,45 @@ function independentShortfall(result: VerificationResult): RetrievalStatus | nul
   return status && status !== 'hits' ? status : null;
 }
 
+/** The demo: nobody has its text at hand, so the report shows it. */
+const isPrepared = (data: ScanResult): boolean => data.provider === DEMO_PROVIDER;
+
+const oneLine = (s: string): string => s.replace(/\s+/g, ' ').trim();
+
+/** The words of each checked claim, by its ID. A result from an old file may not carry them. */
+function claimTexts(data: ScanResult): Map<string, string> {
+  return new Map((data.claims ?? []).map((c) => [c.id, oneLine(c.text ?? '')]));
+}
+
+/** What was listed and not checked because it is not a fact claim: an opinion or an interpretation. */
+function notCheckable(data: ScanResult): Array<{ id: string; type: string; text: string }> {
+  return (data.claims ?? [])
+    .filter((c) => c.type && c.type !== 'fact' && !data.verifications[c.id])
+    .map((c) => ({ id: c.id, type: c.type, text: oneLine(c.text ?? '') }));
+}
+
+/** The pages of a verdict that a reader can open. Anything that is no web address is left out. */
+function webSources(result: VerificationResult): Array<{ title: string; uri: string }> {
+  return (result.sources ?? []).flatMap((s) => {
+    try {
+      const url = new URL(s.uri);
+      if (url.protocol !== 'https:' && url.protocol !== 'http:') return [];
+      return [{ title: oneLine(s.title || '') || url.hostname, uri: url.href }];
+    } catch {
+      return [];
+    }
+  });
+}
+
+/** A Markdown link whose title and address cannot end it early. */
+function mdLink(s: { title: string; uri: string }): string {
+  const title = s.title.replace(/[\\[\]]/g, '\\$&').replace(/</g, '&lt;');
+  return `[${title}](${s.uri.replace(/\(/g, '%28').replace(/\)/g, '%29')})`;
+}
+
+/** Legal sorting is printed only when a claim was sorted; a table of zeros says nothing. */
+const hasLegalSorting = (data: ScanResult): boolean => data.complianceReport.euRiskSummary.totalClaims > 0;
+
 /**
  * Render a human-readable plaintext summary from a scan result JSON.
  */
@@ -52,58 +93,47 @@ export function renderReport(data: ScanResult): string {
   const lines: string[] = [];
   const report = data.complianceReport;
 
-  lines.push('=== FAULTLINE COMPLIANCE REPORT ===');
+  if (data.notice) lines.push(data.notice, '');
+  lines.push('=== FAULTLINE REPORT ===');
   lines.push('');
+  if (isPrepared(data)) lines.push(`Text:         ${oneLine(data.input)}`);
   lines.push(`Provider:     ${data.provider}`);
   lines.push(`Overall Risk: ${data.overallRisk.toUpperCase()}`);
-  lines.push(`EU Risk Tier: ${report.euRiskSummary.highestTier.toUpperCase()}`);
-  lines.push(`Generated:    ${report.generatedAt}`);
+  if (hasLegalSorting(data)) lines.push(`EU Risk Tier: ${report.euRiskSummary.highestTier.toUpperCase()}`);
+  lines.push(isPrepared(data) ? `Written:      ${report.generatedAt.slice(0, 10)}` : `Generated:    ${report.generatedAt}`);
   const partialText = partialEvidenceLine(data);
   if (partialText) lines.push(partialText);
   lines.push('');
 
   // Risk summary
-  lines.push('--- EU AI Act Risk Summary ---');
-  lines.push(`  Unacceptable: ${report.euRiskSummary.unacceptable}`);
-  lines.push(`  High:         ${report.euRiskSummary.high}`);
-  lines.push(`  Limited:      ${report.euRiskSummary.limited}`);
-  lines.push(`  Minimal:      ${report.euRiskSummary.minimal}`);
-  lines.push(`  Total Claims: ${report.euRiskSummary.totalClaims}`);
-  lines.push('');
-
-  // Confidence distribution
-  if (report.confidenceDistribution) {
-    const cd = report.confidenceDistribution;
-    lines.push('--- Confidence Distribution ---');
-    lines.push(`  High (>=0.8):   ${cd.high}`);
-    lines.push(`  Medium (0.5-0.8): ${cd.medium}`);
-    lines.push(`  Low (<0.5):     ${cd.low}`);
+  if (hasLegalSorting(data)) {
+    lines.push('--- EU AI Act Risk Summary ---');
+    lines.push(`  Unacceptable: ${report.euRiskSummary.unacceptable}`);
+    lines.push(`  High:         ${report.euRiskSummary.high}`);
+    lines.push(`  Limited:      ${report.euRiskSummary.limited}`);
+    lines.push(`  Minimal:      ${report.euRiskSummary.minimal}`);
+    lines.push(`  Total Claims: ${report.euRiskSummary.totalClaims}`);
     lines.push('');
   }
 
-  // Claim verifications with confidence scores
+  // Claim verifications
   if (Object.keys(data.verifications).length > 0) {
-    // Build a lookup of confidence scores from claim mappings
-    const scoreMap = new Map<string, number>();
-    if (report.claimMappings) {
-      for (const m of report.claimMappings) {
-        scoreMap.set(m.claimId, m.confidenceScore);
-      }
-    }
-
     lines.push('--- Claim Verifications ---');
+    const texts = claimTexts(data);
     for (const [claimId, result] of Object.entries(data.verifications)) {
       const icon =
         result.status === 'supported' ? '[OK]'
         : result.status === 'contradicted' ? '[!!]'
         : result.status === 'mixed' ? '[??]'
         : '[--]';
-      const score = scoreMap.get(claimId);
-      const scoreSuffix = score !== undefined ? ` (confidence: ${score.toFixed(2)})` : '';
       const shortfall = independentShortfall(result);
       const independentSuffix = shortfall ? ` [independent search: ${shortfall}]` : '';
-      lines.push(`  ${icon} ${claimId}: ${result.status} — ${result.explanation}${scoreSuffix}${independentSuffix}`);
+      lines.push(`  ${icon} ${claimId}: ${result.status} — ${result.explanation}${independentSuffix}`);
+      const text = texts.get(claimId);
+      if (text) lines.push(`       Claim:  ${text}`);
+      for (const s of webSources(result)) lines.push(`       Source: ${s.title}, ${s.uri}`);
     }
+    for (const c of notCheckable(data)) lines.push(`  [  ] ${c.id}: not checked (${c.type})`, `       Claim:  ${c.text}`);
     lines.push('');
   }
 
@@ -174,14 +204,16 @@ function renderMarkdownReport(data: ScanResult): string {
   const report = data.complianceReport;
   const lines: string[] = [];
 
-  lines.push('# Faultline Compliance Report');
+  if (data.notice) lines.push(`> ${data.notice}`, '');
+  lines.push('# Faultline report');
   lines.push('');
+  if (isPrepared(data)) lines.push(`**Text:** ${oneLine(data.input)}`, '');
   lines.push(`| Field | Value |`);
   lines.push(`|-------|-------|`);
   lines.push(`| **Provider** | ${data.provider} |`);
   lines.push(`| **Overall Risk** | ${riskBadge(data.overallRisk)} |`);
-  lines.push(`| **EU Risk Tier** | ${riskBadge(report.euRiskSummary.highestTier)} |`);
-  lines.push(`| **Generated** | ${report.generatedAt} |`);
+  if (hasLegalSorting(data)) lines.push(`| **EU Risk Tier** | ${riskBadge(report.euRiskSummary.highestTier)} |`);
+  lines.push(isPrepared(data) ? `| **Example written** | ${report.generatedAt.slice(0, 10)} |` : `| **Generated** | ${report.generatedAt} |`);
   lines.push('');
   const partialMd = partialEvidenceLine(data);
   if (partialMd) {
@@ -190,53 +222,37 @@ function renderMarkdownReport(data: ScanResult): string {
   }
 
   // EU AI Act Risk Summary
-  lines.push('## EU AI Act Risk Summary');
-  lines.push('');
-  lines.push('| Risk Level | Count |');
-  lines.push('|------------|-------|');
-  lines.push(`| ${riskBadge('unacceptable')} | ${report.euRiskSummary.unacceptable} |`);
-  lines.push(`| ${riskBadge('high')} | ${report.euRiskSummary.high} |`);
-  lines.push(`| ${riskBadge('limited')} | ${report.euRiskSummary.limited} |`);
-  lines.push(`| ${riskBadge('minimal')} | ${report.euRiskSummary.minimal} |`);
-  lines.push(`| **Total** | **${report.euRiskSummary.totalClaims}** |`);
-  lines.push('');
-
-  // Confidence distribution
-  if (report.confidenceDistribution) {
-    const cd = report.confidenceDistribution;
-    lines.push('## Confidence Distribution');
+  if (hasLegalSorting(data)) {
+    lines.push('## EU AI Act Risk Summary');
     lines.push('');
-    lines.push('| Band | Count |');
-    lines.push('|------|-------|');
-    lines.push(`| High (≥0.8) | ${cd.high} |`);
-    lines.push(`| Medium (0.5–0.8) | ${cd.medium} |`);
-    lines.push(`| Low (<0.5) | ${cd.low} |`);
+    lines.push('| Risk Level | Count |');
+    lines.push('|------------|-------|');
+    lines.push(`| ${riskBadge('unacceptable')} | ${report.euRiskSummary.unacceptable} |`);
+    lines.push(`| ${riskBadge('high')} | ${report.euRiskSummary.high} |`);
+    lines.push(`| ${riskBadge('limited')} | ${report.euRiskSummary.limited} |`);
+    lines.push(`| ${riskBadge('minimal')} | ${report.euRiskSummary.minimal} |`);
+    lines.push(`| **Total** | **${report.euRiskSummary.totalClaims}** |`);
     lines.push('');
   }
 
   // Claim verifications
   const verificationEntries = Object.entries(data.verifications);
   if (verificationEntries.length > 0) {
-    const scoreMap = new Map<string, number>();
-    if (report.claimMappings) {
-      for (const m of report.claimMappings) {
-        scoreMap.set(m.claimId, m.confidenceScore);
-      }
-    }
-
     lines.push('## Claim Verifications');
     lines.push('');
-    lines.push('| Claim | Status | Confidence | Explanation |');
-    lines.push('|-------|--------|------------|-------------|');
+    const texts = claimTexts(data);
     for (const [claimId, result] of verificationEntries) {
       const icon = statusIcon(result.status);
-      const score = scoreMap.get(claimId);
-      const scoreStr = score !== undefined ? score.toFixed(2) : '—';
       const shortfall = independentShortfall(result);
       const independentNote = shortfall ? ` (independent search: ${shortfall})` : '';
-      lines.push(`| ${claimId} | ${icon} ${result.status} | ${scoreStr} | ${result.explanation}${independentNote} |`);
+      const text = texts.get(claimId);
+      lines.push(`### ${claimId}: ${icon} ${result.status}`, '');
+      if (text) lines.push(`> ${text}`, '');
+      lines.push(`${result.explanation}${independentNote}`, '');
+      const sources = webSources(result);
+      if (sources.length > 0) lines.push(...sources.map((s) => `- ${mdLink(s)}`), '');
     }
-    lines.push('');
+    for (const c of notCheckable(data)) lines.push(`### ${c.id}: not checked (${c.type})`, '', `> ${c.text}`, '');
   }
 
   // Triggered articles
@@ -305,23 +321,16 @@ function escapeHtml(str: string): string {
 function renderHtmlReport(data: ScanResult): string {
   const report = data.complianceReport;
 
-  const scoreMap = new Map<string, number>();
-  if (report.claimMappings) {
-    for (const m of report.claimMappings) {
-      scoreMap.set(m.claimId, m.confidenceScore);
-    }
-  }
-
+  const texts = claimTexts(data);
   const verificationRows = Object.entries(data.verifications).map(([claimId, result]) => {
-    const score = scoreMap.get(claimId);
-    const scoreStr = score !== undefined ? score.toFixed(2) : '—';
+    const text = texts.get(claimId);
+    const links = webSources(result).map((s) => `<li><a href="${escapeHtml(s.uri)}">${escapeHtml(s.title)}</a></li>`).join('');
     return `<tr>
-      <td>${escapeHtml(claimId)}</td>
+      <td>${text ? escapeHtml(text) : escapeHtml(claimId)}</td>
       <td><span class="badge" style="background:${riskColor(result.status === 'supported' ? 'low' : result.status === 'contradicted' ? 'critical' : 'medium')}">${escapeHtml(result.status)}</span></td>
-      <td>${scoreStr}</td>
-      <td>${escapeHtml(result.explanation)}</td>
+      <td>${escapeHtml(result.explanation)}${links ? `<ul>${links}</ul>` : ''}</td>
     </tr>`;
-  }).join('\n');
+  }).concat(notCheckable(data).map((c) => `<tr><td>${escapeHtml(c.text)}</td><td>not checked</td><td>${escapeHtml(c.type)}</td></tr>`)).join('\n');
 
   const articleRows = report.triggeredArticles.map(a =>
     `<tr><td>${escapeHtml(a.article)}</td><td>${escapeHtml(a.reason)}</td><td>${escapeHtml(a.claimIds.join(', '))}</td></tr>`
@@ -333,14 +342,12 @@ function renderHtmlReport(data: ScanResult): string {
     `<tr><td>${escapeHtml(f.ruleId)}</td><td><span class="badge" style="background:${riskColor(f.severity)}">${escapeHtml(f.severity)}</span></td><td>${escapeHtml(f.message)}</td></tr>`
   ).join('\n');
 
-  const cd = report.confidenceDistribution || { high: 0, medium: 0, low: 0 };
-
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Faultline Compliance Report</title>
+<title>Faultline report</title>
 <style>
   * { margin: 0; padding: 0; box-sizing: border-box; }
   body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f8fafc; color: #1e293b; padding: 2rem; max-width: 960px; margin: 0 auto; }
@@ -360,7 +367,7 @@ function renderHtmlReport(data: ScanResult): string {
 </style>
 </head>
 <body>
-<h1>Faultline Compliance Report</h1>
+${data.notice ? `<p><strong>${escapeHtml(data.notice)}</strong></p>\n` : ''}${isPrepared(data) ? `<p>${escapeHtml(data.input)}</p>\n` : ''}<h1>Faultline report</h1>
 
 <div class="summary-grid">
   <div class="summary-card">
@@ -371,17 +378,17 @@ function renderHtmlReport(data: ScanResult): string {
     <div class="label">Overall Risk</div>
     <div class="value"><span class="badge" style="background:${riskColor(data.overallRisk)}">${escapeHtml(data.overallRisk.toUpperCase())}</span></div>
   </div>
-  <div class="summary-card">
+  ${hasLegalSorting(data) ? `<div class="summary-card">
     <div class="label">EU Risk Tier</div>
     <div class="value"><span class="badge" style="background:${riskColor(report.euRiskSummary.highestTier)}">${escapeHtml(report.euRiskSummary.highestTier.toUpperCase())}</span></div>
-  </div>
+  </div>` : ''}
   <div class="summary-card">
-    <div class="label">Generated</div>
-    <div class="value" style="font-size:0.85rem">${escapeHtml(report.generatedAt)}</div>
+    <div class="label">${isPrepared(data) ? 'Example written' : 'Generated'}</div>
+    <div class="value" style="font-size:0.85rem">${escapeHtml(isPrepared(data) ? report.generatedAt.slice(0, 10) : report.generatedAt)}</div>
   </div>
 </div>
 
-<h2>EU AI Act Risk Summary</h2>
+${hasLegalSorting(data) ? `<h2>EU AI Act Risk Summary</h2>
 <table>
   <thead><tr><th>Risk Level</th><th>Count</th></tr></thead>
   <tbody>
@@ -391,21 +398,11 @@ function renderHtmlReport(data: ScanResult): string {
     <tr><td><span class="badge" style="background:${riskColor('minimal')}">Minimal</span></td><td>${report.euRiskSummary.minimal}</td></tr>
     <tr><td><strong>Total</strong></td><td><strong>${report.euRiskSummary.totalClaims}</strong></td></tr>
   </tbody>
-</table>
-
-<h2>Confidence Distribution</h2>
-<table>
-  <thead><tr><th>Band</th><th>Count</th></tr></thead>
-  <tbody>
-    <tr><td>High (&ge;0.8)</td><td>${cd.high}</td></tr>
-    <tr><td>Medium (0.5&ndash;0.8)</td><td>${cd.medium}</td></tr>
-    <tr><td>Low (&lt;0.5)</td><td>${cd.low}</td></tr>
-  </tbody>
-</table>
+</table>` : ''}
 
 ${verificationRows ? `<h2>Claim Verifications</h2>
 <table>
-  <thead><tr><th>Claim</th><th>Status</th><th>Confidence</th><th>Explanation</th></tr></thead>
+  <thead><tr><th>Claim</th><th>Status</th><th>Explanation and sources</th></tr></thead>
   <tbody>${verificationRows}</tbody>
 </table>` : ''}
 
@@ -756,11 +753,12 @@ function renderSarifReport(data: ScanResult, options?: SarifOptions): string {
       tool: {
         driver: {
           name: 'Faultline',
-          version: '0.1.0',
+          version: CLI_VERSION,
           informationUri: 'https://github.com/nxtg-ai/faultline-pro',
           rules: ruleDefinitions,
         },
       },
+      ...(data.notice ? { properties: { notice: data.notice } } : {}),
       originalUriBaseIds: {
         '%SRCROOT%': { uri: '' },
       },
@@ -768,6 +766,7 @@ function renderSarifReport(data: ScanResult, options?: SarifOptions): string {
       invocations: [{
         executionSuccessful: true,
         properties: {
+          ...(data.notice ? { notice: data.notice } : {}),
           provider: data.provider,
           overallRisk: data.overallRisk,
           euHighestTier: report.euRiskSummary.highestTier,

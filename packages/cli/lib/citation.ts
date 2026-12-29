@@ -509,7 +509,8 @@ function isMarkedTitle(title: string, text: string): boolean {
   const body = words.map(escapeRegExp).join('[^\\p{L}\\p{N}]+');
   if (new RegExp(`["“„«‘*_《「『]\\s*${body}[^\\p{L}\\p{N}]*["”“»’*_》」』]`, 'iu').test(text)) return true;
   const named = words.every((w) => !/^\p{Ll}/u.test(w) || w.length <= 4);
-  return named && new RegExp(`\\[[^\\p{L}\\p{N}\\]]*${body}[^\\p{L}\\p{N}]*\\]\\(`, 'iu').test(text);
+  // The gap holds no `[`: every `[` starts a match of its own, so the text is read once.
+  return named && new RegExp(`\\[[^\\p{L}\\p{N}\\[\\]]*${body}[^\\p{L}\\p{N}]*\\]\\(`, 'iu').test(text);
 }
 
 /**

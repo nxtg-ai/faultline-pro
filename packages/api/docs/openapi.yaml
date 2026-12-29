@@ -406,7 +406,7 @@ components:
           format: float
           minimum: 0.0
           maximum: 1.0
-          description: Numeric confidence score (0.0–1.0) for the risk classification.
+          description: A fixed value of the legal category and the verdict. It measures nothing and goes in the version after 0.13.1.
           example: 0.9
 
     EURiskSummary:
@@ -450,15 +450,15 @@ components:
       properties:
         high:
           type: integer
-          description: Claims with confidence score >= 0.8.
+          description: Claims whose fixed value is >= 0.8. Goes with confidenceScore.
           example: 3
         medium:
           type: integer
-          description: Claims with confidence score between 0.5 and 0.8.
+          description: Claims whose fixed value is between 0.5 and 0.8. Goes with confidenceScore.
           example: 2
         low:
           type: integer
-          description: Claims with confidence score < 0.5.
+          description: Claims whose fixed value is < 0.5. Goes with confidenceScore.
           example: 1
 
     TriggeredArticle:
@@ -1855,7 +1855,7 @@ paths:
   /scan/compliance-gate:
     post:
       tags: [Compliance]
-      summary: Scan text and evaluate EU AI Act compliance gate (pass/fail)
+      summary: Scan a text and sort what was found by EU AI Act article (200 no stop rule met, 422 one is met)
       description: Request and response shapes in docs/INTEGRATION.md.
       responses:
         "200":
@@ -2390,7 +2390,7 @@ paths:
   /scan/eu-report:
     post:
       tags: [Compliance]
-      summary: Generate EU AI Act compliance PDF report
+      summary: EU AI Act word check of one text, as PDF
       requestBody:
         required: true
         content:

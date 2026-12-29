@@ -48,6 +48,7 @@
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { measurementRefusal } from './lib/measurement-guard.mjs';
 import { sentenceIndexesOfClaim, targetSentenceIndex } from './lib/sentence-map.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -307,6 +308,8 @@ export async function main(argv = process.argv.slice(2), log = console.log) {
   if (!existsSync(opts.cases)) { log(`error: no cases file ${opts.cases}`); return 2; }
   const missing = missingKeys(opts.provider, opts.grounding);
   if (missing.length > 0) { log(`error: set ${missing.join(' and ')} in the environment`); return 2; }
+  const refusal = opts.provider === 'gemini' ? measurementRefusal({ geminiKey: process.env.GEMINI_API_KEY }) : null;
+  if (refusal) { log(refusal); return 2; }
   let cases;
   try {
     cases = loadCases(opts.cases);

@@ -9,16 +9,20 @@
  */
 
 import { readFileSync, writeFileSync, existsSync, statSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { execSync } from 'node:child_process';
-import { createRequire } from 'node:module';
 import { batchScan } from './scan.js';
 import { scanLocal } from './local-scan.js';
+import { mark, noticeOf, practiceHint, setPracticeHint, withNotice } from './practice.js';
+import { looksLikeText } from './text-file.js';
+import { commandHelp, hasCommand, parseArgs } from './options.js';
+import { CLI_VERSION } from './version.js';
+import { listProviders } from '../providers/registry.js';
 import { renderReport, renderReportAs, type OutputFormat, type SarifOptions } from './report.js';
 import { listRules, getRule } from '../rules/index.js';
-import { loadConfig, mergeFlags, generateSampleConfig, getLocalTemplate, addPluginToConfig, removePluginFromConfig } from './config.js';
+import { loadConfig, mergeFlags, settingsProblem, generateSampleConfig, getLocalTemplate, addPluginToConfig, removePluginFromConfig } from './config.js';
 import { loadPlugin, loadPluginsFromConfig, getLoadedPlugins } from '../plugins/loader.js';
-import { startWatch } from './watch.js';
+import { startWatch, WATCHED_EXTENSIONS } from './watch.js';
 import { getAllTemplates, getTemplatesByCategories, listCategories, validateCategories, type TemplateCategory } from '../templates/index.js';
 import { checkThreshold, countFromScanResult, type SeverityLevel } from './action.js';
 import { aggregate, renderAggregatedReport, type AggregateOutputFormat } from './aggregate.js';
@@ -31,12 +35,13 @@ import { formatCritique } from './critique.js';
 import { createScanSpinner } from './spinner.js';
 import { compareScanResults, renderCompare } from './compare.js';
 import { render as renderExport, applyFilter, type ExportFormat } from './export.js';
+import { hideKeys, hideKeysInOutput } from '../lib/hide-key.js';
 import { setLang } from '../lib/i18n.js';
 import { getDemoResult } from './demo.js';
 import { listKeys, getDormantKeys, getExpiringSoonKeys, rotateKey, getRotationStatus, getKeysPrunePreview, pruneKeys, formatKeyList, formatDormantList, formatExpiringSoonList, formatRotateResult, formatRotationStatus, formatPrunePreview, formatPruneResult } from './keys-client.js';
 import { getStaleScans, getScanUsage, getScansPrunePreview, pruneScans, formatStaleList, formatScanUsage, formatScansPrunePreview, formatScansPruneResult } from './scans-client.js';
 import { streamScan, formatStreamResult } from './stream-client.js';
-import { buildEuComplianceReport, renderComplianceReportJson, renderComplianceReportPdf, renderComplianceReportMarkdown, renderComplianceReportSarif, renderComplianceReportHtml, evaluateComplianceGate, renderCiGateOutput, diffComplianceReports, renderComplianceDiffOutput, loadComplianceConfig } from './compliance-report.js';
+import { buildEuComplianceReport, renderComplianceReportJson, renderComplianceReportPdf, renderComplianceReportMarkdown, renderComplianceReportSarif, renderComplianceReportHtml, evaluateComplianceGate, renderCiGateOutput, diffComplianceReports, renderComplianceDiffOutput, loadComplianceConfig, complianceConfigProblem } from './compliance-report.js';
 import { runAuditReport } from './audit-report.js';
 import { statsCommand } from './stats.js';
 import { sendTelemetry, classifyError } from './telemetry.js';
@@ -57,14 +62,7 @@ import { isExtractionError } from '../providers/extraction-error.js';
  * gate could not catch it either, because it compares manifests and the
  * deployed API, never the binary's own output.
  */
-const VERSION: string = (() => {
-  try {
-    const require = createRequire(import.meta.url);
-    return (require('../package.json') as { version: string }).version;
-  } catch {
-    return '0.0.0-unknown';
-  }
-})();
+const VERSION = CLI_VERSION;
 const PRICING_URL = 'https://faultline.nxtg.ai/pricing';
 
 /** Print once per invocation to stderr. Silenced by FAULTLINE_NO_BANNER=1 or test env. */
@@ -82,10 +80,11 @@ const API_KEY_MAP: Record<string, string> = {
 };
 
 /**
- * Auto-detect which provider to use based on env vars.
- * Priority: gemini -> openai -> claude -> perplexity -> mock
+ * Which provider to use when neither an option nor the settings file names one.
+ * Priority: FAULTLINE_PROVIDER -> gemini -> openai -> claude -> perplexity -> mock
  */
 function autoDetectProvider(): string {
+  if (process.env.FAULTLINE_PROVIDER) return process.env.FAULTLINE_PROVIDER;
   if (process.env.GEMINI_API_KEY) return 'gemini';
   if (process.env.OPENAI_API_KEY) return 'openai';
   if (process.env.ANTHROPIC_API_KEY) return 'claude';
@@ -108,7 +107,7 @@ function autoDetectProvider(): string {
  * documented keyless CI path and faultline-action depends on it.
  */
 function isImplicitMock(explicitProvider: string | undefined, resolved: string): boolean {
-  return resolved === 'mock' && !explicitProvider;
+  return resolved === 'mock' && !explicitProvider && process.env.FAULTLINE_PROVIDER !== 'mock';
 }
 
 /**
@@ -123,7 +122,8 @@ function extractionFailureOutput(err: unknown): { exitCode: number; output: stri
   return { exitCode: 1, output: `Error: ${err.message} (reason: ${err.reason})` };
 }
 
-function noProviderKeyOutput(command: string): { exitCode: number; output: string } {
+/** `alsoHosted`: whether the command runs on the hosted API too. */
+function noProviderKeyOutput(command: string, alsoHosted = true): { exitCode: number; output: string } {
   return {
     exitCode: 0,
     output:
@@ -132,10 +132,50 @@ function noProviderKeyOutput(command: string): { exitCode: number; output: strin
       'It will not invent verdicts without one.\n\n' +
       '  Gemini key (web search needs billing turned on):  https://aistudio.google.com/apikey\n' +
       '    export GEMINI_API_KEY="your-key"\n\n' +
-      '  Or use the hosted API:\n' +
-      '    export FAULTLINE_API_KEY="your-key"\n\n' +
+      (alsoHosted ? '  Or use the hosted API:\n    export FAULTLINE_API_KEY="your-key"\n\n' : `${command} runs on your own provider key, not on the hosted API.\n\n`) +
       'For keyless CI wiring, --provider mock returns synthetic results that verify nothing.',
   };
+}
+
+/** A provider that does not exist is said so, not answered with "set GEMINI_API_KEY". A plugin can bring one. */
+async function unknownProvider(name: string | undefined): Promise<string | undefined> {
+  const known = (): boolean => name === undefined || name === 'mock' || Object.hasOwn(API_KEY_MAP, name) || listProviders().includes(name);
+  if (known()) return undefined;
+  const { plugins } = loadConfig();
+  if (plugins?.length) await loadPluginsFromConfig(plugins);
+  if (known()) return undefined;
+  return `Error: there is no provider "${name}". Known: ${[...new Set([...Object.keys(API_KEY_MAP), 'mock', ...listProviders()])].join(', ')}. Nothing was run.`;
+}
+
+/** The text of a file, or what is wrong with it: a folder, a picture, nothing in it. `scan` also takes folders, PDFs and pictures. */
+function textOf(path: string, scans = false): { text: string } | { error: string } {
+  if (statSync(path).isDirectory()) return { error: `Error: ${path} is a folder. ${scans ? 'Use --dir for a folder.' : 'This command takes one text file.'}` };
+  const bytes = readFileSync(path);
+  if (!looksLikeText(bytes)) return { error: `Error: ${path} is no text file. ${scans ? 'For a PDF or a picture use --file.' : 'Only faultline scan --file reads a PDF or a picture.'}` };
+  const text = bytes.toString('utf-8').trim();
+  return text ? { text } : { error: 'Error: Input file is empty.' };
+}
+
+/** How many stored scans the practice provider made up. */
+function madeUpScans(entries: ReadonlyArray<{ provider?: string; timestamp: string }>): string | undefined {
+  const made = entries.filter((e) => noticeOf({ provider: e.provider }) !== undefined);
+  if (made.length === 0) return undefined;
+  const which = made.length === entries.length ? '' : ` Those of ${made.slice(0, 20).map((e) => e.timestamp.slice(0, 19).replace('T', ' ')).join(', ')}${made.length > 20 ? ' and more' : ''}.`;
+  return `SYNTHETIC results: the practice provider (mock) made up ${made.length} of these ${entries.length} scan(s).${which}`;
+}
+
+/** The commands that read .faultlinerc.json. */
+const READS_SETTINGS = new Set(['scan', 'watch', 'weakest', 'graph', 'critique', 'guard']);
+
+/** What is wrong with a file the result shall go into, before anything is checked and paid for. */
+function outputProblem(flags: Record<string, string>): string | undefined {
+  for (const name of ['output', 'out', 'labels-out']) {
+    if (!flags[name]) continue;
+    const path = resolve(flags[name]);
+    if (existsSync(path) && statSync(path).isDirectory()) return `--${name} ${flags[name]} is a folder. Name a file in it.`;
+    if (!existsSync(dirname(path))) return `--${name}: there is no folder ${dirname(path)}.`;
+  }
+  return undefined;
 }
 
 function checkApiKey(providerName: string | undefined): { exitCode: number; output: string } | null {
@@ -185,6 +225,14 @@ function degradedGateFailure(
   return { exitCode: 1, output };
 }
 
+/** `min-confidence`, from the flag or the config file, is on its way out (GoPMO 1.18.11.45). It still filters as before. */
+export const MIN_CONFIDENCE_NOTE =
+  'min-confidence filters the legal sorting of the claims by a fixed value for legal category and verdict, not by how sure a verdict is. The verdicts stay. It will be removed in 0.14.0.';
+
+function sayMinConfidence(value: number | undefined): void {
+  if (value !== undefined && value > 0) process.stderr.write(`${MIN_CONFIDENCE_NOTE}\n`);
+}
+
 function usage(): string {
   return `Faultline CLI v${VERSION} — We check the receipts on AI output.
 
@@ -193,28 +241,31 @@ Quick start (Gemini key with billing turned on, without billing no claim is chec
   faultline scan --input doc.txt --provider gemini
 
 Example output:
-  === FAULTLINE COMPLIANCE REPORT ===
+  === FAULTLINE REPORT ===
   Provider:     Google Gemini
   Overall Risk: HIGH
   --- Claim Verifications ---
-    [OK] c2: supported — Multiple search findings confirm that PostgreSQL 17 was officially released on September 26, 2024, directly supporting the claim. (confidence: 0.30)
-    [--] c1: unverified — First-person claim: the text does not name the speaker, so no source can be tied to them. (confidence: 0.30)
-    [!!] c3: contradicted — The search findings clearly refute the claim, showing that Python 3.13 made the removal of the global interpreter lock an optional, experimental feature rather than removing it by default. (confidence: 0.85)
+    [OK] c2: supported — Multiple search findings confirm that PostgreSQL 17 was officially released on September 26, 2024, directly supporting the claim.
+         Claim:  The database now runs on PostgreSQL 17, released in September 2024.
+         Source: postgresql.org, https://...
+    [!!] c3: contradicted — The search findings clearly refute the claim, showing that Python 3.13 made the removal of the global interpreter lock an optional, experimental feature rather than removing it by default.
+         Claim:  We also moved to Python 3.13, which removed the global interpreter lock by default.
+         Source: python.org, https://...
   --- Triggered EU AI Act Articles ---
     Article 50 (AI-generated content): Limited Risk: We also moved to Python 3.13, which removed the global interpreter lock by defau (claims: c3)
 
 Usage:
   <agent output> | faultline guard [--fail-on contradicted|unverified] [--json] [--provider gemini]   Check piped text; advisory unless --fail-on
-  faultline scan --input <file> [--provider gemini|claude|openai|perplexity|mock] [--min-confidence 0.0-1.0] [--output-format json|markdown|html|sarif] [--sarif] [--rules pii,bias,toxicity] [--fail-on critical|high|medium|low]
+  faultline scan --input <file> [--provider gemini|claude|openai|perplexity|mock] [--output-format json|markdown|html|sarif] [--sarif] [--rules pii,bias,toxicity] [--fail-on critical|high|medium|low] [--output <file>]
   faultline scan --dir <path> [--glob "*.txt"] [--provider gemini] [--output-format sarif] [--fail-on high]
   faultline aggregate --dir <path> [--output-format json|markdown|html|sarif]  Aggregate scan results
-  faultline report --input <results.json> [--output-format json|markdown|html|sarif]
+  faultline report --input <results.json> [--output-format json|markdown|html|sarif] [--output <file>]
   faultline audit-report --scan <result.json> --out <report.html|md|pdf>   AI output audit from a scan file
   faultline audit-report --scan <result.json> --labels-out <claims.csv>     CSV for a reviewer to label
   faultline audit-report --scan <result.json> --import-labels <reviewed.csv> [--out <agreement.md|json>]   Agreement and error rate against the scan
-  faultline watch --dir <path> [--provider gemini] [--output-format json]   Watch for changes
+  faultline watch --dir <path> [--provider gemini] [--output-format json]   Check files again when they change
   faultline scan --templates injection,bias                         Red-team scan with template categories
-  faultline scan --template compliance-check                        Use named template from .faultlinerc.json
+  faultline scan --input <file> --template compliance-check         Use named template from .faultlinerc.json
   faultline templates list [--category injection]                   List red-team prompt templates
   faultline history [--all] [--history-dir <path>]                  List past scans
   faultline trend --file <path> [--history-dir <path>]             Show finding trend for a file
@@ -228,6 +279,7 @@ Usage:
   faultline plugin list                                             List loaded plugins
   faultline rules                                                   List available rules
   faultline init                                                    Generate .faultlinerc.json
+  faultline demo                                                    A prepared example, no key: nothing is checked
   faultline keys list [--api-url URL] [--api-key KEY]              List all API keys
   faultline keys dormant [--days 30] [--api-url URL] [--api-key KEY]  List dormant keys
   faultline keys expiring [--days 7] [--api-url URL] [--api-key KEY]  List keys expiring soon
@@ -236,10 +288,10 @@ Usage:
   faultline scans usage [--staleDays 30] [--api-url URL] [--api-key KEY]  Scan usage analytics
   faultline scans prune [--days 30] [--confirm] [--api-url URL] [--api-key KEY]  Delete stale scan groups
   faultline stats [--costs] [--api-url URL] [--api-key KEY]        Show npm stats or managed-key scan cost percentiles
-  faultline compliance-report --input <scan.json> [--format json|pdf|markdown|sarif|html] [--output <file>] [--project-name "My AI"]  Generate EU AI Act Article 9/13/50 evidence report
+  faultline compliance-report --input <scan.json> [--format json|pdf|markdown|sarif|html] [--output <file>] [--project-name "My AI"]  Sort what a scan found by EU AI Act article
   faultline compliance-report --text <text> --provider mock [--format json|pdf|markdown|sarif|html] [--project-name "My AI"]  Scan then report
-  faultline compliance-report --input <scan.json> --ci                 CI gate: exit 1 on non-compliant articles or high/critical risk
-  faultline compliance-report --diff before.json,after.json            Compare two compliance reports — show improved/regressed articles
+  faultline compliance-report --input <scan.json> --ci                 For CI: exit 1 when a stop rule is met, each named
+  faultline compliance-report --diff before.json,after.json            Compare two scans by EU AI Act article
   faultline stream <text> [--provider mock] [--api-url URL] [--api-key KEY]  Stream scan via SSE
   faultline version                                                 Print version
 
@@ -253,35 +305,66 @@ Environment:
   ANTHROPIC_API_KEY    API key for Claude provider
   OPENAI_API_KEY       API key for OpenAI provider
   PERPLEXITY_API_KEY   API key for Perplexity provider
-  FAULTLINE_PROVIDER   Default provider (gemini|claude|openai|perplexity)
+  FAULTLINE_PROVIDER   Provider when neither --provider nor the settings file names one (gemini|claude|openai|perplexity)
 
 For CI/testing without an API key, use --provider mock (returns synthetic results).`;
 }
 
-// Boolean flags that take no value argument
-const BOOLEAN_FLAGS = new Set(['sarif', 'all', 'demo', 'confirm', 'ci', 'strict', 'costs', 'no-save', 'no-nudge', 'json']);
-
-function parseArgs(args: string[]): { command: string; flags: Record<string, string> } {
-  const command = args[0] || '';
-  const flags: Record<string, string> = {};
-
-  for (let i = 1; i < args.length; i++) {
-    if (args[i].startsWith('--')) {
-      const key = args[i].slice(2);
-      if (BOOLEAN_FLAGS.has(key)) {
-        flags[key] = 'true';
-      } else if (i + 1 < args.length) {
-        flags[key] = args[i + 1];
-        i++;
-      }
-    }
+/** A folder scan in the form that was asked for. JSON holds every result; Markdown and HTML hold the overview. */
+function renderBatch(batch: import('./scan.js').BatchScanResult, form: OutputFormat): string {
+  const notice = noticeOf(batch.results.find((r) => noticeOf(r.result) !== undefined)?.result);
+  if (form === 'sarif') {
+    // One run for the whole folder: GitHub does not take several runs of one tool in a file.
+    const files = batch.results.map(({ file, result }) => JSON.parse(renderReportAs(result, 'sarif', { inputUri: file })));
+    const [first] = files;
+    if (first === undefined) return renderAggregatedReport(aggregate([]), 'sarif');
+    const run = first.runs[0];
+    const rules = new Map<string, { id: string }>(files.flatMap((f) => f.runs[0].tool.driver.rules.map((rule: { id: string }) => [rule.id, rule])));
+    const order = [...rules.keys()];
+    run.tool.driver.rules = [...rules.values()];
+    run.results = files.flatMap((f) => f.runs[0].results).map((r: { ruleId: string }) => ({ ...r, ruleIndex: order.indexOf(r.ruleId) }));
+    run.invocations = files.flatMap((f) => f.runs[0].invocations);
+    return mark(JSON.stringify(first, null, 2), 'sarif', notice);
   }
-
-  return { command, flags };
+  if (form === 'json') return JSON.stringify({ ...(notice !== undefined ? { notice } : {}), ...batch }, null, 2);
+  return renderAggregatedReport(aggregate(batch.results), form);
 }
 
-export async function main(args: string[]): Promise<{ exitCode: number; output: string }> {
+/** What a command answers. `keepRunning`: it goes on in the background until it is stopped (watch). */
+export interface CommandResult {
+  exitCode: number;
+  output: string;
+  keepRunning?: boolean;
+}
+
+/** A message to the person, not a result: it goes to the error stream, so that `> file` never holds it. */
+export const isMessage = (output: string): boolean => /^(Error: |Error loading |Unknown |Usage:|No API key found|No scan history entries matched|Failed to |Plugin installed via npm but|faultline [a-z-]+: )/.test(output);
+
+export async function main(args: string[]): Promise<CommandResult> {
   const { command, flags } = parseArgs(args);
+  const said = await answer(args);
+  const result = { ...said, output: hideKeys(said.output, flags['api-key'] ?? '') };
+  // `scan` and `report` print their result; with --output it goes into a file. A message never does.
+  if ((command !== 'scan' && command !== 'report') || !flags['output'] || flags['help'] || isMessage(result.output)) return result;
+  writeFileSync(resolve(flags['output']), `${result.output}\n`, 'utf-8');
+  return { ...result, output: `Written to ${flags['output']}` };
+}
+
+async function answer(args: string[]): Promise<CommandResult> {
+  const { command, flags, problem, noGate } = parseArgs(args);
+  if (flags['help'] === 'true' && hasCommand(command)) return { exitCode: 0, output: commandHelp(command, usage()) };
+  if (problem !== undefined) return { exitCode: 2, output: problem };
+  // `export` filters stored scans by the name in them, which can be a name of any time.
+  const providerProblem = command === 'export' ? undefined : await unknownProvider(flags['provider']);
+  if (providerProblem !== undefined) return { exitCode: 2, output: providerProblem };
+  const settings = command === 'compliance-report' ? complianceConfigProblem(flags['config'])
+    : READS_SETTINGS.has(command) && flags['demo'] !== 'true' ? settingsProblem(flags['template'])
+      : {};
+  const wrong = settings.stop ?? outputProblem(flags);
+  if (wrong !== undefined) return { exitCode: 2, output: `Error: ${wrong} Nothing was run.` };
+  if (noGate === 'none' || (noGate && !getLocalTemplate(loadConfig(), flags['template'] ?? '')?.['fail-on'])) process.stderr.write(`faultline ${command}: --fail-on is empty, so nothing stops this command.\n`);
+  if (settings.note !== undefined) process.stderr.write(`${settings.note}\n`);
+  setPracticeHint(READS_SETTINGS.has(command) && !flags['provider'] && loadConfig().provider === 'mock' && Object.values(API_KEY_MAP).some((k) => process.env[k]));
   setLang(flags['lang'] || 'en');
 
   // Print upgrade banner for scan commands (not version/help/demo to avoid noise)
@@ -391,10 +474,10 @@ export async function main(args: string[]): Promise<{ exitCode: number; output: 
         } catch { /* ignore — might not be installed via npm */ }
 
         return {
-          exitCode: 0,
+          exitCode: configPath ? 0 : 1,
           output: configPath
             ? `Plugin "${pkgArg}" removed from ${configPath}.`
-            : `Plugin "${pkgArg}" was not found in .faultlinerc.json.`,
+            : `Error: Plugin "${pkgArg}" was not found in .faultlinerc.json.`,
         };
       }
 
@@ -498,16 +581,22 @@ export async function main(args: string[]): Promise<{ exitCode: number; output: 
 
       const config = loadConfig();
       const { provider: providerName, minConfidence, outputFormat, ruleNames } = mergeFlags(config, flags);
+      sayMinConfidence(minConfidence);
+
+      const watchProvider = providerName ?? autoDetectProvider();
+      if (isImplicitMock(providerName, watchProvider)) return { ...noProviderKeyOutput('watch', false), exitCode: 1 };
+      const watchKey = checkApiKey(watchProvider);
+      if (watchKey) return watchKey;
 
       startWatch({
         dir: resolvedDir,
-        provider: providerName,
+        provider: watchProvider,
         minConfidence,
         outputFormat,
         ruleNames,
       });
 
-      return { exitCode: 0, output: `Watching ${resolvedDir} for changes... (Ctrl+C to stop)` };
+      return { exitCode: 0, keepRunning: true, output: `Watching ${resolvedDir} for changes in ${[...WATCHED_EXTENSIONS].join(' ')} files... (Ctrl+C to stop)` };
     }
 
     case 'aggregate': {
@@ -570,7 +659,7 @@ export async function main(args: string[]): Promise<{ exitCode: number; output: 
       const historyDir = flags['history-dir'] || undefined;
       const showAll = flags['all'] === 'true';
       const entries = listHistory(historyDir, { all: showAll });
-      return { exitCode: 0, output: formatHistoryList(entries) };
+      return { exitCode: 0, output: mark(formatHistoryList(entries), 'text', madeUpScans(entries)) };
     }
 
     case 'trend': {
@@ -580,7 +669,7 @@ export async function main(args: string[]): Promise<{ exitCode: number; output: 
       }
       const historyDir = flags['history-dir'] || undefined;
       const trend = analyzeTrend(trendFile, historyDir);
-      return { exitCode: 0, output: formatTrendAnalysis(trend) };
+      return { exitCode: 0, output: mark(formatTrendAnalysis(trend), 'text', madeUpScans(listHistory(historyDir, { all: true }).filter((e) => e.file === trendFile))) };
     }
 
     case 'weakest': {
@@ -594,19 +683,23 @@ export async function main(args: string[]): Promise<{ exitCode: number; output: 
         return { exitCode: 1, output: `Error: File not found: ${resolvedWeak}` };
       }
 
-      const weakText = readFileSync(resolvedWeak, 'utf-8').trim();
-      if (!weakText) {
-        return { exitCode: 1, output: 'Error: Input file is empty.' };
-      }
+      const weakTextRead = textOf(resolvedWeak);
+      if ('error' in weakTextRead) return { exitCode: 1, output: weakTextRead.error };
+      const weakText = weakTextRead.text;
 
       const weakConfig = loadConfig();
       const { provider: weakProvider, minConfidence: weakMinConf } = mergeFlags(weakConfig, flags);
+      sayMinConfidence(weakMinConf);
+      const weakProviderUsed = weakProvider ?? autoDetectProvider();
+      if (isImplicitMock(weakProvider, weakProviderUsed)) return { ...noProviderKeyOutput('weakest', false), exitCode: 1 };
+      const weakProviderKey = checkApiKey(weakProviderUsed);
+      if (weakProviderKey) return weakProviderKey;
 
-      const weakResult = await scanLocal(weakText, weakProvider, weakMinConf);
+      const weakResult = await scanLocal(weakText, weakProviderUsed, weakMinConf);
       const topN = flags['top'] ? parseInt(flags['top'], 10) : 5;
       const weakAnalysis = analyzeWeakestLinks(weakResult.claims, weakResult.verifications, weakResult.complianceReport);
 
-      return { exitCode: 0, output: formatWeakestLinkAnalysis(weakAnalysis, isNaN(topN) ? 5 : topN) };
+      return { exitCode: 0, output: mark(formatWeakestLinkAnalysis(weakAnalysis, isNaN(topN) ? 5 : topN), 'text', noticeOf(weakResult)) };
     }
 
     case 'graph': {
@@ -620,10 +713,9 @@ export async function main(args: string[]): Promise<{ exitCode: number; output: 
         return { exitCode: 1, output: `Error: File not found: ${resolvedGraph}` };
       }
 
-      const graphText = readFileSync(resolvedGraph, 'utf-8').trim();
-      if (!graphText) {
-        return { exitCode: 1, output: 'Error: Input file is empty.' };
-      }
+      const graphTextRead = textOf(resolvedGraph);
+      if ('error' in graphTextRead) return { exitCode: 1, output: graphTextRead.error };
+      const graphText = graphTextRead.text;
 
       const graphFormat = (flags['format'] || 'mermaid') as 'mermaid' | 'dot';
       if (!['mermaid', 'dot'].includes(graphFormat)) {
@@ -632,12 +724,17 @@ export async function main(args: string[]): Promise<{ exitCode: number; output: 
 
       const graphConfig = loadConfig();
       const { provider: graphProvider, minConfidence: graphMinConf } = mergeFlags(graphConfig, flags);
+      sayMinConfidence(graphMinConf);
+      const graphProviderUsed = graphProvider ?? autoDetectProvider();
+      if (isImplicitMock(graphProvider, graphProviderUsed)) return { ...noProviderKeyOutput('graph', false), exitCode: 1 };
+      const graphProviderKey = checkApiKey(graphProviderUsed);
+      if (graphProviderKey) return graphProviderKey;
 
-      const graphResult = await scanLocal(graphText, graphProvider, graphMinConf);
+      const graphResult = await scanLocal(graphText, graphProviderUsed, graphMinConf);
       const claimGraph = buildClaimGraph(graphResult.claims, graphResult.verifications, graphResult.complianceReport);
 
       const graphOutput = graphFormat === 'dot' ? renderDot(claimGraph) : renderMermaid(claimGraph);
-      return { exitCode: 0, output: graphOutput };
+      return { exitCode: 0, output: mark(graphOutput, graphFormat, noticeOf(graphResult)) };
     }
 
     case 'guard': {
@@ -694,8 +791,8 @@ export async function main(args: string[]): Promise<{ exitCode: number; output: 
 
       if (guardTransport.mode === 'local' && guardProvider === 'mock') {
         process.stderr.write(
-          'faultline guard: --provider mock returns SYNTHETIC results and verifies nothing. ' +
-            'Use it for CI wiring only.\n',
+          'faultline guard: the provider mock returns SYNTHETIC results and verifies nothing. ' +
+            `Use it for CI wiring only.${practiceHint()}\n`,
         );
       } else if (guardTransport.mode === 'local' && !isGrounded(guardProvider)) {
         warnUngrounded(guardProvider);
@@ -741,14 +838,14 @@ export async function main(args: string[]): Promise<{ exitCode: number; output: 
         return { exitCode: 1, output: `Error: File not found: ${resolvedCrit}` };
       }
 
-      const critText = readFileSync(resolvedCrit, 'utf-8').trim();
-      if (!critText) {
-        return { exitCode: 1, output: 'Error: Input file is empty.' };
-      }
+      const critTextRead = textOf(resolvedCrit);
+      if ('error' in critTextRead) return { exitCode: 1, output: critTextRead.error };
+      const critText = critTextRead.text;
 
       const critConfig = loadConfig();
       const { provider: critProviderName, minConfidence: critMinConf } = mergeFlags(critConfig, flags);
-      const resolvedCritProvider = critProviderName || 'gemini';
+      sayMinConfidence(critMinConf);
+      const resolvedCritProvider = critProviderName || process.env.FAULTLINE_PROVIDER || 'gemini';
 
       // Resolve API key (same pattern as scan command)
       let critApiKey = '';
@@ -777,29 +874,14 @@ export async function main(args: string[]): Promise<{ exitCode: number; output: 
         critiqueResultData,
       );
 
-      return { exitCode: 0, output: formatCritique(critiqueAnalysis, critProvider.name) };
+      return { exitCode: 0, output: mark(formatCritique(critiqueAnalysis, critProvider.name), 'text', noticeOf(critScanResult)) };
     }
 
     case 'demo': {
-      // Run a demonstration scan using the mock provider — no API key needed
-      const demoText = `The Eiffel Tower was built in 1889 and stands 330 meters tall.
-It is the most visited paid monument in the world, attracting 7 million visitors annually.
-The tower was designed by Napoleon Bonaparte as a symbol of French engineering.
-Scientists have proven that eating chocolate improves cognitive function by 40%.`;
-
       const lang = flags['lang'];
       if (lang) setLang(lang as import('../lib/i18n.js').Lang);
-
-      process.stderr.write(`\nFaultline Demo — running on sample text with mock provider...\n`);
-      process.stderr.write(`(No API key required — uses mock verification)\n\n`);
-
-      // Import scan and report dynamically to avoid circular deps
-      const { scan: runScan } = await import('./scan.js');
-      const { renderReportAs } = await import('./report.js');
-
-      const result = await runScan(demoText, 'mock');
-      const report = renderReportAs(result, 'markdown', {});
-      return { exitCode: 0, output: report };
+      // The same prepared example as `scan --demo`. No key, no provider, nothing is checked.
+      return { exitCode: 0, output: renderReportAs(getDemoResult(), (flags['output-format'] as OutputFormat) || 'markdown', {}) };
     }
 
     case 'scan': {
@@ -821,8 +903,9 @@ Scientists have proven that eating chocolate improves cognitive function by 40%.
         return { exitCode: 1, output: 'Error: --input <file>, --dir <path>, --templates <categories>, or --file <path> is required.\n\n' + usage() };
       }
 
-      if (fileFlag && inputPath) {
-        return { exitCode: 1, output: 'Error: --file and --input are mutually exclusive. Use one or the other.' };
+      const sources = (['input', 'file', 'dir', 'templates'] as const).filter((name) => flags[name]);
+      if (sources.length > 1) {
+        return { exitCode: 1, output: `Error: ${sources.map((name) => `--${name}`).join(' and ')} are mutually exclusive. Use one of them. Nothing was checked.` };
       }
 
       // Load config file (walks up from cwd), then merge with CLI flags
@@ -850,7 +933,7 @@ Scientists have proven that eating chocolate improves cognitive function by 40%.
        * told the file does not exist, not asked for an API key.
        */
       const noKeyGuard = (): { exitCode: number; output: string } | null =>
-        isImplicitMock(scanProviderExplicit, providerName ?? 'mock')
+        isImplicitMock(scanProviderExplicit || (namedTemplateFlag && getLocalTemplate(config, namedTemplateFlag)?.provider) || undefined, providerName ?? 'mock')
           ? { ...noProviderKeyOutput('scan'), exitCode: 1 }
           : null;
 
@@ -907,15 +990,6 @@ Scientists have proven that eating chocolate improves cognitive function by 40%.
         return { exitCode: 1, output: 'Error: --output-format must be json, markdown, html, or sarif.' };
       }
 
-      if (ruleNames) {
-        const available = listRules();
-        for (const name of ruleNames) {
-          if (!available.includes(name)) {
-            return { exitCode: 1, output: `Error: Unknown rule "${name}". Available: ${available.join(', ')}` };
-          }
-        }
-      }
-
       // --template (singular): apply named local template from .faultlinerc.json
       // CLI flags always take precedence over template values.
       if (namedTemplateFlag) {
@@ -930,13 +1004,18 @@ Scientists have proven that eating chocolate improves cognitive function by 40%.
         if (!flags['rules'] && localTemplate.rules) ruleNames = localTemplate.rules;
         if (!flags['min-confidence'] && localTemplate['min-confidence'] !== undefined) minConfidence = localTemplate['min-confidence'];
       }
+      // Looked at after the template, whose rules count too.
+      const available = listRules();
+      const unknown = ruleNames?.find((name) => !available.includes(name));
+      if (unknown !== undefined) return { exitCode: 1, output: `Error: Unknown rule "${unknown}". Available: ${available.join(', ')}` };
+      if (!hosted) sayMinConfidence(minConfidence);
 
       // --fail-on threshold (optional — omitted = always exit 0)
       const failOnFlag = flags['fail-on'] as SeverityLevel | undefined;
       // If a named template supplies fail-on and no explicit CLI flag was given, use the template value.
       const effectiveFailOn: SeverityLevel | undefined =
         failOnFlag ??
-        (namedTemplateFlag ? (getLocalTemplate(config, namedTemplateFlag)?.['fail-on'] as SeverityLevel | undefined) : undefined);
+        (namedTemplateFlag && noGate !== 'none' ? (getLocalTemplate(config, namedTemplateFlag)?.['fail-on'] as SeverityLevel | undefined) : undefined);
       const validSeverities: SeverityLevel[] = ['critical', 'high', 'medium', 'low'];
       if (effectiveFailOn && !validSeverities.includes(effectiveFailOn)) {
         return { exitCode: 1, output: `Error: --fail-on must be one of: ${validSeverities.join(', ')}.` };
@@ -944,6 +1023,9 @@ Scientists have proven that eating chocolate improves cognitive function by 40%.
 
       // --- Template scan mode ---
       if (templateFlag) {
+        if (sarifShorthand || (flags['output-format'] && flags['output-format'] !== 'json')) {
+          process.stderr.write('faultline scan: --templates gives its results as JSON only.\n');
+        }
         const categories = templateFlag.split(',').map((s: string) => s.trim());
         const unknown = validateCategories(categories);
         if (unknown.length > 0) {
@@ -972,7 +1054,9 @@ Scientists have proven that eating chocolate improves cognitive function by 40%.
           });
         }
 
+        const templateNotice = noticeOf(templateResults[0]?.result);
         const templateOutput = JSON.stringify({
+          ...(templateNotice !== undefined ? { notice: templateNotice } : {}),
           mode: 'template-scan',
           categories,
           templatesScanned: templates.length,
@@ -1019,7 +1103,15 @@ Scientists have proven that eating chocolate improves cognitive function by 40%.
         const globPattern = flags['glob'] || undefined;
         const batchNoKey = noKeyGuard();
         if (batchNoKey) return batchNoKey;
-        const batchResult = await batchScan(resolvedDir, providerName, minConfidence, globPattern);
+        // Rules that were named for this scan apply. Those of the settings file are for single files: `init` writes
+        // three of them there, and a gate on a folder has always run every rule.
+        const chosenRules = flags['rules'] || (namedTemplateFlag && getLocalTemplate(config, namedTemplateFlag)?.rules?.length) ? ruleNames : undefined;
+        if (chosenRules) process.stderr.write(`faultline scan: only these rules run: ${chosenRules.join(', ')}.\n`);
+        const batchResult = await batchScan(resolvedDir, providerName, minConfidence, globPattern, chosenRules);
+        const render = (): string => renderBatch(batchResult, sarifShorthand ? 'sarif' : (flags['output-format'] as OutputFormat | undefined) ?? 'json');
+        const notChecked = batchResult.notRead ?? [];
+        if (batchResult.notText?.length) process.stderr.write(`Not checked, no plain text (use --file for a PDF or a picture): ${batchResult.notText.join(', ')}\n`);
+        if (notChecked.length > 0) process.stderr.write(`Not checked, could not be read as text${effectiveFailOn ? ', so the gate does not pass' : ''}: ${notChecked.join(', ')}. Save a text as UTF-8; leave other files out of the folder, or choose the files with --glob.\n`);
 
         // A file whose extraction failed was not checked: never a pass, gate or no gate.
         if (batchResult.extractionFailures.length > 0) {
@@ -1027,18 +1119,21 @@ Scientists have proven that eating chocolate improves cognitive function by 40%.
           process.stderr.write(
             `✗ Claim extraction failed for ${batchResult.extractionFailures.length} file(s); nothing in them was verified:\n${failed}\n`,
           );
-          return { exitCode: 1, output: JSON.stringify(batchResult, null, 2) };
+          return { exitCode: 1, output: render() };
         }
 
         if (batchResult.filesScanned === 0) {
           return { exitCode: 1, output: `Error: No files found in ${resolvedDir}${globPattern ? ` matching "${globPattern}"` : ''}.` };
         }
 
-        const batchOutput = JSON.stringify(batchResult, null, 2);
+        const batchOutput = render();
+        if (sarifShorthand) writeFileSync(resolve('results.sarif'), batchOutput, 'utf-8');
 
-        printConversionNudge(batchResult.summary.highestRisk, flags['no-nudge'] === 'true');
+        printConversionNudge(batchResult.summary.highestRisk, flags['no-nudge'] === 'true' || providerName === 'mock');
 
         if (effectiveFailOn) {
+          // A file nobody could read is not a pass.
+          if (notChecked.length > 0) return { exitCode: 1, output: batchOutput };
           const degradedFail = degradedGateFailure(batchResult.results.map(fr => fr.result), batchOutput);
           if (degradedFail) return degradedFail;
           const totalCounts = { findings: 0, critical: 0, high: 0, medium: 0, low: 0 };
@@ -1123,10 +1218,9 @@ Scientists have proven that eating chocolate improves cognitive function by 40%.
         return { exitCode: 1, output: `Error: File not found: ${resolved}` };
       }
 
-      const text = readFileSync(resolved, 'utf-8').trim();
-      if (!text) {
-        return { exitCode: 1, output: 'Error: Input file is empty.' };
-      }
+      const textRead = textOf(resolved, true);
+      if ('error' in textRead) return { exitCode: 1, output: textRead.error };
+      const text = textRead.text;
 
       if (!hosted) {
         const apiKeyErrSingle = checkApiKey(providerName);
@@ -1168,7 +1262,7 @@ Scientists have proven that eating chocolate improves cognitive function by 40%.
         writeFileSync(resolve('results.sarif'), scanOutput, 'utf-8');
       }
 
-      printConversionNudge(result.overallRisk, flags['no-nudge'] === 'true');
+      printConversionNudge(result.overallRisk, flags['no-nudge'] === 'true' || providerName === 'mock');
 
       if (effectiveFailOn) {
         const degradedFail = degradedGateFailure([result], scanOutput);
@@ -1184,9 +1278,10 @@ Scientists have proven that eating chocolate improves cognitive function by 40%.
     case 'compare': {
       const beforeInput = flags['before'];
       const afterInput  = flags['after'];
-      const compareProvider = flags['provider'];
+      const compareProvider = flags['provider'] || process.env.FAULTLINE_PROVIDER;
       const outputFormat = (flags['output-format'] ?? 'text') as 'text' | 'json';
 
+      if (outputFormat !== 'text' && outputFormat !== 'json') return { exitCode: 1, output: 'Error: --output-format must be text or json.' };
       if (!beforeInput || !afterInput) {
         return {
           exitCode: 1,
@@ -1198,16 +1293,25 @@ Scientists have proven that eating chocolate improves cognitive function by 40%.
       const keyCheck = checkApiKey(compareProvider);
       if (keyCheck) return keyCheck;
 
-      // Resolve inputs: if file exists, read it; otherwise treat as literal text
-      function resolveInput(input: string): string {
-        try {
-          if (existsSync(resolve(input))) return readFileSync(resolve(input), 'utf8').trim();
-        } catch { /* not a file */ }
-        return input;
-      }
+      // A file is read; anything else is the text itself. A name of a file that is not there is not a text to check.
+      const resolveInput = (input: string, name: string): { text: string } | { error: string } => {
+        // A file name: it begins like a path, or lies in a folder that is there, or ends like a text file. Not "TCP/IP", "24/7" or "Node.js".
+        const oneWord = !/\s|:\/\//.test(input);
+        const looksLikeAPath = oneWord && (/^(\.{1,2}|~)?[\\/]|^[a-z]:[\\/]/i.test(input) || (/[\\/]/.test(input) && existsSync(dirname(resolve(input))))
+          || /\w\.(txt|text|md|markdown|rst|json|csv|html?|xml|ya?ml|log|out|tex|docx?|pdf)$/i.test(input));
+        if (looksLikeAPath && !existsSync(resolve(input))) {
+          return { error: `Error: --${name}: File not found: ${resolve(input)}` };
+        }
+        // A long text can be too long for a file name; then there is no such file.
+        return existsSync(resolve(input)) ? textOf(resolve(input)) : { text: input.trim() };
+      };
 
-      const textBefore = resolveInput(beforeInput);
-      const textAfter  = resolveInput(afterInput);
+      const before = resolveInput(beforeInput, 'before');
+      const after = resolveInput(afterInput, 'after');
+      if ('error' in before) return { exitCode: 1, output: before.error };
+      if ('error' in after) return { exitCode: 1, output: after.error };
+      const textBefore = before.text;
+      const textAfter = after.text;
 
       if (!textBefore) return { exitCode: 1, output: 'Error: --before input is empty.' };
       if (!textAfter)  return { exitCode: 1, output: 'Error: --after input is empty.' };
@@ -1219,7 +1323,7 @@ Scientists have proven that eating chocolate improves cognitive function by 40%.
       ]);
 
       const compareResult = compareScanResults(scanBefore, scanAfter);
-      return { exitCode: 0, output: renderCompare(compareResult, outputFormat) };
+      return { exitCode: 0, output: mark(renderCompare(compareResult, outputFormat), outputFormat, noticeOf(scanBefore)) };
     }
 
     case 'audit-report':
@@ -1237,7 +1341,7 @@ Scientists have proven that eating chocolate improves cognitive function by 40%.
       }
 
       try {
-        const data = JSON.parse(readFileSync(resolved, 'utf-8'));
+        const data = withNotice(JSON.parse(readFileSync(resolved, 'utf-8')));
         const outputFormat = (flags['output-format'] || undefined) as OutputFormat | undefined;
         if (outputFormat && !['json', 'markdown', 'html', 'sarif'].includes(outputFormat)) {
           return { exitCode: 1, output: 'Error: --output-format must be json, markdown, html, or sarif.' };
@@ -1270,6 +1374,8 @@ Scientists have proven that eating chocolate improves cognitive function by 40%.
       }
 
       const content = renderExport(filtered, exportFormat);
+      const madeUp = madeUpScans(filtered);
+      if (madeUp !== undefined) process.stderr.write(`${madeUp}\n`);
 
       const outputPath = flags['output'];
       if (outputPath) {
@@ -1283,13 +1389,13 @@ Scientists have proven that eating chocolate improves cognitive function by 40%.
 
     case 'keys': {
       const sub = args[1]; // list | dormant | expiring | rotate
-      const apiUrl = flags['api-url'] || process.env.FAULTLINE_API_URL || 'http://localhost:3000';
+      const apiUrl = flags['api-url'] || process.env.FAULTLINE_API_URL || 'http://localhost:3010';
       const apiKey = flags['api-key'] || process.env.FAULTLINE_API_KEY || '';
 
       if (!apiKey) {
         return {
           exitCode: 1,
-          output: 'Error: --api-key or FAULTLINE_API_KEY environment variable is required for key management.\n\nUsage: faultline keys list --api-url http://localhost:3000 --api-key <admin-key>',
+          output: 'Error: --api-key or FAULTLINE_API_KEY environment variable is required for key management.\n\nUsage: faultline keys list --api-url http://localhost:3010 --api-key <admin-key>',
         };
       }
 
@@ -1349,13 +1455,13 @@ Scientists have proven that eating chocolate improves cognitive function by 40%.
 
     case 'scans': {
       const sub    = args[1]; // stale | usage | prune
-      const apiUrl = flags['api-url'] || process.env.FAULTLINE_API_URL || 'http://localhost:3000';
+      const apiUrl = flags['api-url'] || process.env.FAULTLINE_API_URL || 'http://localhost:3010';
       const apiKey = flags['api-key'] || process.env.FAULTLINE_API_KEY || '';
 
       if (!apiKey) {
         return {
           exitCode: 1,
-          output: 'Error: --api-key or FAULTLINE_API_KEY environment variable is required.\n\nUsage: faultline scans stale --api-url http://localhost:3000 --api-key <key>',
+          output: 'Error: --api-key or FAULTLINE_API_KEY environment variable is required.\n\nUsage: faultline scans stale --api-url http://localhost:3010 --api-key <key>',
         };
       }
 
@@ -1394,9 +1500,9 @@ Scientists have proven that eating chocolate improves cognitive function by 40%.
 
     case 'stream': {
       const text    = flags['text'] || (args[1]?.startsWith('--') ? '' : args[1]) || '';
-      const apiUrl  = flags['api-url'] || process.env.FAULTLINE_API_URL || 'http://localhost:3000';
+      const apiUrl  = flags['api-url'] || process.env.FAULTLINE_API_URL || 'http://localhost:3010';
       const apiKey  = flags['api-key'] || process.env.FAULTLINE_API_KEY || '';
-      const provider = flags['provider'] || 'mock';
+      const provider = flags['provider'] || process.env.FAULTLINE_PROVIDER || 'mock';
 
       if (!apiKey) {
         return { exitCode: 1, output: 'Error: --api-key or FAULTLINE_API_KEY environment variable is required.\n\nUsage: faultline stream <text> --api-key <key>' };
@@ -1405,12 +1511,26 @@ Scientists have proven that eating chocolate improves cognitive function by 40%.
         return { exitCode: 1, output: 'Error: provide text as first argument or --text flag.\n\nUsage: faultline stream <text> [--provider mock] [--api-key KEY] [--api-url URL]' };
       }
 
+      if (!flags['provider'] && provider === 'mock') process.stderr.write('faultline stream: no provider named, so the practice provider answers. For a real check add --provider gemini.\n');
       const streamResult = await streamScan(apiUrl, apiKey, text, provider);
       if (streamResult.error) return { exitCode: 1, output: `Error: ${streamResult.error}` };
       return { exitCode: 0, output: formatStreamResult(streamResult) };
     }
 
     case 'compliance-report': {
+      const forms = flags['diff'] ? ['json', 'text'] : ['json', 'pdf', 'markdown', 'sarif', 'html'];
+      if (flags['format'] && !forms.includes(flags['format'])) {
+        return { exitCode: 2, output: `Error: --format must be one of: ${forms.join(', ')}${flags['diff'] ? ' (with --diff)' : ''}. Nothing was run.` };
+      }
+      if (flags['diff'] && (flags['ci'] || flags['strict'] || flags['threshold'])) {
+        process.stderr.write('faultline compliance-report: --ci, --strict and --threshold do nothing with --diff. The text form exits 1 when an article got worse.\n');
+      }
+      if (flags['diff'] && flags['format'] === 'json') {
+        process.stderr.write('faultline compliance-report: --diff --format json always exits 0. Read "regressed" in it.\n');
+      }
+      if (!flags['diff'] && flags['ci'] !== 'true' && (flags['threshold'] || flags['strict'])) {
+        process.stderr.write('faultline compliance-report: without --ci no rule stops this command. --threshold and --strict only change what the report says.\n');
+      }
       // Diff mode: compare two compliance reports
       if (flags['diff']) {
         const diffParts = flags['diff'].split(',');
@@ -1432,7 +1552,11 @@ Scientists have proven that eating chocolate improves cognitive function by 40%.
           if (flags['output']) { writeFileSync(resolve(flags['output']), jsonOut, 'utf-8'); return { exitCode: 0, output: `Compliance diff written to ${flags['output']}` }; }
           return { exitCode: 0, output: jsonOut };
         }
-        return { exitCode: diff.regressed > 0 ? 1 : 0, output: renderComplianceDiffOutput(diff) };
+        const diffExit = diff.regressed > 0 ? 1 : 0;
+        const diffText = renderComplianceDiffOutput(diff);
+        if (!flags['output']) return { exitCode: diffExit, output: diffText };
+        writeFileSync(resolve(flags['output']), diffText, 'utf-8');
+        return { exitCode: diffExit, output: `Compliance diff written to ${flags['output']}` };
       }
 
       // Resolve scan result: from --input file or by running a fresh scan
@@ -1449,6 +1573,7 @@ Scientists have proven that eating chocolate improves cognitive function by 40%.
         }
       } else if (flags['text']) {
         const crProvider = flags['provider'] || autoDetectProvider();
+        if (isImplicitMock(flags['provider'], crProvider)) return { ...noProviderKeyOutput('compliance-report', false), exitCode: 1 };
         const keyError = checkApiKey(crProvider);
         if (keyError) return keyError;
         crScanResult = await scanLocal(flags['text'], crProvider);
@@ -1470,7 +1595,7 @@ Scientists have proven that eating chocolate improves cognitive function by 40%.
 
       // CI gate mode: evaluate and exit with pass/fail
       if (flags['ci'] === 'true') {
-        const threshold = flags['threshold'] ? parseInt(flags['threshold'], 10) : (config?.threshold ?? 0);
+        const threshold = flags['threshold'] ? parseInt(flags['threshold'], 10) : Number(config?.threshold ?? 0);
         const strict = flags['strict'] === 'true' || (config?.strict ?? false);
         const gate = evaluateComplianceGate(crReport, { threshold, strict });
         const ciOutput = renderCiGateOutput(gate, crReport);
@@ -1490,7 +1615,7 @@ Scientists have proven that eating chocolate improves cognitive function by 40%.
 
       if (crFormat === 'markdown') {
         const gate = evaluateComplianceGate(crReport, {
-          threshold: flags['threshold'] ? parseInt(flags['threshold'], 10) : (config?.threshold ?? 0),
+          threshold: flags['threshold'] ? parseInt(flags['threshold'], 10) : Number(config?.threshold ?? 0),
           strict: flags['strict'] === 'true' || (config?.strict ?? false),
         });
         const mdOut = renderComplianceReportMarkdown(crReport, gate);
@@ -1503,7 +1628,7 @@ Scientists have proven that eating chocolate improves cognitive function by 40%.
 
       if (crFormat === 'sarif') {
         const gate = evaluateComplianceGate(crReport, {
-          threshold: flags['threshold'] ? parseInt(flags['threshold'], 10) : (config?.threshold ?? 0),
+          threshold: flags['threshold'] ? parseInt(flags['threshold'], 10) : Number(config?.threshold ?? 0),
           strict: flags['strict'] === 'true' || (config?.strict ?? false),
         });
         const sarifOut = renderComplianceReportSarif(crReport, gate);
@@ -1516,7 +1641,7 @@ Scientists have proven that eating chocolate improves cognitive function by 40%.
 
       if (crFormat === 'html') {
         const gate = evaluateComplianceGate(crReport, {
-          threshold: flags['threshold'] ? parseInt(flags['threshold'], 10) : (config?.threshold ?? 0),
+          threshold: flags['threshold'] ? parseInt(flags['threshold'], 10) : Number(config?.threshold ?? 0),
           strict: flags['strict'] === 'true' || (config?.strict ?? false),
         });
         const htmlOut = renderComplianceReportHtml(crReport, gate);
@@ -1541,15 +1666,21 @@ Scientists have proven that eating chocolate improves cognitive function by 40%.
 // Run when executed directly
 const isDirectRun = process.argv[1]?.includes('cli/index');
 if (isDirectRun) {
-  main(process.argv.slice(2)).then(({ exitCode, output }) => {
-    console.log(output);
-    process.exit(exitCode);
+  hideKeysInOutput(parseArgs(process.argv.slice(2)).flags['api-key'] ?? '');
+  main(process.argv.slice(2)).then(({ exitCode, output, keepRunning }) => {
+    if (isMessage(output)) console.error(output);
+    else console.log(output);
+    if (!keepRunning) process.exit(exitCode);
+    // A stop ends a check that is under way too: it runs on the user's key.
+    for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.on(signal, () => process.exit(0));
   }, (err: unknown) => {
     // Commands that call scan() without their own catch: an extraction failure
     // gets its safe message, never a stack trace or a fake result.
     const extractionFailure = extractionFailureOutput(err);
-    if (!extractionFailure) throw err;
-    console.error(extractionFailure.output);
-    process.exit(extractionFailure.exitCode);
+    // A stack trace helps nobody who runs a command; FAULTLINE_DEBUG=1 shows it.
+    // Written here, not thrown: what Node prints of an error that nobody caught passes by hideKeysInOutput.
+    const whole = !extractionFailure && process.env.FAULTLINE_DEBUG === '1';
+    console.error(whole ? err : extractionFailure?.output ?? `Error: ${err instanceof Error ? err.message : String(err)} Nothing was checked.`);
+    process.exit(extractionFailure?.exitCode ?? 1);
   });
 }

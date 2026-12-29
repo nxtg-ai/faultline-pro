@@ -24,8 +24,8 @@ The hosted API ships three governance records as code: a risk register export (`
 | Item | State | How checked |
 |---|---|---|
 | Release stage | **Alpha.** Limits and features may change; no SLA | `GET /health` reports `stage: alpha` |
-| CLI on npm | `@nxtg/faultline` 0.13.0 | `npm view @nxtg/faultline version` |
-| Hosted API | `https://faultline-api.fly.dev`, version 0.13.0 | `curl https://faultline-api.fly.dev/health` |
+| CLI on npm | `@nxtg/faultline` 0.13.1 | `npm view @nxtg/faultline version` |
+| Hosted API | `https://faultline-api.fly.dev`, version 0.13.1 | `curl https://faultline-api.fly.dev/health` |
 | Hosted MCP endpoint | `https://faultline-api.fly.dev/mcp` (streamable HTTP, header `X-API-Key`, tool `verify_claims`); listed in the official MCP Registry as `io.github.nxtg-ai/faultline`. A request without a key gets `401` | `server.json`; live `initialize` 2026-11-20 |
 | Web app | https://faultline.nxtg.ai (separate repo, `faultline-web`, on Vercel) | live pricing page read 2026-11-20 |
 | Plans | Free 5 scans/month (3 without an account). Personal $19/mo, 100 scans. Pro $49/mo, 500 scans. No plan includes an API key today. Enterprise: custom, scan allowance set in the contract | https://faultline.nxtg.ai/pricing |
@@ -45,7 +45,7 @@ The hosted API ships three governance records as code: a risk register export (`
 | Atomic claim extraction | Decomposes AI output into fact / opinion / interpretation with importance scoring |
 | Per-claim verification | Verdict: supported / contradicted / mixed / unverified, with the sources found |
 | Scan comparison | `POST /scan/compare` + `faultline compare` — new/removed claims, verdict changes, trust score delta |
-| CI gate | `faultline compliance-report --ci` exits 1 when the scan's overall risk is high or critical, an article check in the report has failed, the report's domain checklist item has not passed, or the report score is below `--threshold`; `--strict` also fails on partly met article checks and on checklist items not assessed. Otherwise it exits 0. It reports what the scan found in one text, not an assessment of your AI system: an article the text says nothing about can still read COMPLIANT and counts in the score |
+| CI gate | `faultline compliance-report --ci` exits 1 when a stop rule is met, and names it: the overall risk of the text is high or critical (one contradicted claim is enough for high), or words of a prohibited practice or of a high-risk area are found. All rules: `docs/ci-integration.md`. It sorts the sentences of one text by the words in them and does not assess an AI system: an article the text can show nothing about reads "not assessed" |
 | Weakest-link detection | Finds the claim that most undermines the argument |
 | Claim dependency graph | Mermaid and Graphviz DOT visualizations |
 | Rules engine | YAML-defined rules; built-in PII, bias, toxicity rulesets |
@@ -150,19 +150,23 @@ npx @nxtg/faultline scan --input your-ai-output.txt --provider gemini
 
 > We moved the build to Node.js 22, which became the long-term support release in October 2024. The database now runs on PostgreSQL 17, released in September 2024. We also moved to Python 3.13, which removed the global interpreter lock by default.
 
-The output (excerpt; the wording, and sometimes a verdict, changes from run to run):
+The output (excerpt, addresses shortened; the wording, and sometimes a verdict, changes from run to run):
 
 ```
 Provider:     Google Gemini
 Overall Risk: HIGH
 
 --- Claim Verifications ---
-  [OK] c2: supported — Multiple search findings confirm that PostgreSQL 17 was officially released on September 26, 2024, directly supporting the claim. (confidence: 0.30)
-  [--] c1: unverified — First-person claim: the text does not name the speaker, so no source can be tied to them. (confidence: 0.30)
-  [!!] c3: contradicted — The search findings clearly refute the claim, showing that Python 3.13 made the removal of the global interpreter lock an optional, experimental feature rather than removing it by default. (confidence: 0.85)
+  [OK] c2: supported — Multiple search findings confirm that PostgreSQL 17 was officially released on September 26, 2024, directly supporting the claim.
+       Claim:  The database now runs on PostgreSQL 17, released in September 2024.
+       Source: postgresql.org, https://...
+  [--] c1: unverified — First-person claim: the text does not name the speaker, so no source can be tied to them.
+       Claim:  We moved the build to Node.js 22, which became the long-term support release in October 2024.
+       Source: nodesource.com, https://...
+  [!!] c3: contradicted — The search findings clearly refute the claim, showing that Python 3.13 made the removal of the global interpreter lock an optional, experimental feature rather than removing it by default.
+       Claim:  We also moved to Python 3.13, which removed the global interpreter lock by default.
+       Source: python.org, https://...
 ```
-
-The number after `confidence` does not say how sure the verdict is. It is a fixed value that belongs to the claim's EU AI Act category: 0.30 for an ordinary supported claim, 0.85 for an ordinary contradicted one.
 
 **Other providers:**
 
@@ -300,7 +304,7 @@ Input: AI-generated text / PDF / image
 
 ```
 packages/
-├── cli/                  # @nxtg/faultline (npm 0.13.0): CLI + scan engine
+├── cli/                  # @nxtg/faultline (npm 0.13.1): CLI + scan engine
 │   ├── cli/              # Commands: scan, guard, report, watch, critique, graph, weakest, compare…
 │   ├── providers/        # Gemini, Claude, OpenAI, Perplexity, Mock adapters
 │   ├── compliance/       # EU AI Act risk categories

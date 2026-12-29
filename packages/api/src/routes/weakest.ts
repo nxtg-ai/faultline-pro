@@ -22,6 +22,7 @@ interface ComplianceReport {
   [key: string]: unknown;
 }
 
+/** `confidenceScore`, `fragilityScore`: fixed values of the legal category, until 0.14.0 (docs/INTEGRATION.md). */
 interface ClaimFragility {
   claimId: string;
   claimText: string;

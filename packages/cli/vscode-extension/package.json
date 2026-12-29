@@ -58,7 +58,7 @@
           "minimum": 0,
           "maximum": 1,
           "default": 0,
-          "description": "Minimum confidence threshold (0.0-1.0). Claims below this are ignored."
+          "description": "Filters the legal sorting of the claims by a fixed value (0.0-1.0), not the verdicts. Will be removed in 0.14.0."
         },
         "faultline.rules": {
           "type": "array",
