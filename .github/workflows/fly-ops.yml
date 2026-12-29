@@ -4,6 +4,8 @@
 #
 #   inspect                 machines, volumes and status (read-only)
 #   secrets-list            secret NAMES and digests only (flyctl never shows values)
+#   key-same                is a provider key of the machine the one with this SHA-256 start?
+#                           answers same or not; prints no key and no hash of it
 #   scale-to-one            run exactly one machine: the ledgers are append-only
 #                           files, so a second machine would keep a second,
 #                           diverging copy of the spend and grounding totals
@@ -54,6 +56,7 @@ on:
           - keystore-audit
           - gemini-models-set
           - gemini-models-unset
+          - key-same
       spend_cap_usd:
         description: 'Monthly ceiling in USD for spend-cap-on, a whole number from 1 to 1000'
         required: false
@@ -69,6 +72,15 @@ on:
         type: string
       extraction_model:
         description: 'gemini-models-set: the extraction model (FAULTLINE_GEMINI_EXTRACTION_MODEL)'
+        required: false
+        type: string
+      key_name:
+        description: 'key-same: which provider key of the machine'
+        required: false
+        type: choice
+        options: [ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, PARALLEL_API_KEY]
+      key_sha12:
+        description: 'key-same: first 12 characters of the SHA-256 of the key to compare with'
         required: false
         type: string
 
@@ -324,6 +336,17 @@ jobs:
           process.stdout.write(JSON.stringify(result) + '\n');
           JS
           b64=$(base64 -w0 keystore-audit.js)
+          flyctl ssh console -a "$APP" -C "sh -c 'f=\$(mktemp) && echo $b64 | base64 -d > \"\$f\" && node \"\$f\"; rc=\$?; rm -f \"\$f\"; exit \$rc'"
+
+      - name: Is a provider key of the machine this one? (read-only; answers same or not, prints no key and no hash of it)
+        if: inputs.action == 'key-same'
+        env:
+          KEY_NAME: ${{ inputs.key_name }}
+          KEY_SHA12: ${{ inputs.key_sha12 }}
+        run: |
+          [[ "$KEY_NAME" =~ ^(ANTHROPIC|OPENAI|GEMINI|PARALLEL)_API_KEY$ ]] || { echo "key_name is not one of the list"; exit 1; }
+          [[ "$KEY_SHA12" =~ ^[0-9a-f]{12}$ ]] || { echo "key_sha12 must be 12 characters of 0-9a-f"; exit 1; }
+          b64=$(printf '%s' "const v=(process.env.$KEY_NAME||'').trim();console.log(JSON.stringify({key:'$KEY_NAME',set:v!=='',same:v!==''&&require('crypto').createHash('sha256').update(v).digest('hex').startsWith('$KEY_SHA12')}))" | base64 -w0)
           flyctl ssh console -a "$APP" -C "sh -c 'f=\$(mktemp) && echo $b64 | base64 -d > \"\$f\" && node \"\$f\"; rc=\$?; rm -f \"\$f\"; exit \$rc'"
 
       - name: Recent logs (buffer only, request lines)
