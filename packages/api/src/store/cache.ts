@@ -3,15 +3,20 @@ import { createHash, randomUUID } from 'node:crypto';
 import { isGroundingRedirect } from '@nxtg/faultline/evidence/grounding.js';
 import { DEFAULT_VERIFY_CAP, resolveVerifyCap } from '@nxtg/faultline/cli/verify-cap.js';
 
+import { PackedJson } from '../lib/packed-json.js';
+
 type ScanResult = Record<string, unknown>; // opaque — cache stores whatever scan() returns
 
 interface CacheEntry {
-  result: ScanResult;
+  result: PackedJson<ScanResult>;
   cachedAt: number;
   expiresAt: number;
   /** The scan id this entry's verdicts are billed under (see CacheHit.billedScanId). */
   billedScanId: string;
 }
+
+/** The most results kept; a newer one takes the place of the oldest. */
+const MAX_ENTRIES = 200;
 
 const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 
@@ -140,7 +145,7 @@ class ScanCache {
     }
     this._hits++;
     // Guarded on read, for /scan and /scan/deep alike: the stored entry is not rewritten.
-    return { result: abstainScanWithoutSource(entry.result), checkedAt: new Date(entry.cachedAt).toISOString(), billedScanId: entry.billedScanId };
+    return { result: abstainScanWithoutSource(entry.result.value()), checkedAt: new Date(entry.cachedAt).toISOString(), billedScanId: entry.billedScanId };
   }
 
   /**
@@ -167,7 +172,9 @@ class ScanCache {
     if (holdsGroundedResults(result)) return false;
     const key = cacheKey(caller, text, provider, verifyCap, requestedLimit);
     const now = Date.now();
-    this.store.set(key, { result, cachedAt: now, expiresAt: now + this.ttlMs, billedScanId });
+    this.store.delete(key);
+    this.store.set(key, { result: PackedJson.of(result), cachedAt: now, expiresAt: now + this.ttlMs, billedScanId });
+    if (this.store.size > MAX_ENTRIES) this.store.delete(this.store.keys().next().value!);
     return true;
   }
 
@@ -187,7 +194,7 @@ class ScanCache {
   }
 
   reset(): void {
-    this.store.clear();
+    this.flush();
     this._hits = 0;
     this._misses = 0;
   }
@@ -206,6 +213,7 @@ export function getScanCache(): ScanCache {
 }
 
 export function resetCache(): void {
+  instance?.flush();
   instance = new ScanCache(
     process.env.FAULTLINE_CACHE_TTL_MS
       ? Number(process.env.FAULTLINE_CACHE_TTL_MS)

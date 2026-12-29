@@ -46,6 +46,9 @@ function vr(
   return { claimId, status, explanation: `test:${status}`, sources: [], ...(apiError ? { apiError: true } : {}) };
 }
 
+/** The input text the claims of makeClaims(n) are extracted from: a claim whose number is not in the text is dropped (claim-grounding). */
+const textOf = (n: number) => makeClaims(n).map((c) => c.text).join(' ');
+
 function makeClaims(n: number) {
   return Array.from({ length: n }, (_, i) => ({
     id: `c${i + 1}`,
@@ -76,7 +79,7 @@ describe('--fail-on gate — fail closed on degraded verification', () => {
     mockExtractClaims.mockResolvedValue(makeClaims(3));
     mockVerifyClaim.mockImplementation(degradedVerify); // every claim hit a 429 -> never checked
     const f = join(tmpDir, 'draft.txt');
-    writeFileSync(f, 'Acme reported record revenue in Q3. The merger closed last year.');
+    writeFileSync(f, textOf(3));
     const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
 
     const { exitCode, output } = await main([
@@ -95,7 +98,7 @@ describe('--fail-on gate — fail closed on degraded verification', () => {
     mockVerifyClaim.mockImplementation((c: { id: string }) =>
       Promise.resolve({ ...vr('unverified', c.id, true), apiErrorReason: 'provider_out_of_credits' as const }));
     const f = join(tmpDir, 'draft.txt');
-    writeFileSync(f, 'Acme reported record revenue in Q3. The merger closed last year.');
+    writeFileSync(f, textOf(2));
     const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
 
     const { exitCode } = await main([
@@ -120,7 +123,7 @@ describe('--fail-on gate — fail closed on degraded verification', () => {
     mockExtractClaims.mockResolvedValue(makeClaims(2));
     mockVerifyClaim.mockImplementation((c: Claim) => claude.verifyClaim(c));
     const f = join(tmpDir, 'draft.txt');
-    writeFileSync(f, 'Acme reported record revenue in Q3. The merger closed last year.');
+    writeFileSync(f, textOf(2));
     const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
 
     try {
@@ -141,7 +144,7 @@ describe('--fail-on gate — fail closed on degraded verification', () => {
       ? { ...vr('unverified', c.id, true), apiErrorReason: 'provider_out_of_credits' as const }
       : vr('unverified', c.id, true)));
     const f = join(tmpDir, 'draft.txt');
-    writeFileSync(f, 'Acme reported record revenue in Q3. The merger closed last year.');
+    writeFileSync(f, textOf(2));
     const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
 
     await main(['scan', '--input', f, '--provider', 'mock', '--fail-on', 'high', '--history-dir', tmpDir]);
@@ -154,7 +157,7 @@ describe('--fail-on gate — fail closed on degraded verification', () => {
     mockExtractClaims.mockResolvedValue(makeClaims(2));
     mockVerifyClaim.mockImplementation(degradedVerify);
     const f = join(tmpDir, 'draft.txt');
-    writeFileSync(f, 'Some claim here. Another claim here.');
+    writeFileSync(f, textOf(2));
 
     const { exitCode, output } = await main([
       'scan', '--input', f, '--provider', 'mock', '--history-dir', tmpDir,
@@ -168,7 +171,7 @@ describe('--fail-on gate — fail closed on degraded verification', () => {
     mockExtractClaims.mockResolvedValue(makeClaims(2));
     mockVerifyClaim.mockImplementation(healthyVerify); // real verdicts, no apiError
     const f = join(tmpDir, 'draft.txt');
-    writeFileSync(f, 'Water boils at 100 degrees. The sky is blue.');
+    writeFileSync(f, textOf(2));
 
     const { exitCode, output } = await main([
       'scan', '--input', f, '--provider', 'mock', '--fail-on', 'high', '--history-dir', tmpDir,

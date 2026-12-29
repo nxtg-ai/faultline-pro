@@ -54,6 +54,12 @@ export function computeAttributionConfidence(record: ClaimRecord): number {
   return Math.min(100, score);
 }
 
+/** The most claims indexed, all callers together; the one indexed first goes first. */
+const MAX_RECORDS = 10_000;
+/** The most verdicts and sources kept of one claim, and the most changes of verdict in all. */
+const MAX_PER_CLAIM = 100;
+const MAX_CHANGES = 2_000;
+
 /**
  * The claim index is kept per caller (the same identity as the scan cache and
  * webhooks: API key plus, behind faultline-web's server key, the user). A
@@ -68,6 +74,13 @@ class ClaimIndex {
   private byId: Map<string, ClaimRecord> = new Map();
   private callerById: Map<string, string> = new Map();
   private verdictChanges: Array<{ caller: string; change: VerdictChange }> = [];
+
+  private dropOldest(): void {
+    const [key, record] = this.records.entries().next().value!;
+    this.records.delete(key);
+    this.byId.delete(record.id);
+    this.callerById.delete(record.id);
+  }
 
   /** The caller's own records. */
   private recordsOf(caller: string | null): ClaimRecord[] {
@@ -132,16 +145,18 @@ class ClaimIndex {
         this.records.set(key, record);
         this.byId.set(record.id, record);
         this.callerById.set(record.id, caller);
+        if (this.records.size > MAX_RECORDS) this.dropOldest();
       } else {
         const previousVerdict = existing.lastVerdict;
         existing.frequency += 1;
         existing.lastSeen = now;
         existing.verdicts.push({ scanId, status, timestamp: now });
+        if (existing.verdicts.length > MAX_PER_CLAIM) existing.verdicts.shift();
         existing.lastVerdict = status;
         // Merge new sources (deduplicate by uri)
         const existingUris = new Set(existing.sources.map((s) => s.uri));
         for (const s of newSources) {
-          if (!existingUris.has(s.uri)) {
+          if (!existingUris.has(s.uri) && existing.sources.length < MAX_PER_CLAIM) {
             existing.sources.push(s);
             existingUris.add(s.uri);
           }
@@ -159,6 +174,7 @@ class ClaimIndex {
             changedAt: now,
           };
           this.verdictChanges.push({ caller, change });
+          if (this.verdictChanges.length > MAX_CHANGES) this.verdictChanges.shift();
           fireWebhookEvent('claim.verdict_changed', {
             claim: existing.originalText,
             previousVerdict,

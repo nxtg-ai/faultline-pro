@@ -421,7 +421,7 @@ This is surfaced even when the gate otherwise passes, so teams are aware of the 
     cache: 'npm'
 ```
 
-**Use mock provider in unit test stages, real provider only at the merge gate.** Mock runs in milliseconds with no network calls; real providers add 5–30 seconds per scan depending on claim count.
+**Use mock provider in unit test stages, real provider only at the merge gate.** Mock runs in milliseconds with no network calls; a real provider adds 20 to 35 seconds for a scan of eight claims (hosted API, two texts, 2026-12-24).
 
 **SARIF output + GitHub Code Scanning** gives inline claim annotations on PRs. Use `--output-format sarif` and upload with `github/codeql-action/upload-sarif@v3`.
 

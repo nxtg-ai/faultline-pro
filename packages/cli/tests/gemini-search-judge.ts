@@ -15,6 +15,20 @@ export function requestKind(req: GeminiRequest): 'search' | 'judge' | 'extract' 
   return req.config?.responseSchema?.type === 'ARRAY' ? 'extract' : 'judge';
 }
 
+/** True for the request that asks for the context of a text's claims. Its schema is an array too, of objects with no claim text. */
+export function isContextCall(req: GeminiRequest): boolean {
+  const schema = req.config?.responseSchema;
+  return schema?.type === 'ARRAY' && !('text' in (schema.items?.properties ?? {}));
+}
+
+/** True for the question asked after a "contradicted" verdict: is the evidence about the same subject? */
+export function isSameSubjectQuestion(req: GeminiRequest): boolean {
+  return 'claimIsAbout' in (req.config?.responseSchema?.properties ?? {});
+}
+
+/** The answer to that question that leaves the verdict as it is. */
+export const SAME_SUBJECT = '{"claimIsAbout":"x","evidenceIsAbout":"x","same":"yes"}';
+
 /** What the fake search reports. Prose, so it can never be read as a verdict. */
 export const FINDINGS = 'archive.example: the record gives the date and the figure.';
 

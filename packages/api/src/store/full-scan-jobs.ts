@@ -1,4 +1,9 @@
-import { abstainScanWithoutSource, abstainWithoutSource, billingSummary, claimOrderOf, guardVerdict, isBillableVerdict, type BillingSummary } from '@nxtg/faultline/lib/verdict-guard.js';
+import { abstainWithoutSource, guardVerdict, type BillingSummary } from '@nxtg/faultline/lib/verdict-guard.js';
+import { claimsFrom, packedClaims } from '../lib/text-reader.js';
+import { PackedJson } from '../lib/packed-json.js';
+import { places, placesFor, type Place } from './places.js';
+import { BusyError } from '../lib/extraction-failure.js';
+import { factsOf, PackedResult, PackedVerdict, unpacked, type VerdictFacts } from './packed-verdicts.js';
 import { appendFileSync, existsSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -13,7 +18,8 @@ import {
 import type { ManagedScanCostEvent } from './costs.js';
 import { PROVIDER_BUDGET_EXHAUSTED, providerBudgetRefuses } from '../plugins/provider-spend-cap.js';
 import { registerAcceptedWork } from '../lib/payer-binding.js';
-import { isClaimLedgerUnavailable } from './claim-meter.js';
+import { getClaimMeter, isClaimLedgerUnavailable, isClaimMeterEnabled } from './claim-meter.js';
+import { jobRecordScanId } from '../lib/claim-meter.js';
 import { appendOnFreshLine, fsTruncate, readCompleteLines, repairFragmentTail, type LedgerAppend, type LedgerTruncate } from './jsonl-tail.js';
 
 /**
@@ -25,8 +31,16 @@ import { appendOnFreshLine, fsTruncate, readCompleteLines, repairFragmentTail, t
  * ESTIMATES live in memory for 30 minutes. They hold the extracted claims, so a
  * job verifies exactly what the user was priced for (no second extraction).
  *
- * JOBS live in memory while the process lives (24 h for a finished one). At most
- * FAULTLINE_FULL_MAX_RUNNING run at once; the rest wait FIFO as `queued`.
+ * JOBS live in memory while the process lives. A finished one stays for an hour after its
+ * owner fetched the result whole, and for 24 hours after its end when nobody came. At most
+ * FAULTLINE_FULL_MAX_RUNNING run at once; the rest wait as `queued`.
+ *
+ * MEMORY: estimates, waiting jobs, verdicts and results are kept as compressed JSON. An
+ * estimate takes a place in places.quotes, a job one in places.results for each hundred
+ * facts begun, from its start until its result ends (places.ts). Only time ends either:
+ * nothing promised is dropped to make room. When a result ends, the claims its owner was
+ * never shown are cancelled (cancelUnseen), and once at the start of the process for the
+ * jobs a restart ended (cancelAfterRestart).
  *
  * THE LEDGER (append-only JSONL on the faultline_ledgers volume, like
  * provider-spend.ts) receives one row per terminal job, so a deploy between a job
@@ -43,6 +57,9 @@ import { appendOnFreshLine, fsTruncate, readCompleteLines, repairFragmentTail, t
  * (`kind: 'served'`, job id, key id, claim ids, time) before the response is
  * sent. A restart keeps them, so a job that reads job_lost, or a finished job
  * whose result is gone, voids only the claims its owner was never shown.
+ *
+ * And a STARTED LINE (`kind: 'started'`: job id, key id, time) before a job is accepted:
+ * so a job that ran at a restart is known afterwards.
  *
  * TAIL RULE (N1, jsonl-tail.ts, shared with the claim meter). A line counts only
  * once its newline landed: hydration reads complete lines only, so a mark torn
@@ -64,25 +81,24 @@ type Tier = ManagedScanCostEvent['tier'];
 
 /** How long an estimate (and its extracted claims) is held. */
 export const ESTIMATE_TTL_MS = 30 * 60_000;
-/** How long a job id is answerable; older ids read as `410 job_expired`. */
+/** How long a finished job's result waits for its owner, from the job's end; later its id reads as `410 job_expired`. */
 export const JOB_RETENTION_MS = 24 * 3_600_000;
+/** How long it stays after its owner has fetched it whole. */
+export const FETCHED_RETENTION_MS = 3_600_000;
+/** How long started lines and served marks count, from the creation of their job: longer than any result is held. */
+const MARKS_MS = 48 * 3_600_000;
 /** The window of ledger rows kept in memory for the admin refund-rate report. */
 export const REFUND_WINDOW_DAYS = 7;
 /** A refund rate above this raises `fullScanRefunds.alert` (emma-soul condition 4). */
 export const REFUND_ALERT_RATE = 0.10;
 
-/**
- * Memory bound on held estimates. Each holds up to 50,000 characters of input plus
- * the claims extracted from it, on a 512 MB Fly machine, so both the count and the
- * held characters are capped; the oldest estimate is evicted first.
- */
-export const MAX_ESTIMATES = 1_000;
-export const MAX_ESTIMATE_CHARS = 10_000_000;
-
-const DEFAULT_MAX_RUNNING = 4;
+const DEFAULT_MAX_RUNNING = 8;
+/** Hundreds of facts at work at the same time, in all running jobs together. */
+const MAX_RUNNING_HUNDREDS = 80;
+/** A job that waited this long is passed by no smaller one. */
+const PASSED_MS = 10 * 60_000;
 const DEFAULT_LEDGER_PATH = '/var/log/faultline/full-scan-jobs.jsonl';
-const PRUNE_INTERVAL_MS = 10 * 60_000;
-const PRUNE_ON_ACCESS_MS = 60_000;
+const PRUNE_INTERVAL_MS = 60_000;
 /** A job id stamped this far in the future is not one we issued. */
 const CLOCK_SKEW_MS = 60_000;
 
@@ -126,6 +142,15 @@ export interface ClaimProgress {
   verdict?: VerificationResult;
 }
 
+/** What a job works from, as it is kept until the job runs. */
+export interface PackedInput {
+  text: PackedJson<string>;
+  /** Every extracted claim (packedClaims). */
+  claims: PackedJson;
+  /** Fact claim ids in extraction order. */
+  factIds: PackedJson<string[]>;
+}
+
 export interface FullScanEstimate {
   estimateId: string;
   keyId: string;
@@ -133,12 +158,13 @@ export interface FullScanEstimate {
   provider: string;
   createdAt: number;
   expiresAt: number;
+  /** Its place in places.quotes, until it is used or ends. */
+  place: Place;
   factClaims: number;
   notCheckable: number;
   units: number;
   /** The extracted claims and input; released to the job that starts from this estimate. */
-  claims?: Claim[];
-  text?: string;
+  input?: PackedInput;
   /** Set once a job started from this estimate. */
   startedBy?: { idempotencyKey: string; jobId: string };
 }
@@ -148,6 +174,8 @@ export interface FullScanJob {
   keyId: string;
   /** In memory only, and only while the job is queued or running. */
   userRef: string | null;
+  /** Whose share its places count against (lib/person.ts). In memory only. */
+  person?: string;
   estimateId: string;
   idempotencyKey: string;
   createdAt: number;
@@ -164,25 +192,27 @@ export interface FullScanJob {
   factClaims: number;
   /** Units charged at the estimate. Never recomputed. */
   charged: number;
-  /** Every extracted claim (the engine re-partitions them); released when the job ends. */
-  claims: Claim[];
-  text: string;
-  /** Fact claim ids in extraction order, aligned with `verdicts`. */
-  factIds: string[];
+  /** Released when the job runs (openInput) or ends. */
+  input?: PackedInput;
+  /** Fact claim ids in extraction order, aligned with `verdicts`; packed while the job waits. */
+  factIds: string[] | PackedJson<string[]>;
   /** Verdict per fact position; undefined until it lands. */
-  verdicts: Array<VerificationResult | undefined>;
+  verdicts: Array<PackedVerdict | VerificationResult | undefined>;
+  /** Its places in places.results. */
+  place: Place;
+  /** When its owner first had the finished job whole. */
+  fetchedAt?: number;
   status: FullScanJobStatus;
   controller: AbortController;
-  result?: FullScanResult;
+  result?: PackedResult | FullScanResult;
   finishedAt?: string;
   /** Set at finish: whether the terminal row reached the ledger, so a restart keeps it. */
   durable?: boolean;
   /**
-   * Called once when the job reaches a terminal status, with each fact claim's
-   * final state (the claim meter commits the served ones). Every terminal path
+   * Called once when the job reaches a terminal status. Every terminal path
    * runs through `finish`, including a job the queue finishes without running.
    */
-  onTerminal?: (job: FullScanJob, progress: ClaimProgress[]) => void;
+  onTerminal?: (job: FullScanJob) => void;
   /**
    * Called with each verdict as it lands, after the verdict guard and before the
    * verdict is stored, so before any GET, stop or result can show it: the claim
@@ -310,9 +340,15 @@ function positiveIntegerEnv(name: string, fallback: number): number {
   return Number.isInteger(n) && n >= 1 ? n : fallback;
 }
 
-/** Process-wide ceiling on running jobs. `FAULTLINE_FULL_MAX_RUNNING`, default 4. */
+/** Process-wide ceiling on running jobs. `FAULTLINE_FULL_MAX_RUNNING`, default 8. */
 export function maxRunningJobs(): number {
   return positiveIntegerEnv('FAULTLINE_FULL_MAX_RUNNING', DEFAULT_MAX_RUNNING);
+}
+
+/** When the result of a finished job ends. The two times are settings only so that a test hour can shorten them. */
+function endOfResult(job: Pick<FullScanJob, 'finishedAt' | 'fetchedAt'>): number {
+  const unfetched = Date.parse(job.finishedAt ?? '') + positiveIntegerEnv('FAULTLINE_FULL_RESULT_MS', JOB_RETENTION_MS);
+  return job.fetchedAt === undefined ? unfetched : job.fetchedAt + positiveIntegerEnv('FAULTLINE_FULL_FETCHED_MS', FETCHED_RETENTION_MS);
 }
 
 /** Where the terminal-job ledger lives. `FAULTLINE_FULL_JOBS_LEDGER` overrides. */
@@ -343,34 +379,50 @@ export function jobIdCreatedAt(jobId: string, now: number = Date.now()): number 
 const isTerminal = (status: FullScanJobStatus): status is TerminalStatus =>
   status === 'done' || status === 'stopped' || status === 'failed';
 
-const reasonOf = (verdict: VerificationResult): UnservedReason => verdict.apiErrorReason ?? 'provider_error';
+const reasonOf = (verdict: VerdictFacts): UnservedReason => verdict.apiErrorReason ?? 'provider_error';
+
+/** The job's fact claim ids, in the order of its verdicts. */
+export function factIdsOf(job: Pick<FullScanJob, 'factIds'>): string[] {
+  return job.factIds instanceof PackedJson ? job.factIds.value() : job.factIds;
+}
+
+/** What the counts need of the verdict at `index`; undefined until it lands. */
+export function verdictFacts(job: Pick<FullScanJob, 'verdicts'>, index: number): VerdictFacts | undefined {
+  const slot = job.verdicts[index];
+  if (slot === undefined) return undefined;
+  return slot instanceof PackedVerdict ? slot.facts : factsOf(slot).facts;
+}
 
 /**
  * A failed job served nothing (no result reached the caller), so every fact claim
  * is unserved: its own provider reason, `provider_error` when a verdict had landed
  * before the run threw, `not_attempted` when it never started.
  */
-function failedClaim(claimId: string, verdict: VerificationResult | undefined, refusedReason?: UnservedReason): ClaimProgress {
-  if (verdict === undefined) return { claimId, status: 'unserved', reason: refusedReason ?? 'not_attempted' };
-  const reason = verdict.apiError === true ? reasonOf(verdict) : 'provider_error';
-  return { claimId, status: 'unserved', reason, verdict };
+function failedClaim(claimId: string, facts: VerdictFacts | undefined, refusedReason?: UnservedReason): Omit<ClaimProgress, 'verdict'> {
+  if (facts === undefined) return { claimId, status: 'unserved', reason: refusedReason ?? 'not_attempted' };
+  return { claimId, status: 'unserved', reason: facts.apiError ? reasonOf(facts) : 'provider_error' };
 }
 
+/** Each fact claim's state. A verdict may stand in it packed (`unpacked` or `jsonStream` opens it). */
 function claimProgress(job: FullScanJob): ClaimProgress[] {
-  return job.factIds.map((claimId, i): ClaimProgress => {
-    // Guarded on read as well as on record: the GET view never serves a definite verdict without an openable source.
-    const recorded = job.verdicts[i];
-    const verdict = recorded === undefined ? undefined : abstainWithoutSource(recorded);
-    if (job.status === 'failed') return failedClaim(claimId, verdict, job.refusedReason);
-    if (verdict === undefined) {
-      if (!isTerminal(job.status)) return { claimId, status: 'pending' };
-      return { claimId, status: 'unserved', reason: job.ledgerUnavailable === true ? 'ledger_unavailable' : 'not_attempted' };
-    }
-    if (verdict.apiError === true) return { claimId, status: 'unserved', reason: reasonOf(verdict), verdict };
-    // A re-check the key's allowance refused was never checked: it says why.
-    if (verdict.recheckNotChecked !== undefined) return { claimId, status: 'unserved', reason: verdict.recheckNotChecked, verdict };
-    if (!isBillableVerdict(verdict)) return { claimId, status: 'unserved', reason: 'no_sourced_verdict', verdict };
-    return { claimId, status: 'served', verdict };
+  return factIdsOf(job).map((claimId, i): ClaimProgress => {
+    // Guarded as recorded, or here: the GET view never serves a definite verdict without an openable source.
+    const slot = job.verdicts[i];
+    const seen = slot === undefined ? undefined : slot instanceof PackedVerdict ? { facts: slot.facts, verdict: slot.json as unknown as VerificationResult } : factsOf(slot);
+    const { facts, verdict } = seen ?? {};
+    const state = ((): Omit<ClaimProgress, 'verdict'> => {
+      if (job.status === 'failed') return failedClaim(claimId, facts, job.refusedReason);
+      if (facts === undefined) {
+        if (!isTerminal(job.status)) return { claimId, status: 'pending' };
+        return { claimId, status: 'unserved', reason: job.ledgerUnavailable === true ? 'ledger_unavailable' : 'not_attempted' };
+      }
+      if (facts.apiError) return { claimId, status: 'unserved', reason: reasonOf(facts) };
+      // A re-check the key's allowance refused was never checked: it says why.
+      if (facts.recheckNotChecked !== undefined) return { claimId, status: 'unserved', reason: facts.recheckNotChecked };
+      if (!facts.billable) return { claimId, status: 'unserved', reason: 'no_sourced_verdict' };
+      return { claimId, status: 'served' };
+    })();
+    return verdict === undefined ? state : { ...state, verdict };
   });
 }
 
@@ -383,12 +435,17 @@ const ranAndFailed = (unserved: UnservedClaim[]): number =>
 
 /** The GET view of a job held in memory. */
 export function describeJob(job: FullScanJob): FullScanJobView {
+  return unpacked(packedView(job));
+}
+
+/** As describeJob, with verdicts and result packed as the job keeps them: what jsonStream writes is the same. */
+export function packedView(job: FullScanJob): FullScanJobView {
   const progress = claimProgress(job);
   const served = progress.filter((p) => p.status === 'served').length;
   const unserved = unservedOf(progress);
-  const withResult = job.result !== undefined && (job.status === 'done' || job.status === 'stopped');
-  const result = withResult ? abstainScanWithoutSource(job.result) : undefined;
-  const verifications = (result as { verifications?: unknown } | undefined)?.verifications;
+  const result = job.result !== undefined && (job.status === 'done' || job.status === 'stopped')
+    ? (job.result instanceof PackedResult ? job.result : PackedResult.of(job.result, job.verdicts, factIdsOf(job)))
+    : undefined;
   return {
     jobId: job.jobId,
     status: job.status,
@@ -401,8 +458,8 @@ export function describeJob(job: FullScanJob): FullScanJobView {
     // A job stopped by an unwritable usage row keeps no result (runFullScanJob).
     resultAvailable: job.status !== 'failed' && job.ledgerUnavailable !== true,
     durable: job.durable === true,
-    ...(withResult ? { result } : {}),
-    ...(verifications && typeof verifications === 'object' ? { billing: billingSummary(verifications, claimOrderOf(result)) } : {}),
+    ...(result !== undefined ? { result: result.members as unknown as FullScanResult } : {}),
+    ...(result?.billing !== undefined ? { billing: result.billing } : {}),
   };
 }
 
@@ -446,8 +503,8 @@ function tally<T>(items: T[], keyOf: (item: T) => string): Record<string, number
 
 /** The ledger row for a terminal job. Built from the view, so disk and GET cannot disagree. */
 export function ledgerRowFor(job: FullScanJob & { status: TerminalStatus; finishedAt: string }): FullScanLedgerRow {
-  const view = describeJob(job);
-  const servedVerdicts = view.progress.filter((p) => p.status === 'served' && p.verdict);
+  const view = packedView(job);
+  const servedVerdicts = view.progress.flatMap((p, i) => (p.status === 'served' ? [verdictFacts(job, i)!] : []));
   return {
     jobId: job.jobId,
     keyId: job.keyId,
@@ -458,7 +515,7 @@ export function ledgerRowFor(job: FullScanJob & { status: TerminalStatus; finish
     factClaims: job.factClaims,
     units: view.units,
     servedClaims: view.checked,
-    verdicts: tally(servedVerdicts, (p) => p.verdict!.status),
+    verdicts: tally(servedVerdicts, (facts) => facts.status),
     reasons: tally(view.unserved, (u) => u.reason) as Partial<Record<UnservedReason, number>>,
     unserved: view.unserved,
   };
@@ -470,6 +527,17 @@ function parseServedRow(line: string): FullScanServedRow | null {
     const valid = row.kind === 'served' && typeof row.jobId === 'string' && typeof row.keyId === 'string'
       && Array.isArray(row.claimIds) && row.claimIds.every((id) => typeof id === 'string');
     return valid ? (row as FullScanServedRow) : null;
+  } catch {
+    return null;
+  }
+}
+
+interface StartedLine { kind: 'started'; jobId: string; keyId: string; startedAt: string }
+
+function parseStartedLine(line: string): StartedLine | null {
+  try {
+    const row = JSON.parse(line) as Partial<StartedLine>;
+    return row.kind === 'started' && typeof row.jobId === 'string' && typeof row.keyId === 'string' ? (row as StartedLine) : null;
   } catch {
     return null;
   }
@@ -494,10 +562,11 @@ function parseLedgerRow(line: string): FullScanLedgerRow | null {
 /** Runs one job to a terminal status. Must not reject; a rejection fails the job. */
 export type FullScanJobRunner = (job: FullScanJob) => Promise<void>;
 
-/** FIFO queue with a process-wide ceiling on running jobs. */
+/** A queue with a ceiling on running jobs and on the facts they have together. First come, first served, but a smaller job may pass one that does not fit yet. */
 class FullScanRunQueue {
-  private waiting: Array<{ job: FullScanJob; run: FullScanJobRunner }> = [];
+  private readonly waiting: Array<{ job: FullScanJob; run: FullScanJobRunner; since: number }> = [];
   private running = 0;
+  private hundreds = 0;
 
   constructor(
     private readonly onCrash: (job: FullScanJob) => void,
@@ -515,7 +584,7 @@ class FullScanRunQueue {
   }
 
   enqueue(job: FullScanJob, run: FullScanJobRunner): void {
-    this.waiting.push({ job, run });
+    this.waiting.push({ job, run, since: Date.now() });
     this.pump();
   }
 
@@ -523,30 +592,37 @@ class FullScanRunQueue {
     return this.running;
   }
 
+  /** The first job that fits. One that has waited PASSED_MS is passed by none. */
+  private next(): { job: FullScanJob; run: FullScanJobRunner } | undefined {
+    for (let i = 0; i < this.waiting.length; i++) {
+      const { job, since } = this.waiting[i];
+      if (job.status !== 'queued') { this.waiting.splice(i--, 1); continue; } // stopped while waiting
+      if (this.hundreds + placesFor(job.factClaims) <= MAX_RUNNING_HUNDREDS) return this.waiting.splice(i, 1)[0];
+      if (Date.now() - since > PASSED_MS) return undefined;
+    }
+    return undefined;
+  }
+
   private pump(): void {
-    while (this.running < maxRunningJobs() && this.waiting.length > 0) {
-      const next = this.waiting.shift()!;
-      if (next.job.status !== 'queued') continue; // stopped while waiting
-      if (this.budgetRefuses(next.job)) {
-        next.job.refusedReason = PROVIDER_BUDGET_EXHAUSTED;
-        this.onRefused(next.job);
-        continue;
-      }
-      if (!this.canStart()) {
-        this.onRefused(next.job);
-        continue;
-      }
-      this.start(next.job, next.run);
+    while (this.running < maxRunningJobs()) {
+      const next = this.next();
+      if (next === undefined) return;
+      if (this.budgetRefuses(next.job)) next.job.refusedReason = PROVIDER_BUDGET_EXHAUSTED;
+      if (next.job.refusedReason !== undefined || !this.canStart()) this.onRefused(next.job);
+      else this.start(next.job, next.run);
     }
   }
 
   private start(job: FullScanJob, run: FullScanJobRunner): void {
+    const hundreds = placesFor(job.factClaims);
     job.status = 'running';
     this.running += 1;
+    this.hundreds += hundreds;
     run(job)
       .catch(() => this.onCrash(job))
       .finally(() => {
         this.running -= 1;
+        this.hundreds -= hundreds;
         this.pump();
       });
   }
@@ -585,8 +661,19 @@ function probeRow(): string {
 
 const scopeKey = (keyId: string, value: string): string => `${keyId}\u0000${value}`;
 
-const estimateChars = (estimate: FullScanEstimate): number =>
-  (estimate.text?.length ?? 0) + (estimate.claims ?? []).reduce((sum, c) => sum + c.text.length, 0);
+const personOfRef = (estimate: FullScanEstimate): string => scopeKey(estimate.keyId, estimate.userRef);
+
+/** One person has a full share; at `soonest` a place comes back. Not finite: only running scans hold them. */
+function tooManyOfOne(soonest: number): BusyError {
+  const seconds = Number.isFinite(soonest) ? Math.max(1, Math.ceil((soonest - Date.now()) / 1000)) : 600;
+  return new BusyError(seconds, 'You already have as many deep scans here as one person can. A quote ends after 30 minutes, a result one hour after you fetched it.');
+}
+
+/** Every place for `what` is taken; at `soonest` the first comes back. Not finite: only running scans hold them. */
+function noPlaceFor(what: string, soonest: number): BusyError {
+  const seconds = Number.isFinite(soonest) ? Math.max(1, Math.ceil((soonest - Date.now()) / 1000)) : 600;
+  return new BusyError(seconds, `Every place for ${what} is taken. Try again in about ${Math.ceil(seconds / 60)} min.`);
+}
 
 function emptyReasons(): Record<UnservedReason, number> {
   return Object.fromEntries(UNSERVED_REASONS.map((r) => [r, 0])) as Record<UnservedReason, number>;
@@ -605,7 +692,6 @@ export interface NewEstimate {
 
 class FullScanJobStore {
   private estimates = new Map<string, FullScanEstimate>();
-  private heldEstimateChars = 0;
   private jobs = new Map<string, FullScanJob>();
   /** (keyId, Idempotency-Key) → jobId, for jobs in memory and ledger rows issued under JOB_RETENTION_MS. */
   private idempotency = new Map<string, string>();
@@ -613,12 +699,15 @@ class FullScanJobStore {
   private activeByUser = new Map<string, string>();
   /** Terminal rows from the ledger (last REFUND_WINDOW_DAYS) plus this process's. */
   private ledgerRows = new Map<string, FullScanLedgerRow>();
+  /** Jobs an earlier process started and never ended: job id → key id (started lines without a row). */
+  private unfinished = new Map<string, string>();
   /** (keyId, jobId) → claim ids whose verdicts were returned to the owner (served marks on disk). */
   private served = new Map<string, Set<string>>();
   private writeFailures = 0;
+  /** Jobs whose cancellation could not be written whole, with their key: tried again at each prune. */
+  private readonly uncancelled = new Map<string, string>();
   /** Set when a failed append could not be cut back: the next append spoils the fragment first (jsonl-tail.ts). */
   private lineBroken = false;
-  private lastPrune = 0;
   private pruneTimer: ReturnType<typeof setInterval> | null = null;
   private readonly queue = new FullScanRunQueue(
     (job) => this.finish(job, 'failed'),
@@ -640,18 +729,71 @@ class FullScanJobStore {
 
   // Estimates
 
-  createEstimate(input: NewEstimate, now: number = Date.now()): FullScanEstimate {
-    this.pruneIfDue(now);
-    const estimate: FullScanEstimate = {
-      ...input,
-      estimateId: `fse_${hex32()}`,
-      createdAt: now,
-      expiresAt: now + ESTIMATE_TTL_MS,
+  /**
+   * A place for an estimate, taken before its text is read. Throws BusyError when `person`
+   * has a share of estimates already, or a deep scan of `facts` facts would find no place.
+   */
+  placeForEstimate(person: string | undefined, facts: number): Place {
+    this.assertRoomForResult(person, facts);
+    const place = places.quotes.take(1, person);
+    if (place !== undefined) return place;
+    const own = places.quotes.full(1, person) === 'share';
+    const soonest = Math.min(...[...this.estimates.values()].filter((e) => e.startedBy === undefined && (!own || personOfRef(e) === person)).map((e) => e.expiresAt));
+    throw own ? tooManyOfOne(soonest) : noPlaceFor('the price of a deep scan', soonest);
+  }
+
+  private assertRoomForResult(person: string | undefined, facts: number): void {
+    this.prune();
+    const full = places.results.full(placesFor(facts), person);
+    if (full === undefined) return;
+    const ends = [...this.jobs.values()].filter((job) => isTerminal(job.status) && (full === 'all' || job.person === person)).map(endOfResult);
+    throw full === 'all' ? noPlaceFor('the result of a deep scan', Math.min(...ends)) : tooManyOfOne(Math.min(...ends));
+  }
+
+  /** Hold an estimate in `place` (placeForEstimate). */
+  createEstimate({ claims, text, ...rest }: NewEstimate, place: Place, now: number = Date.now()): FullScanEstimate {
+    const input: PackedInput = {
+      text: PackedJson.of(text),
+      claims: packedClaims(claims),
+      factIds: PackedJson.of(partitionForFullScan(claims).facts.map((c) => c.id)),
     };
+    const estimate: FullScanEstimate = { ...rest, estimateId: `fse_${hex32()}`, createdAt: now, expiresAt: now + ESTIMATE_TTL_MS, place, input };
     this.estimates.set(estimate.estimateId, estimate);
-    this.heldEstimateChars += estimateChars(estimate);
-    this.evictEstimatesOverBudget();
     return estimate;
+  }
+
+  /** The result ends. From here on the job is answered from its ledger row, and what its owner was never shown is not billed. */
+  private forgetJob(job: FullScanJob): void {
+    this.jobs.delete(job.jobId);
+    job.place.free();
+    this.cancelUnseen(job.jobId, job.keyId);
+  }
+
+  /**
+   * Cancel the usage rows of a job's verdicts that its owner was never shown and can never
+   * see now. A claim a poll or stop returned (served marks) stays billed, and a row that was
+   * cancelled is not cancelled again. With the meter off nothing is written.
+   */
+  cancelUnseen(jobId: string, keyId: string): void {
+    if (!isClaimMeterEnabled()) return;
+    const scanId = jobRecordScanId(jobId);
+    const shown = this.servedClaimIds(jobId, keyId);
+    getClaimMeter().voidScan(keyId, scanId, new Date(), shown);
+    if (getClaimMeter().openUsage(keyId, scanId, shown).length > 0) this.uncancelled.set(jobId, keyId);
+    else this.uncancelled.delete(jobId);
+  }
+
+  /**
+   * Once, at the start of the process: the results of every earlier job are gone. Only jobs
+   * of the last 48 hours are looked at, for which every served mark was read back.
+   */
+  cancelAfterRestart(now: number = Date.now()): void {
+    const recent = (jobId: string): boolean => now - (jobIdCreatedAt(jobId, now) ?? 0) <= MARKS_MS;
+    for (const [jobId, keyId] of this.unfinished) this.cancelUnseen(jobId, keyId);
+    this.unfinished.clear();
+    for (const row of this.ledgerRows.values()) {
+      if (recent(row.jobId) && row.resultServedAt === undefined && !this.jobs.has(row.jobId)) this.cancelUnseen(row.jobId, row.keyId);
+    }
   }
 
   /** The estimate, or undefined when unknown or past its 30 minutes. */
@@ -665,16 +807,8 @@ class FullScanJobStore {
   }
 
   private dropEstimate(estimate: FullScanEstimate): void {
-    this.heldEstimateChars -= estimateChars(estimate);
+    estimate.place.free();
     this.estimates.delete(estimate.estimateId);
-  }
-
-  private evictEstimatesOverBudget(): void {
-    while (this.estimates.size > MAX_ESTIMATES || this.heldEstimateChars > MAX_ESTIMATE_CHARS) {
-      const oldest = this.estimates.values().next().value;
-      if (!oldest) return;
-      this.dropEstimate(oldest);
-    }
   }
 
   // Jobs
@@ -707,21 +841,33 @@ class FullScanJobStore {
     return jobId === undefined ? undefined : this.jobs.get(jobId);
   }
 
+  /** The places a deep scan of `facts` facts takes until its result ends. Throws BusyError when they are not there. */
+  placeForJob(person: string | undefined, facts: number): Place {
+    this.assertRoomForResult(person, facts);
+    return places.results.take(placesFor(facts), person)!;
+  }
+
+  /** Write down that this job starts, before anything is spent on it. False: it cannot be written, and the job must not start. */
+  recordStarted(jobId: string, keyId: string, now: Date = new Date()): boolean {
+    const line: StartedLine = { kind: 'started', jobId, keyId, startedAt: now.toISOString() };
+    return this.append(JSON.stringify(line) + '\n');
+  }
+
   /**
    * Create a queued job from an estimate. The estimate's claims and text move to
-   * the job (no second extraction), and the estimate is marked used.
+   * the job (no second extraction), and the estimate is marked used. `place` comes from
+   * placeForJob, `jobId` was written to the ledger before (recordStarted).
    */
   startJob(
     estimate: FullScanEstimate,
-    opts: { idempotencyKey: string; tier: Tier; spendCapTier: Tier },
+    opts: { jobId: string; idempotencyKey: string; tier: Tier; spendCapTier: Tier; person?: string; place: Place },
     now: number = Date.now(),
   ): FullScanJob {
-    const claims = estimate.claims ?? [];
-    const factIds = partitionForFullScan(claims).facts.map((c) => c.id);
     const job: FullScanJob = {
-      jobId: newJobId(now),
+      jobId: opts.jobId,
       keyId: estimate.keyId,
       userRef: estimate.userRef,
+      person: opts.person,
       estimateId: estimate.estimateId,
       idempotencyKey: opts.idempotencyKey,
       createdAt: now,
@@ -730,21 +876,29 @@ class FullScanJobStore {
       spendCapTier: opts.spendCapTier,
       factClaims: estimate.factClaims,
       charged: estimate.units,
-      claims,
-      text: estimate.text ?? '',
-      factIds,
-      verdicts: new Array(factIds.length).fill(undefined),
+      input: estimate.input,
+      factIds: estimate.input?.factIds ?? [],
+      verdicts: new Array(estimate.factClaims).fill(undefined),
+      place: opts.place,
       status: 'queued',
       controller: new AbortController(),
     };
-    this.heldEstimateChars -= estimateChars(estimate);
-    estimate.claims = undefined;
-    estimate.text = undefined;
+    // The job has the claims now; the estimate itself is held on, to answer estimate_used.
+    estimate.input = undefined;
+    estimate.place.free();
     estimate.startedBy = { idempotencyKey: opts.idempotencyKey, jobId: job.jobId };
     this.jobs.set(job.jobId, job);
     this.idempotency.set(scopeKey(job.keyId, job.idempotencyKey), job.jobId);
     this.activeByUser.set(scopeKey(job.keyId, estimate.userRef), job.jobId);
     return job;
+  }
+
+  /** The job's text and claims, for the run that starts now. The job keeps them no longer. */
+  openInput(job: FullScanJob): { text: string; claims: Claim[] } {
+    const input = job.input;
+    job.factIds = factIdsOf(job);
+    job.input = undefined;
+    return input === undefined ? { text: '', claims: [] } : { text: input.text.value(), claims: claimsFrom(input.claims) };
   }
 
   enqueue(job: FullScanJob, run: FullScanJobRunner): void {
@@ -762,7 +916,7 @@ class FullScanJobStore {
     // string uri included) is stored as an unserved provider error (refunded), never as given.
     // Only a well-formed verdict then has unopenable sources dropped, and a definite verdict
     // left with none is stored as unverified.
-    const claimId = job.factIds[index] ?? verdict?.claimId ?? '';
+    const claimId = factIdsOf(job)[index] ?? verdict?.claimId ?? '';
     // A re-check the key's allowance refused is not a verdict (status skipped, no provider
     // call): it is stored as the engine's fixed refusal, rebuilt from its reason alone.
     const refused = verdict?.coverageRecheck === true ? verdict.recheckNotChecked : undefined;
@@ -778,7 +932,8 @@ class FullScanJobStore {
       job.controller.abort();
       return;
     }
-    job.verdicts[index] = guarded;
+    const packed = PackedVerdict.of(guarded);
+    job.verdicts[index] = packed;
   }
 
   /**
@@ -793,23 +948,26 @@ class FullScanJobStore {
   }
 
   /** Move a job to a terminal status once, release its inputs and user-ref, and ledger it. */
-  finish(job: FullScanJob, status: TerminalStatus, result?: FullScanResult): void {
+  finish(job: FullScanJob, status: TerminalStatus, result?: FullScanResult, fromLanded = false): void {
     if (isTerminal(job.status)) return;
     job.status = status;
     job.finishedAt = new Date().toISOString();
-    if (result && status !== 'failed') job.result = result;
+    if (result && status !== 'failed') {
+      const packed = PackedResult.of(result, job.verdicts, factIdsOf(job), fromLanded);
+      job.result = packed;
+    }
     if (job.userRef !== null) {
       const key = scopeKey(job.keyId, job.userRef);
       if (this.activeByUser.get(key) === job.jobId) this.activeByUser.delete(key);
       job.userRef = null;
     }
-    job.claims = [];
-    job.text = '';
+    job.input = undefined;
+    if (Array.isArray(job.factIds)) job.factIds = PackedJson.of(job.factIds);
     job.durable = this.persist(ledgerRowFor(job as FullScanJob & { status: TerminalStatus; finishedAt: string }));
     const onTerminal = job.onTerminal;
     job.onTerminal = undefined;
     try {
-      onTerminal?.(job, claimProgress(job));
+      onTerminal?.(job);
     } catch {
       // A failing hook never changes the job's terminal status.
     }
@@ -847,16 +1005,15 @@ class FullScanJobStore {
    * never issued, so a job id never leaks across keys.
    */
   lookup(jobId: string, keyId: string, now: number = Date.now()): JobLookup {
-    this.pruneIfDue(now);
+    const held = this.jobs.get(jobId);
+    if (held && isTerminal(held.status) && endOfResult(held) <= now) this.forgetJob(held);
     const job = this.jobs.get(jobId);
-    if (job && !(isTerminal(job.status) && now - job.createdAt > JOB_RETENTION_MS)) {
-      return job.keyId === keyId ? { kind: 'job', job } : JOB_NOT_FOUND;
-    }
+    if (job) return job.keyId === keyId ? { kind: 'job', job } : JOB_NOT_FOUND;
     const createdAt = jobIdCreatedAt(jobId, now);
     const row = this.ledgerRows.get(jobId);
     if (row && row.keyId !== keyId) return JOB_NOT_FOUND;
     if (createdAt === null) return JOB_NOT_FOUND;
-    if (now - createdAt > JOB_RETENTION_MS) return JOB_EXPIRED;
+    if (now - (row === undefined ? createdAt : Date.parse(row.finishedAt)) > JOB_RETENTION_MS) return JOB_EXPIRED;
     return row ? { kind: 'row', row } : JOB_LOST;
   }
 
@@ -919,7 +1076,13 @@ class FullScanJobStore {
         this.hydrateServed(mark, now);
         continue;
       }
+      const started = parseStartedLine(line);
+      if (started) {
+        if (now - (jobIdCreatedAt(started.jobId, now) ?? 0) <= MARKS_MS) this.unfinished.set(started.jobId, started.keyId);
+        continue;
+      }
       const row = parseLedgerRow(line);
+      if (row) this.unfinished.delete(row.jobId);
       if (!row || Date.parse(row.finishedAt) < horizon) continue;
       this.ledgerRows.set(row.jobId, row);
       this.indexReplay(row, now);
@@ -927,10 +1090,10 @@ class FullScanJobStore {
     this.lineBroken = repairFragmentTail(path, truncateLedger);
   }
 
-  /** Keep a reloaded served mark while its job id is answerable. */
+  /** Keep a reloaded served mark as long as its job's result could be held. */
   private hydrateServed(mark: FullScanServedRow, now: number): void {
     const createdAt = jobIdCreatedAt(mark.jobId, now);
-    if (createdAt === null || now - createdAt > JOB_RETENTION_MS) return;
+    if (createdAt === null || now - createdAt > MARKS_MS) return;
     const key = scopeKey(mark.keyId, mark.jobId);
     const marked = this.served.get(key) ?? new Set<string>();
     for (const id of mark.claimIds) marked.add(id);
@@ -997,19 +1160,18 @@ class FullScanJobStore {
 
   // Memory bounds
 
-  private pruneIfDue(now: number): void {
-    if (now - this.lastPrune >= PRUNE_ON_ACCESS_MS) this.prune(now);
-  }
-
-  /** Drop expired estimates, terminal jobs and replay entries past retention, and ledger rows past the report window. */
+  /** Drop expired estimates, results past their time (their unseen claims are cancelled), replay entries, marks and ledger rows. */
   prune(now: number = Date.now()): void {
-    this.lastPrune = now;
     for (const estimate of [...this.estimates.values()]) {
       if (estimate.expiresAt <= now) this.dropEstimate(estimate);
     }
     for (const job of [...this.jobs.values()]) {
-      if (!isTerminal(job.status) || now - job.createdAt <= JOB_RETENTION_MS) continue;
-      this.jobs.delete(job.jobId);
+      if (isTerminal(job.status) && endOfResult(job) <= now) this.forgetJob(job);
+    }
+    // Before the marks go: without them a claim that was shown would be cancelled too.
+    for (const [jobId, keyId] of [...this.uncancelled]) {
+      if (now - (jobIdCreatedAt(jobId, now) ?? 0) <= MARKS_MS) this.cancelUnseen(jobId, keyId);
+      else this.uncancelled.delete(jobId);
     }
     for (const [key, jobId] of [...this.idempotency]) {
       const createdAt = jobIdCreatedAt(jobId, now);
@@ -1017,7 +1179,7 @@ class FullScanJobStore {
     }
     for (const key of [...this.served.keys()]) {
       const createdAt = jobIdCreatedAt(key.slice(key.lastIndexOf('\u0000') + 1), now);
-      if (createdAt === null || now - createdAt > JOB_RETENTION_MS) this.served.delete(key);
+      if (createdAt === null || now - createdAt > MARKS_MS) this.served.delete(key);
     }
     const horizon = now - REFUND_WINDOW_DAYS * 86_400_000;
     for (const row of [...this.ledgerRows.values()]) {
@@ -1034,6 +1196,12 @@ class FullScanJobStore {
   stopPruneTimer(): void {
     if (this.pruneTimer) clearInterval(this.pruneTimer);
     this.pruneTimer = null;
+  }
+
+  /** Free the places of everything held (the store is dropped). */
+  freePlaces(): void {
+    for (const estimate of this.estimates.values()) estimate.place.free();
+    for (const job of this.jobs.values()) job.place.free();
   }
 
   /** Abort every active job (tests). Their runners still finish them on this instance. */
@@ -1065,6 +1233,7 @@ export function stopFullScanJobPruning(): void {
  */
 export function resetFullScanJobStore(): void {
   store?.abortActive();
+  store?.freePlaces();
   store?.stopPruneTimer();
   store = null;
 }

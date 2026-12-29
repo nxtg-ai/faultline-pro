@@ -439,6 +439,12 @@ describe('ClaudeProvider', () => {
   });
 
   describe('extractJson edge cases', () => {
+    it('a claim that quotes a code block is read whole, not only what the block holds', async () => {
+      const claims = [{ id: 'c1', text: 'The page says ```json\n[1]\n``` is valid.', type: 'fact', importance: 5 }];
+      mockFetch.mockResolvedValueOnce(mockAnthropicResponse(JSON.stringify(claims)));
+      expect(await createClaudeProvider('test-key').extractClaims('Input')).toEqual(claims);
+    });
+
     it('should handle JSON with surrounding prose', async () => {
       const claims = [{ id: 'c1', text: 'Claim', type: 'fact', importance: 5 }];
       const withProse = 'Here are the claims:\n' + JSON.stringify(claims) + '\nEnd.';

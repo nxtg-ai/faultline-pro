@@ -1,3 +1,4 @@
+import { pushNewest } from './newest.js';
 export type RiskLevel = 'low' | 'medium' | 'high' | 'critical';
 
 interface ScanRecord {
@@ -30,7 +31,7 @@ class ScanAnalyticsStore {
   private records: ScanRecord[] = [];
 
   record(keyId: string, risk: RiskLevel): void {
-    this.records.push({ keyId, risk, timestamp: new Date().toISOString() });
+    pushNewest(this.records, { keyId, risk, timestamp: new Date().toISOString() });
   }
 
   getDashboard(): DashboardPayload {

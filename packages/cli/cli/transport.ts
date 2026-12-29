@@ -203,9 +203,12 @@ const NOT_A_SEARCH: ReadonlySet<string> = new Set(['gemini-grounding', 'doi-reso
  * not say so (24 test calls on 2026-12-24: right answers, a search reported once), so
  * false means there is nothing to look up, not that nobody searched.
  */
-export function searchRan(result: Pick<ScanResult, 'verifications'>): boolean {
+export function searchRan(result: Pick<ScanResult, 'verifications' | 'provider'>): boolean {
+  // Perplexity searches on every call, so any claim it checked had a search.
+  const always = /^perplexity/i.test(result.provider ?? '');
   return Object.values(result.verifications ?? {}).some((v) => {
     if (!v || typeof v !== 'object') return false;
+    if (always && v.apiError !== true) return true;
     if (v.searched === true) return true;
     const retriever = v.provenance?.retriever;
     if (retriever === 'doi-resolver') return false;
@@ -219,9 +222,11 @@ export function searchRan(result: Pick<ScanResult, 'verifications'>): boolean {
  * Whether verification on this configuration can retrieve live sources. For what a
  * finished scan did, ask searchRan.
  *
- * Only the gemini path calls a search tool during verify
- * (services/geminiService.ts, `googleSearch`). Every other
- * provider judges from the model's own knowledge and returns verdicts with no
+ * Two providers do. Gemini calls a search tool during verify
+ * (services/geminiService.ts, `googleSearch`). Perplexity searches the web on
+ * every call and returns the pages it used as `citations`, which
+ * providers/perplexity_provider.ts hands on as the verdict's sources. OpenAI and
+ * Claude judge from the model's own knowledge here and return verdicts with no
  * evidence behind them — a distinction invisible in the verdict itself, so it
  * has to be reported alongside.
  *
@@ -231,5 +236,5 @@ export function searchRan(result: Pick<ScanResult, 'verifications'>): boolean {
 export function isGrounded(provider?: string): boolean {
   const p = (provider ?? '').trim().toLowerCase();
   if (!p) return true;
-  return p.includes('gemini');
+  return p.includes('gemini') || p.includes('perplexity');
 }

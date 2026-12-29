@@ -367,7 +367,7 @@ describe('batchScan aggregateResults — riskOrder StringLiteral (HN14–HN15)',
   it('HN14: highestRisk is "critical" when 3+ claims are contradicted', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'hn14-'));
     try {
-      writeFileSync(join(dir, 'a.txt'), 'AI systems produce useful output results now.');
+      writeFileSync(join(dir, 'a.txt'), 'AI produces useful output always. Data confirms all results clearly now. Systems verify accuracy of content here.');
       // 3 claims all contradicted → calculateRisk returns 'critical'
       mockExtractClaims.mockResolvedValue(makeClaims([
         'AI produces useful output always.',

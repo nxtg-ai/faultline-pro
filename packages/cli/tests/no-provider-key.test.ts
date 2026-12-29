@@ -5,7 +5,7 @@
  * (providers/mock_provider.ts:29). Before this was fixed, a user who installed
  * the CLI and ran it with no API key fell back to mock implicitly, and got:
  *
- *   [OK] VERIFIED    Chocolate cures cancer and the Earth is flat
+ *   [OK] SUPPORTED    Chocolate cures cancer and the Earth is flat
  *        Mock verification: supported.
  *   Overall Risk: LOW
  *

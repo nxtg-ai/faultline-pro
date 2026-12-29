@@ -243,8 +243,8 @@ describe('batchScan — aggregateResults highestRisk', () => {
   it('MH14: highestRisk is medium when no critical/high scans exist', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'stryker-hs-'));
     try {
-      writeFileSync(join(dir, 'a.txt'), 'Mixed evidence claim text here in detail.');
-      writeFileSync(join(dir, 'b.txt'), 'Further mixed evidence about the subject.');
+      writeFileSync(join(dir, 'a.txt'), 'Verifiable claim number 1 about the subject matter here.');
+      writeFileSync(join(dir, 'b.txt'), 'Verifiable claim number 1 about the subject matter here.');
       mockExtractClaims.mockResolvedValue(makeClaims(1));
       mockVerifyClaim.mockResolvedValue(vr('mixed', 'c1'));
       const r = await batchScan(dir, 'mock');

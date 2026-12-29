@@ -1,4 +1,5 @@
 import { appendFile } from 'node:fs/promises';
+import { pushNewest } from './newest.js';
 import { existsSync, readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { getKeyStore } from '../store/keys.js';
@@ -345,7 +346,7 @@ class CostStore {
       (inputTokens / 1000) * rates.inputPer1k +
       (outputTokens / 1000) * rates.outputPer1k;
 
-    this.data.push({ keyId, tenantId, provider, date, estimatedTokens: totalTokens, estimatedCostUsd });
+    pushNewest(this.data, { keyId, tenantId, provider, date, estimatedTokens: totalTokens, estimatedCostUsd });
   }
 
   getCosts(filter?: CostFilter): ScanCost[] {
@@ -395,7 +396,7 @@ class CostStore {
   }
 
   recordManaged(event: ManagedScanCostEvent, ownerKeyId?: string): void {
-    this.managedData.push(ownerKeyId ? { ...event, ownerKeyId } : event);
+    pushNewest(this.managedData, ownerKeyId ? { ...event, ownerKeyId } : event);
   }
 
   getManagedEvents(days = 30): ManagedScanCostEvent[] {

@@ -9,6 +9,7 @@
  * 1.18.11.3).
  */
 import type { ClaimStatus, ProviderVote, VerificationResult } from '../types.js';
+import { hasFirstPersonWord, hasSpeakerReferent, normaliseForMatch, selfIntroducedName } from './claim-context.js';
 
 /** The only statuses a completed verdict may carry. `loading` and `skipped` are UI states, never verdicts. */
 export const VERDICT_STATUSES = ['supported', 'contradicted', 'mixed', 'unverified'] as const;
@@ -405,6 +406,122 @@ export function notCheckableVerdict<T extends VerificationResult>(result: T): T 
   delete (out as { noSourceAbstain?: boolean }).noSourceAbstain;
   return out;
 }
+
+/** The explanation a first-person claim carries when no source names its speaker. */
+export const FIRST_PERSON_NO_SPEAKER_SOURCE_EXPLANATION =
+  'First-person claim: no source names the speaker, so the sources may be about someone else.';
+
+/** The explanation a first-person claim carries when the text does not name its speaker. */
+export const FIRST_PERSON_NO_SPEAKER_EXPLANATION =
+  'First-person claim: the text does not name the speaker, so no source can be tied to them.';
+
+/**
+ * True when `text` holds `name` as whole words (Unicode-aware: no letter, digit
+ * or underscore right before or after), both normalised by normaliseForMatch,
+ * any case after the first letter, which must match exactly: "Ann" is not found
+ * in "Annual lab review", "Rose" not in "sales rose 4%", "Northwind Labs" is
+ * found in "NORTHWIND LABS said".
+ */
+function holdsName(text: string, name: string): boolean {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/ /g, '\\s+');
+  const pattern = new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, 'giu');
+  for (const m of normaliseForMatch(text).matchAll(pattern)) if (m[0][0] === name[0]) return true;
+  return false;
+}
+
+/**
+ * True when a source's title, excerpts or snippet holds `name` (holdsName:
+ * whole words, first letter exact). A copy of the text under check
+ * (`copyOfInput: true`, lib/self-copy.ts) never counts: the text naming its own
+ * speaker is not an independent source about them.
+ */
+export function sourceNames(source: unknown, name: string): boolean {
+  if (!source || typeof source !== 'object') return false;
+  if ((source as { copyOfInput?: unknown }).copyOfInput === true) return false;
+  const s = source as { title?: unknown; excerpts?: unknown; snippet?: unknown };
+  const texts: unknown[] = [s.title, s.snippet, ...(Array.isArray(s.excerpts) ? s.excerpts : [])];
+  return texts.some((t) => typeof t === 'string' && holdsName(t, name));
+}
+
+/**
+ * True when a claim is its writer speaking: a first-person word, "the author" as
+ * its subject, or a first-person source sentence. A citation claim never is.
+ */
+export function isFirstPersonClaim(claim: { text: string; citation?: unknown; firstPersonSource?: boolean }): boolean {
+  return !claim.citation && (hasFirstPersonWord(claim.text) || hasSpeakerReferent(claim.text) || claim.firstPersonSource === true);
+}
+
+/**
+ * The first-person gate, applied after the judge on every verify path (the
+ * verify runner, right after abstainWithoutSource). For a claim whose text has
+ * a first-person word outside quotation marks (lib/claim-context.ts
+ * hasFirstPersonWord), whose text refers to "the author", "the writer" or "the
+ * speaker" (hasSpeakerReferent), or whose source sentence is first person
+ * (`firstPersonSource`):
+ * - a supported, contradicted or mixed verdict stands only when at least one of
+ *   its sources' title, excerpts or snippet contains the claim's context
+ *   `subject` (the speaker's name, as whole words, first letter exact, any case
+ *   after it: holdsName). A copy of the text under check
+ *   (`copyOfInput: true`) never counts as such a source. With no context
+ *   subject, the name from a self-introduction in the claim text
+ *   (lib/claim-context.ts selfIntroducedName: "I'm Emma Sol, ...") is used the
+ *   same way. With no subject and no such name, or no such
+ *   source, it becomes `unverified` with a first-person explanation; its sources
+ *   and other fields are kept;
+ * - a not-checkable result becomes plain `unverified` with that explanation:
+ *   the `notCheckable` flag is removed, so the claim reads unverified rather
+ *   than "adds no risk".
+ * Anything else is returned as given: an API error (never checked) keeps its
+ * reason, an `unverified` verdict stays as it is, and a citation claim
+ * (`claim.citation`, its text built from the work's title and authors) is not gated. `unverified` is never
+ * billable (isBillableVerdict), and abstainWithoutSource leaves the result
+ * unchanged, so stores that re-apply it on read serve the same result.
+ */
+export function firstPersonVerdict<T extends VerificationResult>(
+  claim: { text: string; context?: { subject?: unknown }; citation?: unknown; firstPersonSource?: boolean },
+  result: T,
+): T {
+  if (!result || typeof result !== 'object' || result.apiError === true) return result;
+  // A citation claim's text is built from the work's fields (title, authors), not said by a speaker.
+  if (!claim || !isFirstPersonClaim(claim)) return result;
+  const notCheckable = isNotCheckable(result);
+  if (!notCheckable && !BILLABLE_STATUSES.has(result.status as string)) return result;
+  // With no context subject, a self-introduction in the claim ("I'm Emma Sol, ...") names the speaker.
+  const named = typeof claim.context?.subject === 'string' && claim.context.subject.trim() !== ''
+    ? claim.context.subject : selfIntroducedName(claim.text) ?? '';
+  const subject = normaliseForMatch(named);
+  if (!notCheckable && subject !== '' && Array.isArray(result.sources) && result.sources.some((s) => sourceNames(s, subject))) {
+    return result;
+  }
+  const out: T = {
+    ...result,
+    status: 'unverified',
+    explanation: subject === '' ? FIRST_PERSON_NO_SPEAKER_EXPLANATION : FIRST_PERSON_NO_SPEAKER_SOURCE_EXPLANATION,
+  };
+  delete (out as { notCheckable?: boolean }).notCheckable;
+  return out;
+}
+
+/** The explanation a claim carries when what spoke against it was about something else, or nobody can know what the claim is about. */
+export const OTHER_SUBJECT_EXPLANATION =
+  'The sources that disagree speak of another subject or another period, so they do not show that this statement is wrong. It is not confirmed either.';
+export const SUBJECT_UNKNOWN_EXPLANATION =
+  'The sources found give something else, but the text does not say clearly enough what this statement is about, so they do not show that it is wrong.';
+
+/**
+ * `result` for a claim the judge called contradicted from evidence about another
+ * subject or period ('no'), or one that does not say what it is about ('cannot
+ * tell'): `unverified`, with the sources kept so the reader can look. Never billed.
+ */
+export function otherSubjectVerdict<T extends VerificationResult>(result: T, answer: 'no' | 'cannot tell'): T {
+  return { ...result, status: 'unverified', explanation: answer === 'no' ? OTHER_SUBJECT_EXPLANATION : SUBJECT_UNKNOWN_EXPLANATION };
+}
+
+/** The same when the second opinion rests on what the model knows and no page it found says so. */
+export const KNOWN_RIGHT_NOTE = 'A second check holds the statement to be right from what the model knows, but found no page that says so. It is not called wrong.';
+
+/** Added to the explanation when the evidence disagrees with a claim the second opinion holds to be right. */
+export const SECOND_OPINION_NOTE = 'A second search found the statement to be right, so it is not called wrong. Look at the sources.';
 
 /** The explanation a citation claim carries when the reference gives no title and no DOI, so no search can tell which work it means. */
 export const REFERENCE_UNNAMED_EXPLANATION =

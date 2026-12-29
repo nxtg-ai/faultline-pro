@@ -10,7 +10,7 @@ Forensic verification of AI-generated claims. Extract atomic facts, verify again
 
 > **Release stage: alpha.** Usable today, with sharp edges. Verdict accuracy was measured on the hosted engine, not pre-registered: on 2026-11-06, 0.755 balanced accuracy [0.678, 0.829] on 193 labelled Factcheck-Bench claims (commit `ba11345`, judge model `gemini-2.5-flash`); four runs on that sample read 0.755 to 0.802. The production judge model changed on 2026-11-14 to `gemini-3.1-pro-preview`, and the hosted engine has not been re-measured since. On the same 193 claims, a pre-registered comparison that day, on a local API and not the hosted engine, measured `gemini-3.1-pro-preview` at 0.782 [0.709, 0.851]; it was not shown better than `gemini-2.5-flash` (paired difference +0.031 [-0.011, +0.076]), and a second pre-registered run that day on the same model is invalid under its pre-registration. The 0.755 figure is for the hosted path (Parallel search, Gemini judge), not for a local run on your own provider key. Anything may change before 1.0.
 
-Version in this repo: 0.12.6. The `faultline-mcp` bin first shipped in 0.12.0; 0.12.1 makes it refuse to answer without a key; 0.12.2 makes `scan --input` and `scan --file` run on the hosted API when `FAULTLINE_API_KEY` is set; 0.12.3 adds `faultline audit-report`, a client audit record of a saved scan; 0.12.4 makes your own Gemini key work again; 0.12.5 searches the web for each claim with it; 0.12.6 makes that search report what each page says. Check what npm serves with `npm view @nxtg/faultline version`.
+Version in this repo: 0.13.0. The `faultline-mcp` bin first shipped in 0.12.0; 0.12.1 makes it refuse to answer without a key; 0.12.2 makes `scan --input` and `scan --file` run on the hosted API when `FAULTLINE_API_KEY` is set; 0.12.3 adds `faultline audit-report`, a client audit record of a saved scan; 0.12.4 makes your own Gemini key work again; 0.12.5 searches the web for each claim with it; 0.12.6 makes that search report what each page says; 0.13.0 reads each sentence with the text around it and uses the status words of the API. Check what npm serves with `npm view @nxtg/faultline version`.
 
 ---
 
@@ -25,15 +25,17 @@ faultline scan --input report.txt
 Two things to know with your own Gemini key:
 
 - **Turn on billing for the key.** Without billing no claim is checked: Google refuses every request with web search (2026-12-24, 61 of 61). The scan still lists the claims and says why each was not checked.
-- **What a check costs your key:** each claim takes one search request, a second one when the first finds no page, and one judge request. A text with 8 claims costs about 0.22 USD at Google's list prices (0.028 USD a claim in a run of 183 checks, 2026-12-24, `gemini-3.5-flash-lite`), nearly all of it web searches past the 5,000 free ones a month. A claim no search finds a source for reads `unverified`.
+- **What a check costs your key:** each claim takes one search request, a second one when the first finds no page, and one judge request. A text with 8 claims costs about 0.22 USD at Google's list prices (0.028 USD a claim in a run of 183 checks, 2026-12-24, `gemini-3.5-flash-lite`), nearly all of it web searches past the 5,000 free ones a month. Since 0.13.0 one more short request asks for the context of the claims, less than one cent for a text of that size. A claim no search finds a source for reads `unverified`.
 
 With no provider key and no `FAULTLINE_API_KEY`, `scan` and `guard` say that nothing was checked and exit. They do not invent a verdict. `--provider mock` is the explicit, labelled-synthetic option for CI wiring.
 
 Check piped agent output and gate on the verdict:
 
 ```bash
-claude -p "..." | faultline guard --fail-on refuted
+claude -p "..." | faultline guard --fail-on contradicted
 ```
+
+`--fail-on contradicted` fails on a `CONTRADICTED` claim; `--fail-on unverified` also fails on `UNVERIFIED` and `MIXED`. The old values `refuted` and `unsupported` still work as aliases of `contradicted` and `unverified`, so existing CI configs do not break. A claim reads with the API's status word, upper-cased (`SUPPORTED`, `CONTRADICTED`, `MIXED`, `UNVERIFIED`); a check that did not run reads `UNCHECKED`, which is not a verdict.
 
 Set `FAULTLINE_API_KEY` to run `scan --input`, `scan --file` and `guard` on the hosted API (`https://faultline-api.fly.dev`) with server-side provider keys; no provider key is needed. The hosted API applies its own rules and threshold, so `--rules` and `--min-confidence` are refused there. The batch modes (`--dir`, `--templates`) run on your own provider key.
 
@@ -44,7 +46,7 @@ Set `FAULTLINE_API_KEY` to run `scan --input`, `scan --file` and `guard` on the 
 Faultline decomposes AI-generated text into atomic claims, then runs a four-phase forensic pipeline:
 
 1. **Extract** — Break text into atomic claims classified by type (fact, interpretation, opinion) and importance (1--5).
-2. **Verify** — Search the web for each claim and judge it on the sources found. Produce a verdict (supported, contradicted, mixed, unverified) with a calibrated confidence score. A claim with no source found reads unverified.
+2. **Verify** — Search the web for each claim and judge it on the sources found. Produce a verdict (supported, contradicted, mixed, unverified). A claim with no source found reads unverified.
 3. **Synthesize** — Score overall risk (Low / Medium / High / Critical). Detect the weakest-link claim. Map claim dependencies into a graph.
 4. **Refine** — Classify under EU AI Act risk tiers. Generate a critique of failed claims and an improved prompt that forces rigor.
 
@@ -56,12 +58,11 @@ Faultline decomposes AI-generated text into atomic claims, then runs a four-phas
 
 - Atomic claim extraction with type classification (fact / interpretation / opinion)
 - Checks up to 8 claims a scan against web sources
-- Confidence calibration (0--100)
 - Weakest-link detection — find the claim that most undermines the argument
 - Claim dependency graph (Mermaid output)
 - Cross-scan claim trending and frequency tracking
 - Verdict-change alerts (verified to unverified flips)
-- Claim attribution chain with provenance confidence score
+- Claim attribution chain: the scans a claim was seen in and the sources found
 
 ### Evidence and Sources
 
@@ -77,7 +78,7 @@ Faultline decomposes AI-generated text into atomic claims, then runs a four-phas
 ### Compliance
 
 - EU AI Act risk classification (Article 6/9/13/14/15, Annex III)
-- EU AI Act full PDF report generation (`POST /scan/eu-report`)
+- PDF of what a scan found, sorted by EU AI Act article (`POST /scan/eu-report`); no assessment of an AI system
 - SARIF output for GitHub Code Scanning
 
 ### Providers
@@ -143,7 +144,9 @@ Switch providers with `--provider <name>`. No code changes required.
 
 ## EU AI Act Compliance
 
-Faultline classifies AI outputs by EU AI Act risk tier. High-risk outputs (Article 6 / Annex III) receive article-level findings with recommended mitigations. `POST /scan/eu-report` generates an audit-ready PDF covering Articles 6, 9, 13, 14, and 15.
+Faultline classifies AI outputs by EU AI Act risk tier. High-risk outputs (Article 6 / Annex III) receive article-level findings with recommended mitigations. `POST /scan/eu-report` generates a PDF with sections for Articles 6, 9, 13, 14, and 15.
+
+**What they do not show.** These reports show what the scan found in one text, sorted by article. They are not an assessment of your AI system. An article the text says nothing about can still read COMPLIANT or PASS, and it counts in the score; read that as "nothing found in this text".
 
 The EU AI Act's high-risk AI system requirements take effect when the regulation enters force. Faultline maps each verified claim to the applicable risk tier and surfaces the triggered articles with evidence.
 
@@ -168,7 +171,7 @@ See [`examples/ci-integration.yml`](https://github.com/nxtg-ai/faultline-pro/blo
 
 ## MCP Server (`verify_claims`)
 
-This package also ships the `faultline-mcp` bin: an MCP stdio server with one tool, `verify_claims`, for Claude Code, Cursor and any MCP client. It is the server from `packages/mcp`, with the same tool contract as the hosted MCP endpoint at `POST https://faultline-api.fly.dev/mcp` (Streamable HTTP, `x-api-key` header). On a hosted scan the result also carries `billing`. The bin ships from `@nxtg/faultline@0.12.0`; the current release is `@nxtg/faultline@0.12.6`, and 0.12.1 and later refuse a call made without a key. 0.11.1 and earlier do not have the bin.
+This package also ships the `faultline-mcp` bin: an MCP stdio server with one tool, `verify_claims`, for Claude Code, Cursor and any MCP client. It is the server from `packages/mcp`, with the same tool contract as the hosted MCP endpoint at `POST https://faultline-api.fly.dev/mcp` (Streamable HTTP, `x-api-key` header). On a hosted scan the result also carries `billing`. The bin ships from `@nxtg/faultline@0.12.0`; the current release is `@nxtg/faultline@0.13.0`, and 0.12.1 and later refuse a call made without a key. 0.11.1 and earlier do not have the bin.
 
 **Run it with a key.** One command, nothing to install first. The MCP client starts the server over stdio and passes the key in its environment:
 
@@ -201,7 +204,9 @@ The key picks where the check runs:
 - Otherwise it runs in-process on your own provider key. Precedence: `FAULTLINE_PROVIDER`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `PERPLEXITY_API_KEY`. Gemini and Perplexity search the web. With only an OpenAI or Claude key, claims read unverified and the response says `grounded: false`.
 - With neither, and no provider named, `verify_claims` refuses: it returns an MCP tool error, "no key: nothing was verified", and checks nothing. Name `provider: "mock"` or set `FAULTLINE_PROVIDER=mock` for a demo; the `mock` result says `SYNTHETIC` and verifies nothing.
 
-Input: `text` (required), `max_claims` (a limit on claims with a verdict; `UNCHECKED` claims and coverage re-checks are always returned), `provider` (`gemini`, `openai`, `claude`, `perplexity`, `mock`). Each claim comes back `VERIFIED`, `REFUTED`, `UNSUPPORTED`, `MIXED` or `UNCHECKED`. `UNCHECKED` is not a verdict. `degraded: true` means some claims could not be checked. Audit records go to `.faultline/history` (`FAULTLINE_HISTORY_DIR` to move them, `FAULTLINE_MCP_NO_HISTORY=1` to switch them off).
+A very long text (from about 10 pages) can take longer than some assistants wait, often 60 seconds. Send a shorter text, or use `POST /scan`.
+
+Input: `text` (required), `max_claims` (a limit on claims with a verdict; `UNCHECKED` claims and coverage re-checks are always returned), `provider` (`gemini`, `openai`, `claude`, `perplexity`, `mock`). Each claim comes back `SUPPORTED`, `CONTRADICTED`, `MIXED`, `UNVERIFIED` (the API's status words, upper-cased; before 2026-12 these were `VERIFIED`, `REFUTED`, `UNSUPPORTED`) or `UNCHECKED`. `UNCHECKED` is not a verdict. A claim the sources do not address reads `UNVERIFIED` with `unchecked_reason: "not_verifiable"` and has no verdict. `degraded: true` means some claims could not be checked. Audit records go to `.faultline/history` (`FAULTLINE_HISTORY_DIR` to move them, `FAULTLINE_MCP_NO_HISTORY=1` to switch them off).
 
 ---
 
@@ -274,17 +279,21 @@ The [`examples/`](https://github.com/nxtg-ai/faultline-pro/tree/main/examples) d
 
 ## Pricing
 
-Read from https://faultline.nxtg.ai/pricing on 2026-10-01. That page is the source of truth, and the web app (a separate repo) enforces these limits.
+Read from https://faultline.nxtg.ai/pricing on 2026-12-23. That page is the source of truth, and the web app (a separate repo) enforces these limits.
 
 | | Free | Personal | Pro | Enterprise |
 |---|---|---|---|---|
 | **Price** | $0 | **$19/mo** | **$49/mo** | Custom |
 | Scans per month | 5 | 100 | 500 | Set in your contract |
-| Export | JSON and SARIF | Markdown and all export formats | PDF export | PDF export |
-| Providers | Default provider | Default provider | All providers | All providers |
-| Batch scan, team workspaces, notifications, API access | -- | -- | Yes | Yes |
-| SSO, audit trails, custom frameworks, dedicated support | -- | -- | -- | Yes |
-| Multi-model consensus | -- | -- | -- | Yes (server-enforced) |
+| Claims checked per scan | Up to 8 | Up to 8 | Up to 8 | Up to 8 |
+| Export | JSON and SARIF | Markdown and all export formats | PDF export | Everything in Pro |
+| Checked by | Google Gemini | Google Gemini | Google Gemini | Google Gemini, or multi-model consensus with OpenAI and Anthropic (server-enforced) |
+| Batch scan, scan analytics, team workspaces, notifications | -- | -- | Yes | Yes |
+| Audit trails, dedicated support | -- | -- | -- | Yes |
+
+A deep scan checks every factual claim and counts as 1 scan per 8 factual claims; you see the count before you confirm.
+
+**API key** (not part of a plan): issued by hand during alpha, request one at https://nxtg.ai/contact?ref=faultline-api-key. $10 a month with 100 billed claims included, then $0.10 per billed claim, up to 1,000 a month.
 
 The CLI is Apache-2.0. With no `FAULTLINE_API_KEY` set it runs in-process on your own provider key. The plan limits above apply to hosted scans, which run on Faultline's managed provider keys.
 

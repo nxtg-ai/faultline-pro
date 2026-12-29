@@ -18,6 +18,8 @@ import { engineVerifyCap, requireClaimHeadroom } from '../plugins/claim-meter.js
 import { enforceMonthlyCap } from '../plugins/usage-cap.js';
 import { enforceProviderSpendCap, resolveSpendCapTier } from '../plugins/provider-spend-cap.js';
 import { outboundUrlRefusal } from '../lib/outbound-url.js';
+import { isRefusedText, sendExtractionFailed } from '../lib/extraction-failure.js';
+import { personOf } from '../lib/person.js';
 import {
   getScheduleStore,
   getScheduleRunner,
@@ -88,9 +90,10 @@ export async function scheduleRoutes(fastify: FastifyInstance): Promise<void> {
       }
       try {
         const tier = resolveSpendCapTier(request.keyId, request.headers['x-user-tier']);
-        const schedule = getScheduleStore().create(request.body, keyId, tier);
+        const schedule = getScheduleStore().create(request.body, keyId, tier, personOf(request));
         return reply.status(201).send(schedule);
       } catch (err) {
+        if (isRefusedText(err)) return sendExtractionFailed(reply, err);
         return reply.status(400).send({ error: (err as Error).message });
       }
     },
@@ -233,10 +236,13 @@ export async function scheduleRoutes(fastify: FastifyInstance): Promise<void> {
       if (schedule.keyId !== (request.keyId ?? 'unknown')) {
         return reply.status(403).send({ error: 'Forbidden.' });
       }
+      if (getScheduleRunner().isAtWork(schedule.id)) {
+        return reply.status(409).send({ error: 'A run of this schedule is waiting or at work. No second one was started.' });
+      }
       // Fire-and-forget; runner will record result
       // A saved provider is held to the caller's plan, like a named one (provider-entitlement.ts).
       const run = { ...schedule, provider: entitledProvider(request, schedule.provider) ?? schedule.provider };
-      void getScheduleRunner().runSchedule(run).catch(() => undefined);
+      void getScheduleRunner().runSchedule(run, true).catch(() => undefined);
       return reply.status(202).send({
         message: 'Run triggered.',
         scheduleId: schedule.id,

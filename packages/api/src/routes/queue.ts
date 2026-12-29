@@ -1,3 +1,4 @@
+import { isRefusedText, sendExtractionFailed } from '../lib/extraction-failure.js';
 import type { FastifyInstance } from 'fastify';
 import { requireApiKey, isAdminRequest } from '../plugins/auth.js';
 import { engineVerifyCap, requireClaimHeadroom } from '../plugins/claim-meter.js';
@@ -5,6 +6,7 @@ import { enforceProviderSpendCap, resolveSpendCapTier } from '../plugins/provide
 import { getScanQueue, tierToPriority } from '../store/scan-queue.js';
 import { enforceMonthlyCap } from '../plugins/usage-cap.js';
 import { getKeyStore } from '../store/keys.js';
+import { personOf } from '../lib/person.js';
 import { ownsOrAdmin } from '../lib/ownership.js';
 import type { QueuePriority } from '../store/scan-queue.js';
 
@@ -58,8 +60,9 @@ export async function queueRoutes(fastify: FastifyInstance): Promise<void> {
       let item;
       try {
         const tier = resolveSpendCapTier(request.keyId, request.headers['x-user-tier']);
-        item = getScanQueue().enqueue(keyId, priority, text, provider, tier);
+        item = getScanQueue().enqueue(keyId, priority, text, provider, tier, personOf(request));
       } catch (err) {
+        if (isRefusedText(err)) return sendExtractionFailed(reply, err);
         return reply.status(503).send({ error: err instanceof Error ? err.message : String(err) });
       }
 
@@ -97,6 +100,7 @@ export async function queueRoutes(fastify: FastifyInstance): Promise<void> {
       if (!item || !ownsOrAdmin(request, item.keyId)) return reply.status(404).send({ error: 'Queue item not found.' });
 
       const position = item.status === 'pending' ? getScanQueue().getPosition(item.id) : null;
+      reply.raw.once('finish', () => getScanQueue().markFetched(item.id));
       return reply.send({ ...item, position });
     },
   );

@@ -7,6 +7,8 @@ import { recordProviderSpend } from '../store/provider-spend.js';
 import { classifyKeyId } from '../plugins/auth.js';
 import { withRecheckAllowance } from '@nxtg/faultline/lib/recheck-allowance.js';
 import { recheckAllowanceFor } from './claim-meter.js';
+import { BusyError } from './extraction-failure.js';
+import { places } from '../store/places.js';
 
 /**
  * Every engine call the API makes spends Faultline's own provider keys, so every
@@ -43,6 +45,10 @@ export interface ScanSpendContext {
   keyId: string;
   /** The tier label, when the route takes it from somewhere other than the key (the stream routes read the forwarded plan). */
   tier?: ManagedScanCostEvent['tier'];
+  /** Whose share of the scans at work it counts against (lib/person.ts). */
+  person?: string;
+  /** Its place was taken already: with others in one step, or as work in the background. */
+  placed?: boolean;
   /** When the work started, if earlier than this call (for example before a failover loop). */
   startTime?: number;
 }
@@ -61,8 +67,26 @@ interface ScanLike {
  * delivered, and the error is rethrown unchanged. A call that throws before any
  * provider reported usage (a missing provider key, say) is not recorded: with no
  * usage the cost would be a text-length estimate of money never spent.
+ *
+ * It takes its place first (withPlace), and is refused as `busy` before anything is
+ * spent when there is none.
  */
 export async function scanWithSpend<T extends ScanLike>(ctx: ScanSpendContext, run: () => Promise<T>): Promise<T> {
+  return ctx.placed === true ? scanAndRecord(ctx, run) : withPlace(ctx.person, () => scanAndRecord(ctx, run));
+}
+
+/** Run what asks a model in `n` of the places for that, taken in one step. Throws BusyError, before anything is spent, when they are not there. */
+export async function withPlace<T>(person: string | undefined, run: () => Promise<T>, n = 1): Promise<T> {
+  const place = places.scans.take(n, person);
+  if (place === undefined) throw new BusyError();
+  try {
+    return await run();
+  } finally {
+    place.free();
+  }
+}
+
+async function scanAndRecord<T extends ScanLike>(ctx: ScanSpendContext, run: () => Promise<T>): Promise<T> {
   const startTime = ctx.startTime ?? Date.now();
   // A metered key's free coverage re-checks are bounded across scans (recheckAllowanceFor).
   const { outcome, legs } = await captureOutcome(() => withRecheckAllowance(recheckAllowanceFor(ctx.keyId), run));

@@ -233,8 +233,13 @@ describe('isGrounded', () => {
     expect(isGrounded('Google Gemini')).toBe(true);
   });
 
+  it('recognises perplexity, which searches the web on every call and returns its citations', () => {
+    expect(isGrounded('perplexity')).toBe(true);
+    expect(isGrounded('Perplexity')).toBe(true);
+  });
+
   it('does not claim grounding for providers that judge from model knowledge', () => {
-    for (const p of ['openai', 'OpenAI', 'claude', 'perplexity', 'mock']) {
+    for (const p of ['openai', 'OpenAI', 'claude', 'mock']) {
       expect(isGrounded(p)).toBe(false);
     }
   });

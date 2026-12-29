@@ -23,6 +23,7 @@ vi.mock('@google/genai', () => ({
             candidates: [{ finishReason: 'STOP', groundingMetadata: { groundingChunks: [{ web: { title: 'G', uri: 'https://g.example/x' } }] } }],
           })(params);
         }
+        if (isSameSubjectQuestion(params)) return { text: SAME_SUBJECT, candidates: [{ finishReason: 'STOP' }] };
         if (prompt.includes('Retrieved sources')) return { text: '{"status":"contradicted","explanation":"j"}', candidates: [{ finishReason: 'STOP' }] };
         return { text: JSON.stringify([{ id: 'c1', text: 'The Eiffel Tower was completed in 1889.', type: 'fact', importance: 4 }]), candidates: [{ finishReason: 'STOP' }] };
       },
@@ -30,7 +31,7 @@ vi.mock('@google/genai', () => ({
   },
 }));
 
-import { requestKind, searchThenJudge } from './gemini-search-judge';
+import { SAME_SUBJECT, isContextCall, isSameSubjectQuestion, requestKind, searchThenJudge } from './gemini-search-judge';
 import { scan } from '../cli/scan';
 import { scanLocal } from '../cli/local-scan';
 import { parseGroundingMode, groundingFromEnv } from '../cli/grounding';
@@ -125,14 +126,14 @@ describe('scan() in the parallel mode', () => {
     expect(sdk.prompts.some((p) => p.includes('Excerpt: Completed 1889.'))).toBe(true);
   });
 
-  it('google (the default) is one Google search and one judge request without it, with no Parallel search', async () => {
+  it('google (the default) is one Google search and one judge request without it, after the extraction and the context call, with no Parallel search', async () => {
     const result = await scan(TEXT, 'gemini');
     expect(Object.values(result.verifications).length).toBeGreaterThan(0);
     expect(Object.values(result.verifications)[0]).toMatchObject({
       status: 'supported', sources: [{ title: 'G', uri: 'https://g.example/x' }], provenance: { retriever: 'gemini-grounding' },
     });
     expect(googleSearchCalls()).toBe(1);
-    expect(sdk.configs.map((config) => requestKind({ config }))).toEqual(['extract', 'search', 'judge']);
+    expect(sdk.configs.map((config) => isContextCall({ config }) ? 'context' : requestKind({ config }))).toEqual(['extract', 'context', 'search', 'judge']);
     expect(mockFetch).not.toHaveBeenCalled();
   });
 

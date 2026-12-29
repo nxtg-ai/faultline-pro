@@ -38,7 +38,8 @@ vi.mock('@google/genai', () => ({
         if (kind === 'search') sdk.groundedCalls += 1;
         // The claim about the Eiffel Tower has its search, or its judge, stopped at the ceiling. What
         // arrived still reads as a whole answer: findings with a source, or a verdict.
-        const cut = kind === sdk.cut && String(req.contents).includes('Eiffel');
+        // Matched on the claim itself: the other claim's requests name the tower too, as its context.
+        const cut = kind === sdk.cut && String(req.contents).includes('Claim: "The Eiffel');
         const reply = await searchThenJudge({
           text: '{"status":"supported","explanation":"Matches the record."}',
           usageMetadata,

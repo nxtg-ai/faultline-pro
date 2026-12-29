@@ -7,7 +7,8 @@ import { recordProviderSpend } from '../store/provider-spend.js';
 import { classifyKeyId } from '../plugins/auth.js';
 import { getProvider } from '@nxtg/faultline/providers/registry.js';
 import type { LLMProvider } from '@nxtg/faultline/providers/base_provider.js';
-import { captureOutcome } from '../lib/scan-spend.js';
+import { captureOutcome, withPlace } from '../lib/scan-spend.js';
+import { scanPersonOf } from '../lib/person.js';
 import type { Claim, VerificationResult } from '@nxtg/faultline/types.js';
 
 interface CritiqueRequestBody {
@@ -144,7 +145,7 @@ export async function critiqueRoutes(fastify: FastifyInstance): Promise<void> {
       // No failed claims means no LLM call, so there is no spend to ledger.
       const critiqueResult: CritiqueResult = failedClaims.length === 0
         ? { critique: '', improvedPrompt: '' }
-        : await runCritiqueWithSpend(provider, providerName, request.keyId ?? 'unknown', text, failedClaims);
+        : await withPlace(scanPersonOf(request), () => runCritiqueWithSpend(provider, providerName, request.keyId ?? 'unknown', text, failedClaims));
 
       return reply.status(200).send(buildCritiqueAnalysis(claims, verifications, critiqueResult));
     },

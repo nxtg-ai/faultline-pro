@@ -46,18 +46,18 @@ describe('ScanStore — uncovered branches (store/scans.ts)', () => {
     expect(store.size).toBe(2);
   });
 
-  it('SS3: record() overflow eviction — 1001st record evicts oldest (line 24 if-branch)', () => {
+  it('SS3: record() overflow eviction — 201st record evicts oldest (line 24 if-branch)', () => {
     const store = getScanStore();
-    // Fill to MAX (1000) + 1 to trigger shift()
-    for (let i = 0; i < 1001; i++) {
+    // Fill to MAX (200) + 1 to trigger shift()
+    for (let i = 0; i < 201; i++) {
       store.record('k1', `text-${i}`, { index: i });
     }
-    // Still capped at 1000
-    expect(store.size).toBe(1000);
+    // Still capped at 200
+    expect(store.size).toBe(200);
     // First entry (text-0) should be gone — oldest evicted
     const all = store.list(undefined, 1000);
     expect(all.some((s) => s.text === 'text-0')).toBe(false);
-    expect(all.some((s) => s.text === 'text-1000')).toBe(true);
+    expect(all.some((s) => s.text === 'text-200')).toBe(true);
   });
 
   it('SS4: list() without keyId returns all scans (line 29 false-branch)', () => {

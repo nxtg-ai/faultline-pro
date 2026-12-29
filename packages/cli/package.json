@@ -1,6 +1,6 @@
 {
   "name": "@nxtg/faultline",
-  "version": "0.12.6",
+  "version": "0.13.0",
   "description": "AI claim verification CLI. Paste what an AI told you: Faultline pulls out the factual claims, checks up to 8 against web sources, shows the pages it found, and scores the risk.",
   "type": "module",
   "bin": {

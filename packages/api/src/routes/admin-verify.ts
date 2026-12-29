@@ -21,7 +21,7 @@ import type { Retriever } from '@nxtg/faultline/providers/base_provider.js';
 import { PARALLEL_SEARCH_MODES } from '@nxtg/faultline/providers/parallel_search_retriever.js';
 import { parallelRetrieverFromEnv } from '@nxtg/faultline/providers/parallel_search_cache.js';
 import type { GroundingMode } from '@nxtg/faultline/cli/grounding.js';
-import { captureOutcome, withSearchLabel } from '../lib/scan-spend.js';
+import { captureOutcome, withSearchLabel, withPlace } from '../lib/scan-spend.js';
 import { requestGrounding } from '../lib/grounding.js';
 import { isGroundedGeminiLeg } from '../store/grounding-allowance.js';
 import type { Claim, ClaimStatus, VerificationResult } from '@nxtg/faultline/types.js';
@@ -394,7 +394,7 @@ export async function adminVerifyRoutes(fastify: FastifyInstance): Promise<void>
         : null;
 
       const startMs = Date.now();
-      const runs = await mapWithConcurrency(claims, VERIFY_CLAIMS_CONCURRENCY, (claim) => verifyOne(provider, providerName, claim, retriever));
+      const runs = await withPlace(undefined, () => mapWithConcurrency(claims, VERIFY_CLAIMS_CONCURRENCY, (claim) => verifyOne(provider, providerName, claim, retriever)));
       recordBatchSpend(runs, claims, providerName, request.keyId ?? 'unknown', startMs);
 
       return reply.status(200).send({

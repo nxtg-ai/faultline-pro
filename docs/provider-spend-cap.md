@@ -71,7 +71,7 @@ These run with no request, so the route gate cannot see them at run time. The ru
    - Scheduled job: `lastError: "provider_budget_exhausted"`, the next run time moves on, `runCount` does not change, and a `job.failed` webhook event carries the same reason.
    - Schedule: a history entry with `error: "provider_budget_exhausted"`, a `scan.failed` notification, and the skipped run does not count toward `maxRuns`.
    - Bulk ZIP (`POST /scan/bulk`): the check runs before each file. Once it refuses, that file and every remaining one get `status: "failed"`, `error: "provider_budget_exhausted"`, and the job completes. Files already scanned keep their results.
-   - Queued full scan (`POST /scan/full`): at most `FAULTLINE_FULL_MAX_RUNNING` jobs run (default 4) and the rest wait. The check runs when a waiting job would start. A refused job ends `failed` without a provider call, fully refunded, with every claim unserved under reason `provider_budget_exhausted`; admin `GET /usage` counts it in `fullScanRefunds.reasons`.
+   - Queued full scan (`POST /scan/full`): at most `FAULTLINE_FULL_MAX_RUNNING` jobs run (default 8) and the rest wait. The check runs when a waiting job would start. A refused job ends `failed` without a provider call, fully refunded, with every claim unserved under reason `provider_budget_exhausted`; admin `GET /usage` counts it in `fullScanRefunds.reasons`.
 3. An entry created before tiers were stored has none. It counts as capped, so it is skipped while the budget is spent.
 4. Paid tiers run as before, and nothing is skipped while enforcement is off.
 

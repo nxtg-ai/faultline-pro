@@ -66,6 +66,12 @@ describe('geminiService.ts — cleanJson branches + verifyClaim fallbacks', () =
     expect(result.explanation).toContain('spherical');
   });
 
+  it('a claim that quotes a code block is read whole, not only what the block holds', async () => {
+    const claims = [{ id: 'c1', text: 'The page says ```json\n[1]\n``` is valid.', type: 'fact', importance: 3 }];
+    mockGenerateContent.mockResolvedValue({ text: JSON.stringify(claims) });
+    expect(await extractClaims('The page says so.', 'test-key')).toMatchObject(claims);
+  });
+
   it('GS2: cleanJson fallback path when response has no JSON delimiters (line 42)', async () => {
     // Text with no { or [ → cleanJson strips ```json markers and trims → JSON.parse fails
     // → the claim is reported as not checked

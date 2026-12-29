@@ -22,11 +22,56 @@ export interface Claim {
    * ranked after every extracted claim under the verify cap.
    */
   coverageRecheck?: boolean;
+  /**
+   * What the claim depends on from elsewhere in the text: who or what it is
+   * about, the group or place it is limited to, its time frame, and the baseline
+   * of a comparison. It comes from a second, separate context call and is kept only
+   * after a code check that each field is an exact substring of the text. When set, the search query and the judge prompt carry
+   * it; when absent, both are exactly as before. The claim text itself is never
+   * rewritten. A first-person claim is reported unverified unless a source names
+   * its `subject` (verdict-guard.ts firstPersonVerdict).
+   */
+  context?: ClaimContext;
+  /**
+   * Set by the scan, never by a model: the input sentence this claim was taken
+   * from holds its own markdown link or bare URL. The judge prompt then says a
+   * different number in that source contradicts the claim. Absent otherwise,
+   * and the judge request is exactly as before.
+   */
+  ownLink?: boolean;
+  /**
+   * Set by code (scan.ts markFirstPersonSources), never by a model: the input
+   * sentence this claim was extracted from speaks in the first person. The
+   * first-person gate reads it as well as the claim text, so a claim the model
+   * rewrote into the third person ("our fleet" -> "the fleet", "I work" -> "The
+   * author works") is still gated. The sentence is found by
+   * sentenceIndexesOfClaimWithFallback (content-word fallback included).
+   */
+  firstPersonSource?: boolean;
+  /**
+   * Set by code (scan.ts markSourceSentences), never by a model: the input
+   * sentence(s) this claim was extracted from, each with the sentences next to
+   * it. The self-copy guard (lib/self-copy.ts) uses them to tell a copy of the
+   * text under check from independent evidence.
+   */
+  sourceSentences?: Array<{ sentence: string; neighbours: string[] }>;
   // P-08b NOTE (TQ-003): Add `dependencies?: string[]` — array of claim IDs that this
   // claim logically depends on being true. Required for true weakest-chain traversal and
   // full claim-graph visualization. Deferred from Kaggle branch to avoid complicating
   // the stash/merge decision. Extraction prompts for all three providers will need updating
   // to identify logical dependencies when this is added.
+}
+
+/** A claim's context fields (Claim.context). Each is text copied from the customer's text. */
+export interface ClaimContext {
+  /** Who or what the claim is about, when its own text does not name it. */
+  subject?: string;
+  /** The group, place or condition the claim is limited to. */
+  scope?: string;
+  /** The claim's time frame. */
+  time?: string;
+  /** What a comparison or change in the claim is measured against. */
+  baseline?: string;
 }
 
 /**
@@ -71,6 +116,15 @@ export interface Source {
    * model's reply; `snippet` above is model-derived and is not evidence.
    */
   evidence?: SourceEvidence;
+  /**
+   * Set by the self-copy guard (lib/self-copy.ts): this result is a copy of the
+   * text under check (it holds the claim's source sentence and a neighbouring
+   * sentence verbatim), so it was not shown to the judge and did not count as
+   * evidence. Shown so the reader can see why.
+   */
+  copyOfInput?: boolean;
+  /** "copy of the text under check" when copyOfInput is set. */
+  note?: string;
 }
 
 /**
@@ -298,6 +352,13 @@ export interface VerificationResult {
    * referenceNotFoundVerdict). Never billed. Absent on every other result.
    */
   referenceNotFound?: boolean;
+  /**
+   * What the verdict rests on, as labels from a fixed list set by code
+   * (lib/disposition.ts): `first_person`, `speaker_own_account`, `copy_set_aside`,
+   * `no_source_found`, `subject_not_named_in_sources`, `independent_source`. It
+   * never changes `status`. Absent on a claim that was not checked.
+   */
+  disposition?: Array<{ kind: 'first_person' | 'speaker_own_account' | 'copy_set_aside' | 'no_source_found' | 'subject_not_named_in_sources' | 'independent_source'; url?: string }>;
   /**
    * Google Search Suggestions for the grounded prompt behind this verdict,
    * passed through unaltered from `candidates[0].groundingMetadata`. Google's

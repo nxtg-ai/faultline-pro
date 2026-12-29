@@ -69,6 +69,34 @@ describe('the request', () => {
     expect(body.objective).toMatch(/confirms it, and evidence that refutes/);
   });
 
+  it('leaves addresses out of the search and reads a link as its text; an address alone is searched as it stands', () => {
+    const body = (t: string) => new ParallelSearchRetriever('k').requestBody(t) as { objective: string; search_queries: string[] };
+    for (const [text, words] of [
+      ['The mill had 29 looms. [https://mill.example/report-2024.htm]', 'mill 29 looms'],
+      ['Sales [grew 40%](https://mill.example/a) in 2025.', 'Sales grew 40% 2025'],
+    ]) {
+      expect(body(text!).search_queries).toEqual([words]);
+      expect(body(text!).objective).not.toMatch(/https?:|\[/);
+    }
+    expect(body('https://mill.example/report').search_queries).toEqual(['https://mill.example/report']);
+  });
+
+  it('looks up a question with the queries given, under the same ceiling, and fails like any search', async () => {
+    mockFetch.mockResolvedValueOnce(json(RESULTS));
+    const r = new ParallelSearchRetriever('pk-1');
+    expect((await r.lookUp('When was the tower completed?', ['tower completion year'])).length).toBeGreaterThan(0);
+    const body = JSON.parse(String((mockFetch.mock.calls[0] as [string, RequestInit])[1].body));
+    expect(body).toEqual({
+      objective: 'When was the tower completed? Find the primary source that states it, for exactly this subject and time.',
+      search_queries: ['tower completion year'],
+      mode: 'advanced',
+      max_chars_total: 12000,
+      advanced_settings: { max_results: 8, excerpt_settings: { max_chars_per_result: 1500 } },
+    });
+    mockFetch.mockResolvedValueOnce(json({ results: [] }));
+    await expect(r.lookUp('q', ['q'])).rejects.toThrow();
+  });
+
   it('takes the mode from FAULTLINE_PARALLEL_MODE, an option over it, and an unknown value as advanced', async () => {
     process.env.FAULTLINE_PARALLEL_MODE = 'fast';
     expect(new ParallelSearchRetriever('k').mode).toBe('fast');

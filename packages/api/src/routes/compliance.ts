@@ -10,6 +10,9 @@ import { scanInRequestMode } from '../lib/grounding.js';
 import { commitClaims, engineVerifyCap, reserveClaims } from '../plugins/claim-meter.js';
 import { isClaimLedgerUnavailable } from '../store/claim-meter.js';
 import { scanWithSpend } from '../lib/scan-spend.js';
+import { scanPersonOf } from '../lib/person.js';
+import { isExtractionError } from '@nxtg/faultline/providers/extraction-error.js';
+import { sendExtractionFailed } from '../lib/extraction-failure.js';
 
 type Provider = 'gemini' | 'openai' | 'claude' | 'perplexity' | 'mock';
 
@@ -182,7 +185,7 @@ export async function complianceRoutes(fastify: FastifyInstance): Promise<void> 
       const { text, provider } = request.body;
 
       try {
-        const scanResult = await scanWithSpend({ text, provider, keyId: request.keyId ?? 'unknown' }, () => scanInRequestMode(text, provider));
+        const scanResult = await scanWithSpend({ text, provider, keyId: request.keyId ?? 'unknown', person: scanPersonOf(request) }, () => scanInRequestMode(text, provider));
         commitClaims(request, randomUUID(), scanResult, provider ?? 'gemini');
         const complianceAnalysis = store.applyTemplate(
           template,
@@ -193,6 +196,7 @@ export async function complianceRoutes(fastify: FastifyInstance): Promise<void> 
         meterScan(request.keyId ?? 'unknown', scanResult.verifications);
         return reply.status(200).send({ ...scanResult, complianceAnalysis });
       } catch (err) {
+        if (isExtractionError(err)) return sendExtractionFailed(reply, err);
         // No usage row, no result: the server answers 503 ledger_unavailable (store/claim-meter.ts).
         if (isClaimLedgerUnavailable(err)) throw err;
         const message = err instanceof Error ? err.message : String(err);

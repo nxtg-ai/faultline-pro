@@ -8,6 +8,7 @@ import { getProviderSpendLedger, getProviderSpendStatus } from '../store/provide
 import { SPEND_CAP_TIERS } from '../plugins/provider-spend-cap.js';
 import { getGroundingAllowanceStatus } from '../store/grounding-allowance.js';
 import { getJudgeModelStatus } from '../store/judge-model-count.js';
+import { unnamedScans } from '../lib/person.js';
 import { getFullScanJobStore } from '../store/full-scan-jobs.js';
 import { isMeteredKey } from '../lib/claim-meter.js';
 import { BILLED_VERDICTS, getClaimMeter, isClaimMeterEnabled } from '../store/claim-meter.js';
@@ -118,6 +119,8 @@ export async function usageRoutes(fastify: FastifyInstance): Promise<void> {
       ...(groundingAllowance ? { groundingAllowance } : {}),
       ...(judgeModels ? { judgeModels } : {}),
       ...(fullScanRefunds ? { fullScanRefunds } : {}),
+      // How often the website named nobody for a scan: 0 when every name arrives (lib/person.ts).
+      ...(isAdmin ? { unnamedScans: unnamedScans() } : {}),
       ...(claims ? { claims } : {}),
       ...(claimMeter ? { claimMeter } : {}),
       ...(usageRecords ? { usageRecords } : {}),

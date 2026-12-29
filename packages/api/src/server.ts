@@ -93,6 +93,11 @@ import { getUsageMeter } from './store/usage.js';
 import { deliveredBillableVerdicts } from './lib/scan-quota.js';
 import { stopFullScanJobPruning } from './store/full-scan-jobs.js';
 import { FAULTLINE_API_VERSION } from './version.js';
+import type { Readable } from 'node:stream';
+import { afterSend, atEnd, endRequest, watchConnection, watchHandler } from './lib/request-end.js';
+import { bodyRead, countedBody, dropRest } from './lib/request-body.js';
+import { isExtractionError } from '@nxtg/faultline/providers/extraction-error.js';
+import { sendExtractionFailed } from './lib/extraction-failure.js';
 import { applyRouteAccess } from './lib/route-access.js';
 import { releaseClaims } from './plugins/claim-meter.js';
 import { isClaimLedgerUnavailable } from './store/claim-meter.js';
@@ -113,12 +118,22 @@ export function buildServer() {
 
   const fastify = Fastify({
     logger: false,
+    // To receive a whole request: 10 MB on a slow line takes minutes.
+    requestTimeout: 300_000,
   });
 
   // Every route declares its access, and the key check runs in onRequest,
   // before schema validation (lib/route-access.ts). Added before any plugin
   // registers so it sees every route, the plugins' own included.
   fastify.addHook('onRoute', applyRouteAccess);
+  fastify.addHook('onRoute', (route) => watchHandler(route, bodyRead));
+
+  // What a request holds is given back when it is over, also when the caller has left
+  // (lib/request-end.ts): room for its body, and any claims it reserved and did not commit.
+  fastify.addHook('onRequest', async (request, reply) => {
+    watchConnection(request, reply);
+    atEnd(request, () => releaseClaims(request));
+  });
 
   // Below Enterprise a caller-named provider becomes Gemini before any route
   // reads it (plugins/provider-entitlement.ts; emma-soul ruling d41fa0c1).
@@ -146,7 +161,12 @@ export function buildServer() {
   fastify.register(multipart, { limits: { fileSize: MAX_FILE_SIZE }, throwFileSizeLimit: false });
 
   // Security headers — applied to all responses
-  fastify.addHook('onSend', async (_request, reply, payload) => {
+  // The only onSend hook: a guard that answers and returns nothing counts on the answer being
+  // out by the time it returns, and each further asynchronous hook here would delay it.
+  fastify.addHook('onSend', async (request, reply, payload) => {
+    afterSend(request);
+    // Fastify ends the connection after a refused body, often before the sender has read why. The rest is read instead (dropRest).
+    if (reply.statusCode === 503 && reply.getHeader('connection') === 'close') reply.removeHeader('connection');
     reply.header('X-Content-Type-Options', 'nosniff');
     reply.header('X-Frame-Options', 'DENY');
     reply.header('Referrer-Policy', 'strict-origin-when-cross-origin');
@@ -323,9 +343,13 @@ export function buildServer() {
     (request as FastifyRequest & { lang: Lang }).lang = parseLang(request.headers['accept-language'] as string | undefined);
   });
 
+  // Room for the body as it arrives (lib/request-body.ts). Runs after the key check: the body
+  // of a request without a key is not read.
+  fastify.addHook('preParsing', async (request, _reply, payload) => countedBody(request, payload as Readable) as typeof payload);
+
   fastify.addHook('onResponse', async (request: FastifyRequest, reply: FastifyReply) => {
-    // Free any claims the request reserved and did not commit (every error path).
-    releaseClaims(request);
+    endRequest(request);
+    dropRest(request);
     const startMs = (request as FastifyRequest & { _startMs?: number })._startMs ?? Date.now();
     const latencyMs = Date.now() - startMs;
     const keyId = request.keyId ?? 'unknown';
@@ -356,6 +380,7 @@ export function buildServer() {
   fastify.setErrorHandler((error: { statusCode?: number; code?: string; message?: string }, _request, reply) => {
     // A verdict whose usage row could not be written is never served (store/claim-meter.ts, H9).
     if (isClaimLedgerUnavailable(error)) return reply.status(503).send({ error: 'ledger_unavailable' });
+    if (isExtractionError(error)) return sendExtractionFailed(reply, error);
     const statusCode = error.statusCode ?? 500;
     const code = error.code ?? (statusCode === 404 ? 'NOT_FOUND' : statusCode === 400 ? 'VALIDATION_ERROR' : 'INTERNAL_ERROR');
     // For 5xx errors, suppress internal details to prevent information leakage

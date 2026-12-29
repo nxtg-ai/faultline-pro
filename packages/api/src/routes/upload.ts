@@ -6,8 +6,13 @@ import { rateLimitScan } from '../plugins/ratelimit.js';
 import { enforceMonthlyCap } from '../plugins/usage-cap.js';
 import { recordDeliveredScan } from '../lib/scan-quota.js';
 import { scanInRequestMode } from '../lib/grounding.js';
-import { scanWithSpend } from '../lib/scan-spend.js';
-import { extractTextFromBuffer } from '@nxtg/faultline/cli/extract.js';
+import { scanWithSpend, withPlace } from '../lib/scan-spend.js';
+import { scanPersonOf } from '../lib/person.js';
+import { places } from '../store/places.js';
+import { isExtractionError } from '@nxtg/faultline/providers/extraction-error.js';
+import { textOfFile } from '../lib/file-reader.js';
+import { bodyOver, takeBody } from '../lib/request-body.js';
+import { BusyError, DamagedFileError, isRefusedText, sendExtractionFailed } from '../lib/extraction-failure.js';
 import { commitClaims, engineVerifyCap, reserveClaims } from '../plugins/claim-meter.js';
 import { isClaimLedgerUnavailable } from '../store/claim-meter.js';
 import { getAnalyticsStore } from '../store/analytics.js';
@@ -37,6 +42,7 @@ export async function uploadRoutes(fastify: FastifyInstance): Promise<void> {
             if (part.fieldname === 'file') {
               const chunks: Buffer[] = [];
               for await (const chunk of part.file) {
+                takeBody(request, (chunk as Buffer).length);
                 chunks.push(chunk as Buffer);
               }
               buffer = Buffer.concat(chunks);
@@ -52,6 +58,7 @@ export async function uploadRoutes(fastify: FastifyInstance): Promise<void> {
           }
         }
       } catch (err) {
+        if (isRefusedText(err)) return sendExtractionFailed(reply, err);
         const message = err instanceof Error ? err.message : String(err);
         return reply.status(500).send({ error: message });
       }
@@ -70,33 +77,47 @@ export async function uploadRoutes(fastify: FastifyInstance): Promise<void> {
         });
       }
 
-      let text: string;
-      try {
-        text = await extractTextFromBuffer(buffer, mimetype);
-      } catch (extractErr) {
-        const message = extractErr instanceof Error ? extractErr.message : String(extractErr);
-        return reply.status(500).send({ error: message });
-      }
+      const file = buffer;
+      const person = scanPersonOf(request);
+      // Both places at the start: a file that was read is not refused after it waited.
+      return withPlace(person, async () => {
+        const waiting = places.uploads.take(1, person);
+        if (waiting === undefined) throw new BusyError();
+        bodyOver(request);
 
-      if (!text.trim()) {
-        return reply.status(400).send({ error: 'Extracted text is empty.' });
-      }
+        let text: string;
+        try {
+          text = await textOfFile(file, mimetype);
+        } catch (extractErr) {
+          if (isRefusedText(extractErr)) return sendExtractionFailed(reply, extractErr);
+          const message = extractErr instanceof Error ? extractErr.message : String(extractErr);
+          return reply.status(extractErr instanceof DamagedFileError ? 400 : 500).send({ error: message });
+        } finally {
+          waiting.free();
+        }
 
-      try {
-        const result = await scanWithSpend({ text, provider, keyId: request.keyId ?? 'unknown' }, () => scanInRequestMode(text, provider));
-        getAnalyticsStore().record(request.keyId ?? 'unknown', result.overallRisk as RiskLevel);
-        const delivered = issueScanId(result, request.keyId);
-        commitClaims(request, delivered.scanId, result, provider ?? 'gemini');
-        recordDeliveredScan(request, delivered.verifications);
-        fireWebhookEvent('scan.complete', delivered, requestOwner(request));
-        return reply.status(200).send(delivered);
-      } catch (scanErr) {
-        // No usage row, no result: the server answers 503 ledger_unavailable (store/claim-meter.ts).
-        if (isClaimLedgerUnavailable(scanErr)) throw scanErr;
-        const message = scanErr instanceof Error ? scanErr.message : String(scanErr);
-        fireWebhookEvent('scan.failed', { error: message }, requestOwner(request));
-        return reply.status(500).send({ error: message });
-      }
+        if (!text.trim()) {
+          return reply.status(400).send({ error: 'Extracted text is empty.' });
+        }
+
+        try {
+          const result = await scanWithSpend({ text, provider, keyId: request.keyId ?? 'unknown', placed: true }, () => scanInRequestMode(text, provider));
+          getAnalyticsStore().record(request.keyId ?? 'unknown', result.overallRisk as RiskLevel);
+          const delivered = issueScanId(result, request.keyId);
+          commitClaims(request, delivered.scanId, result, provider ?? 'gemini');
+          recordDeliveredScan(request, delivered.verifications);
+          fireWebhookEvent('scan.complete', delivered, requestOwner(request));
+          return reply.status(200).send(delivered);
+        } catch (scanErr) {
+          // No usage row, no result: the server answers 503 ledger_unavailable (store/claim-meter.ts).
+          if (isClaimLedgerUnavailable(scanErr)) throw scanErr;
+          if (isRefusedText(scanErr)) return sendExtractionFailed(reply, scanErr);
+          const message = scanErr instanceof Error ? scanErr.message : String(scanErr);
+          fireWebhookEvent('scan.failed', { error: message }, requestOwner(request));
+          if (isExtractionError(scanErr)) return sendExtractionFailed(reply, scanErr);
+          return reply.status(500).send({ error: message });
+        }
+      });
     },
   );
 }

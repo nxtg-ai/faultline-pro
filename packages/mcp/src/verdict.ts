@@ -12,6 +12,7 @@ export {
   toClaimVerdict,
   toRiskScore,
   isRealVerdict,
+  hasVerdict,
   REAL_VERDICTS,
   type Verdict,
   type ClaimVerdict,

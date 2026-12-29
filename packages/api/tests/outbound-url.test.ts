@@ -254,6 +254,18 @@ describe('assertSafeOutboundUrl — DNS resolution', () => {
     await expectBlocked('https://sixpn.example.com/');
   });
 
+  it('a lookup that never answers is given up after four seconds, so nothing waits on it for ever', async () => {
+    vi.useFakeTimers();
+    try {
+      setOutboundResolver(() => new Promise(() => {}));
+      const refused = assertSafeOutboundUrl('https://hangs.example.com/robots.txt').catch((error: Error) => error.message);
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(await refused).toMatch(/could not be resolved/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('a resolver failure refuses the URL', async () => {
     setOutboundResolver(async () => { throw new Error('ENOTFOUND'); });
     await expectBlocked('https://nxdomain.example.com/', /could not be resolved/);

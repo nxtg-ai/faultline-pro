@@ -17,7 +17,7 @@
  *   - SH9: range lower bound exactly — kills `value >= a` → `value > a` at line 136
  *
  * ScheduleStore.create() (lines 175, 187):
- *   - SH10: MAX_SCHEDULES capacity guard (kills ConditionalExpression on line 175)
+ *   - SH10: one key's share of schedules (store/places.ts)
  *   - SH11: description default '' when omitted (kills line 187 `?? ''`)
  *
  * ScheduleStore.update() conditional patches (lines 220–226, 231):
@@ -144,15 +144,17 @@ describe('nextCronTime — precise value and range resolution', () => {
 describe('ScheduleStore.create() — capacity and field defaults', () => {
   beforeEach(() => resetScheduleStore());
 
-  // SH10: MAX_SCHEDULES=500 capacity guard (kills ConditionalExpression on line 175)
-  // With if(false): capacity never throws → assertion that 501st throws fails → kills mutant
-  it('SH10: throws when schedule count reaches MAX_SCHEDULES (500)', () => {
-    for (let i = 0; i < 500; i++) {
+  // SH10: one key has 20 places (store/places.ts), a deleted schedule gives its place back, another key has its own.
+  it('SH10: throws when a key has its share of schedules', () => {
+    for (let i = 0; i < 20; i++) {
       getScheduleStore().create({ name: `S${i}`, cron: '0 9 * * *', text: 'x' }, 'k');
     }
     expect(() =>
       getScheduleStore().create({ name: 'overflow', cron: '0 9 * * *', text: 'x' }, 'k'),
-    ).toThrow('Schedule limit reached');
+    ).toThrow('There is no place for another schedule');
+    getScheduleStore().create({ name: 'other', cron: '0 9 * * *', text: 'x' }, 'k2');
+    getScheduleStore().delete(getScheduleStore().list('k')[0]!.id);
+    expect(getScheduleStore().create({ name: 'again', cron: '0 9 * * *', text: 'x' }, 'k').text).toBe('x');
   });
 
   // SH11: description defaults to '' when not provided (kills line 187 `?? ''` mutation)

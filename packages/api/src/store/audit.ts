@@ -1,6 +1,7 @@
 import { appendFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { getTenantStore } from './tenants.js';
+import { pushNewest } from './newest.js';
 
 export interface AuditEntry {
   timestamp: string;
@@ -23,7 +24,7 @@ class AuditLogger {
 
   log(entry: Omit<AuditEntry, 'tenantId'> & { tenantId?: string }): void {
     const tenantId = entry.tenantId ?? getTenantStore().findByKeyId(entry.keyId)?.id;
-    this.entries.push({ ...entry, tenantId });
+    pushNewest(this.entries, { ...entry, tenantId });
     const path = process.env.FAULTLINE_AUDIT_PATH;
     if (path) {
       try {

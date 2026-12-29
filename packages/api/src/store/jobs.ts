@@ -1,6 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { scanInRequestMode } from '../lib/grounding.js';
 import { scanWithSpend } from '../lib/scan-spend.js';
+import { BusyError } from '../lib/extraction-failure.js';
+import { PackedJson } from '../lib/packed-json.js';
+import { personOfKey } from '../lib/person.js';
+import { places, type Place } from './places.js';
 import { fireWebhookEvent, webhookSafeData, keyIsLive, sanitizeErrorText } from './webhooks.js';
 import type { WebhookEventOwner } from './webhooks.js';
 import { getAuditLogger } from './audit.js';
@@ -46,6 +50,7 @@ export function parseIntervalMs(schedule: string): number {
 
 class JobStore {
   private jobs = new Map<string, Job>();
+  private held = new Map<string, Place>();
   /** Who created each job, kept off the Job so listings never show it. */
   private owners = new Map<string, { keyId: string; caller: string | null }>();
   /**
@@ -61,13 +66,18 @@ class JobStore {
     webhookUrl?: string;
     owner?: { keyId: string; caller: string | null };
     spendCapTier?: SpendCapTier;
+    person?: string;
   }): Job {
-    const { text, provider, schedule, webhookUrl, owner, spendCapTier } = options;
+    const { text, provider, schedule, webhookUrl, owner, spendCapTier, person = owner === undefined ? undefined : personOfKey(owner.keyId) } = options;
+    const place = places.standing.take(1, person);
+    if (place === undefined) throw new BusyError(3_600, 'There is no place for another recurring job. Delete one first.');
+    const packed = PackedJson.of(text);
     const intervalMs = parseIntervalMs(schedule);
     const now = new Date().toISOString();
     const job: Job = {
       id: randomUUID(),
-      text,
+      /** Kept packed, opened when it is read. */
+      get text() { return packed.value(); },
       provider,
       schedule,
       intervalMs,
@@ -79,6 +89,7 @@ class JobStore {
       runCount: 0,
     };
     this.jobs.set(job.id, job);
+    this.held.set(job.id, place);
     if (owner) this.owners.set(job.id, owner);
     if (spendCapTier) this.tiers.set(job.id, spendCapTier);
     return job;
@@ -110,6 +121,8 @@ class JobStore {
   delete(id: string): boolean {
     this.owners.delete(id);
     this.tiers.delete(id);
+    this.held.get(id)?.free();
+    this.held.delete(id);
     return this.jobs.delete(id);
   }
 
@@ -124,7 +137,7 @@ class JobStore {
   }
 
   reset(): void {
-    this.jobs.clear();
+    for (const id of [...this.jobs.keys()]) this.delete(id);
   }
 }
 
@@ -157,13 +170,14 @@ class JobScheduler {
     }
   }
 
+  /** Start what is due. A job is put in line once, and its next time is set then. */
   async tick(): Promise<void> {
     const now = Date.now();
-    for (const job of getJobStore().list()) {
-      if (job.status !== 'active') continue;
-      if (new Date(job.nextRunAt).getTime() > now) continue;
-      await this.runJob(job);
-    }
+    const due = getJobStore().list().filter((job) => job.status === 'active' && new Date(job.nextRunAt).getTime() <= now);
+    await Promise.all(due.map((job) => {
+      getJobStore().update(job.id, { nextRunAt: new Date(now + job.intervalMs).toISOString() });
+      return this.runJob(job);
+    }));
   }
 
   async triggerJob(id: string): Promise<void> {
@@ -171,13 +185,27 @@ class JobScheduler {
     if (job) await this.runJob(job);
   }
 
+  private readonly atWork = new Set<string>();
+
   private async runJob(job: Job): Promise<void> {
+    if (this.atWork.has(job.id)) return;
+    this.atWork.add(job.id);
+    const place = await places.background.turn();
+    try {
+      // Deleted while it waited: nothing runs, nothing is billed.
+      if (getJobStore().get(job.id) !== null) await this.runInPlace(job);
+    } finally {
+      place.free();
+      this.atWork.delete(job.id);
+    }
+  }
+
+  private async runInPlace(job: Job): Promise<void> {
     const now = new Date().toISOString();
     // No request at run time: the tier stored at creation decides. A refused
     // run is skipped and reported as failed, with no provider call.
     if (providerBudgetRefuses(getJobStore().spendCapTierOf(job.id))) {
-      const nextRunAt = new Date(Date.now() + job.intervalMs).toISOString();
-      getJobStore().update(job.id, { lastRunAt: now, nextRunAt, lastError: PROVIDER_BUDGET_EXHAUSTED });
+      getJobStore().update(job.id, { lastRunAt: now, lastError: PROVIDER_BUDGET_EXHAUSTED });
       fireWebhookEvent('job.failed', { jobId: job.id, error: PROVIDER_BUDGET_EXHAUSTED }, getJobStore().ownerOf(job.id));
       return;
     }
@@ -188,11 +216,9 @@ class JobScheduler {
       // Each run is metered against the creator's key; over its cap the run fails unscanned.
       const meterKeyId = owner !== null && owner !== 'public' ? owner.keyId : undefined;
       const result = await meteredScan(meterKeyId, ENGINE_VERIFY_CAP, randomUUID(), job.provider,
-        () => scanWithSpend({ text: job.text, provider: job.provider, keyId: ownerKeyId }, () => scanInRequestMode(job.text, job.provider)));
-      const nextRunAt = new Date(Date.now() + job.intervalMs).toISOString();
+        () => scanWithSpend({ text: job.text, provider: job.provider, keyId: ownerKeyId, placed: true }, () => scanInRequestMode(job.text, job.provider)));
       getJobStore().update(job.id, {
         lastRunAt: now,
-        nextRunAt,
         runCount: job.runCount + 1,
         lastError: undefined,
       });
@@ -219,10 +245,9 @@ class JobScheduler {
         latencyMs: 0,
       });
     } catch (err) {
-      const nextRunAt = new Date(Date.now() + job.intervalMs).toISOString();
       // GET /jobs returns lastError, so a raw provider message (URLs, keys) never lands there.
       const lastError = sanitizeErrorText(err instanceof Error ? err.message : String(err));
-      getJobStore().update(job.id, { lastRunAt: now, nextRunAt, runCount: job.runCount + 1, lastError });
+      getJobStore().update(job.id, { lastRunAt: now, runCount: job.runCount + 1, lastError });
       fireWebhookEvent('job.failed', {
         jobId: job.id,
         error: err instanceof Error ? err.message : String(err),
@@ -241,6 +266,7 @@ export function getJobStore(): JobStore {
 }
 
 export function resetJobStore(): void {
+  storeInstance?.reset();
   storeInstance = new JobStore();
 }
 

@@ -30,7 +30,7 @@ vi.mock('@google/genai', () => ({
 import { guaranteeClaimPerSentence, scan } from '../cli/scan';
 import { toClaimVerdict } from '../cli/verdict';
 import { parseExtractedClaims } from '../providers/extraction-error';
-import { sanitizeCitation } from '../lib/citation';
+import { mergeRepeatedCitations, sanitizeCitation } from '../lib/citation';
 import { abstainScanWithoutSource, billableVerdictCount } from '../lib/verdict-guard';
 
 const RAW = 'Hartwell, J. and Osei, P. (2021). Sleep debt and quarterly sales performance. Journal of Applied Focus, 12(3), 44-59. https://doi.org/10.5555/fl.2021.99887766';
@@ -127,6 +127,54 @@ describe('a reference whose date is no year stays a reference', () => {
   });
 });
 
+describe('an in-text citation of a work that has its own claim', () => {
+  const work = (title: string, authors: string, year = '2020') => claimOf({ title, authors, year });
+  const merged = (cited: object, ...works: Array<ReturnType<typeof claimOf>>) => mergeRepeatedCitations([claimOf(cited), ...works]).length === works.length;
+
+  it.each([['Reyes et al.', 'Reyes, M., Lind, T., & Roe, J.'], ['Smith & Lee', 'Smith, A., & Lee, B.'], ['World Bank', 'World Bank.'], ['Alan Smith', 'Smith, A.'], ['Kim', 'Kim, J.'], ['Kuhn', 'Kuhn, Thomas S.'], ['Thomas Kuhn', 'Kuhn, Thomas S.'], ['LeCun et al.', 'LeCun, Yann, et al.']])(
+    '%s adds nothing to a work by %s', (cited, authors) => {
+      expect(merged({ authors: cited, year: '2020' }, work('Slow harbours', authors))).toBe(true);
+    });
+
+  it.each([['World Bank', 'World Health Organization'], ['Smith & Lee', 'Smith, A.'], ['Smith', 'Smith, A., & Lee, B.'], ['Reyes et al.', 'Reyes, M.'], ['Kim, S.', 'Kim, J.'], ['Kuhn, R.', 'Kuhn, Thomas S.'], ['Jane Kim', 'Kim, John.'], ['Smith', 'Smith, Jones, and Lee'], ['Smith & Lee', 'Smith, A., Lee, B., & Kim, C.'], ['Li', 'Lindqvist, P.']])(
+    '%s is kept beside a work by %s', (cited, authors) => {
+      expect(merged({ authors: cited, year: '2020' }, work('Slow harbours', authors))).toBe(false);
+    });
+
+  it('undated, it is kept: "in press" and "n.d." are not one date', () => {
+    expect(merged({ authors: 'Reyes', year: 'in press' }, work('Slow harbours', 'Reyes, M.', 'n.d.'))).toBe(false);
+  });
+
+  it('a list of two names is not one person', () => {
+    expect(merged({ authors: ['Smith', 'Jones'], year: '2020' }, work('Slow harbours', 'Smith, J.'))).toBe(false);
+  });
+
+  it('a work returned twice is checked once, with its DOI', () => {
+    const entry = { raw: 'Kahneman, D. (2011). Thinking, fast and slow. https://doi.org/10.5555/tfs.1', title: 'Thinking, fast and slow.', authors: 'Kahneman, D.', year: '2011' };
+    const short = { raw: 'Kahneman (2011)', title: 'Thinking, Fast and Slow', authors: 'Kahneman', year: '2011' };
+    for (const claims of [[entry, short], [short, entry], [entry, entry]]) expect(mergeRepeatedCitations(claims.map(claimOf)).map((c) => c.citation!.doi)).toEqual(['10.5555/tfs.1']);
+    for (const other of [{ ...short, year: '2012', raw: 'Kahneman (2012)' }, { ...short, title: 'Noise' }, { ...short, authors: 'Kahn', raw: 'Kahn (2011)' }, { ...short, doi: '10.5555/other' }]) {
+      expect(mergeRepeatedCitations([entry, other].map(claimOf))).toHaveLength(2);
+    }
+  });
+
+  it.each([
+    ['C How to Program', 'Deitel, P. (2015). C How to Program. Pearson.', 'C++ How to Program', 'Deitel (2015)'],
+    ['World economic outlook', 'IMF. (2015, April). World economic outlook.', 'World economic outlook', 'IMF. (2015, October). World economic outlook.'],
+    ['World economic outlook', 'IMF. (2015, April). World economic outlook.', 'World economic outlook', '(IMF, 2015, October)'],
+  ])('two works that only look alike are both checked: %s, %s and %s, %s', (t1, r1, t2, r2) => {
+    const authors = r1.startsWith('IMF') ? ['IMF', 'IMF'] : ['Deitel, P.', 'Deitel'];
+    expect(mergeRepeatedCitations([claimOf({ raw: r1, title: t1, authors: authors[0], year: '2015' }), claimOf({ raw: r2, title: t2, authors: authors[1], year: '2015' })])).toHaveLength(2);
+    expect(mergeRepeatedCitations([claimOf({ raw: r1, title: t1, authors: authors[0], year: '2015' }), claimOf({ raw: '(IMF, 2015, October)', title: null, authors: 'IMF', year: '2015' })])).toHaveLength(2);
+  });
+
+  it('is kept when it fits two works, gives another year, or has a DOI of its own', () => {
+    expect(merged({ authors: 'Kim', year: '2020' }, work('Tides of trade', 'Kim, J.'), work('Night cranes', 'Kim, S.'))).toBe(false);
+    expect(merged({ authors: 'Kim', year: '2019' }, work('Tides of trade', 'Kim, J.'))).toBe(false);
+    expect(merged({ authors: 'Kim', year: '2020', doi: '10.5555/fake.9' }, work('Tides of trade', 'Kim, J.'))).toBe(false);
+  });
+});
+
 const mockFetch = vi.fn();
 const ENV = ['GEMINI_API_KEY', 'OPENAI_API_KEY', 'PARALLEL_API_KEY', 'FAULTLINE_GROUNDING', 'FAULTLINE_PARALLEL_MODE'];
 let saved: Record<string, string | undefined>;
@@ -150,7 +198,7 @@ afterEach(() => {
   }
 });
 
-const SENTENCE = 'Forty per cent of clinics use AI triage, as the World Health Organization reports at https://www.who.int/publications/ai-triage-clinic-census-2024.';
+const SENTENCE = 'Forty per cent of clinics use AI triage (World Health Organization, 2024), says the AI triage clinic census, doi 10.1038/nature14539.';
 const run = () => scan(SENTENCE, 'gemini', undefined, undefined, undefined, undefined, undefined, { grounding: 'parallel', doi: false } as never);
 const extracted = (citation: object) => JSON.stringify([
   { id: 'c1', text: SENTENCE, type: 'fact', importance: 4 },
@@ -178,7 +226,10 @@ describe('a reference with no title and no DOI', () => {
 
   it('undated, it is not supported either', async () => {
     sdk.extraction = extracted({ ...UNNAMED, year: 'n.d.' });
-    expect((await run()).verifications.c2).toMatchObject({ status: 'unverified', notCheckable: true });
+    // This text does not call it undated, so it is no citation of the writer's; its sentence is checked.
+    expect((await run()).verifications.c2).toBeUndefined();
+    const undated = await scan('Clinics use AI triage (World Health Organization, n.d.).', 'gemini', undefined, undefined, undefined, undefined, undefined, { grounding: 'parallel', doi: false } as never);
+    expect(undated.verifications.c2).toMatchObject({ status: 'unverified', notCheckable: true });
   });
 
   it('a supported reply with no usable source keeps its own reason', async () => {
@@ -209,4 +260,20 @@ describe('a reference with no title and no DOI', () => {
     expect(citation.properties.title.nullable).toBe(true);
     expect([...citation.propertyOrdering].sort()).toEqual(Object.keys(citation.properties).sort());
   });
+});
+
+it('a whole scan: the in-text citation goes, the work and every sentence stay', async () => {
+  const entry = 'Kuhn, Thomas S. (1962). The Structure of Scientific Revolutions. University of Chicago Press.';
+  sdk.extraction = JSON.stringify([
+    { id: 'c1', text: 'Science moves in jumps.', type: 'fact', importance: 4 },
+    { id: 'c2', text: 'x', type: 'fact', importance: 3, citation: { raw: '(Kuhn, 1962)', title: null, authors: 'Kuhn', year: '1962' } },
+    { id: 'c3', text: 'x', type: 'fact', importance: 3, citation: { raw: entry, title: 'The Structure of Scientific Revolutions', authors: 'Kuhn, Thomas S.', year: '1962' } },
+  ]);
+  const text = `Science moves in jumps (Kuhn, 1962). Funding doubled in 1970.\n\nReferences\n${entry}`;
+  const result = await scan(text, 'gemini', undefined, undefined, undefined, undefined, undefined, { grounding: 'parallel', doi: false } as never);
+  expect(result.claims.map((c) => c.text)).toEqual([
+    'Science moves in jumps.',
+    'The work "The Structure of Scientific Revolutions" by Kuhn, Thomas S. (1962) exists as cited.',
+    'Funding doubled in 1970.',
+  ]);
 });

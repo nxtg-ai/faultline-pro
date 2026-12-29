@@ -12,9 +12,9 @@ Faultline answers the question: **"Did the AI lie, and does that violate regulat
 
 It operates as a 4-phase pipeline:
 1. **Extract** — Decompose AI output into atomic claims (fact / opinion / interpretation) with importance scoring and sentence-level guarantees (one claim per verifiable sentence)
-2. **Verify** — Per-claim verdict (supported / contradicted / mixed / unverified) with confidence score and source citations, grounded against live web evidence
+2. **Verify** — Per-claim verdict (supported / contradicted / mixed / unverified) with source citations, grounded against live web evidence
 3. **Synthesize** — Risk scorecard: overallRisk (Low / Medium / High / Critical), weakest-link detection, EU AI Act risk tier mapping (Unacceptable / High / Limited / Minimal), triggered articles, required mitigations
-4. **Gate** — CI enforcement via `--fail-on high` (exit code 1) + SARIF output for GitHub Code Scanning + EU AI Act compliance gate with configurable threshold/strict mode
+4. **Gate** — CI enforcement via `--fail-on high` (exit code 1) + SARIF output for GitHub Code Scanning + a gate on the EU AI Act report with a threshold and a strict mode
 
 ## Install
 
@@ -32,7 +32,7 @@ No API key required for the `mock` provider. Real verification uses:
 ## Key Differentiators
 
 - **Claim-level, not prompt-level** — Faultline forensics output; Promptfoo tests input prompts (note: Promptfoo acquired by OpenAI, March 2026 — Faultline remains independent)
-- **EU AI Act compliance engine** — Article 5/6/9/10/11/12/13/14/15/50/52/53 evidence mapping; per-article evidence strength scoring (evidenceCount, sourceCount, strengthScore); evidence-weighted compliance score (0-100); per-article remediations; Annex III conformity checklist (8 items, Art. 6 trigger + high-risk gate); `art6ConformityRequired` CI gate flag; pass/fail gate with configurable threshold and strict mode; trend tracking and history; badge SVG for READMEs
+- **EU AI Act report** — Sorts what a scan found in one text by article (5, 6, 9 to 15, 50, 52, 53), by the words in the sentences. It does not assess an AI system: an article the text says nothing about can still read COMPLIANT and counts in the 0-100 score. Threshold and strict mode for CI, history per project
 - **5 compliance report formats** — JSON, PDF (EU-branded), Markdown (GFM for PR comments), SARIF 2.1.0 (GitHub Code Scanning), HTML (standalone viewable)
 - **Weakest-link detection** — Finds the single claim that most undermines the argument's credibility
 - **Provider-agnostic** — 5 providers; runtime switching with `--provider`; auto-failover with circuit breaker
@@ -48,7 +48,7 @@ No API key required for the `mock` provider. Real verification uses:
 ## Use Cases
 
 1. **Compliance gating in CI/CD** — Block deployments when AI output contains High/Critical risk claims; SARIF annotations in GitHub
-2. **EU AI Act auditing** — Generate article-mapped compliance reports for conformity assessments
+2. **EU AI Act notes** — A report of what the scan found in a text, sorted by article. Not a conformity assessment: an article the text says nothing about can still read COMPLIANT
 3. **LLM output QA** — Spot-check AI-generated documentation, support responses, or marketing copy for factual accuracy
 4. **Red-team support** — Find which specific claim in a document is most likely to be challenged
 5. **Multi-tenant platforms** — Per-tenant scan history, cost tracking, GDPR data export/erasure
@@ -59,7 +59,6 @@ No API key required for the `mock` provider. Real verification uses:
 ```bash
 faultline scan --input <file>         # Full forensic scan (JSON output)
 faultline scan --input <file> --output-format markdown  # Human-readable report
-faultline scan --demo                 # No API key — shows full product experience
 claude -p "..." | faultline guard --fail-on refuted   # verify piped agent output, gate on the verdict
 faultline scan --fail-on high         # CI gate (exit 1 on High/Critical)
 faultline weakest --input <file>      # Find weakest claim only

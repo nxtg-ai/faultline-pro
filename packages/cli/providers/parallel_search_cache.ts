@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { ParallelSearchRetriever, isWellFormedResult, parseParallelResults } from './parallel_search_retriever';
+import type { Source } from '../types';
 
 /**
  * A local, per-claim cache of Parallel search replies, for measurement runs only.
@@ -22,7 +23,10 @@ import { ParallelSearchRetriever, isWellFormedResult, parseParallelResults } fro
  *   not checked). It never calls Parallel, so a later arm cannot search by accident.
  *
  * Files are named by a hash of the mode and the claim text, written 0600 in a
- * 0700 directory. The run's owner deletes the directory after scoring.
+ * 0700 directory. The run's owner deletes the directory after scoring. A search
+ * with context terms (lib/claim-context.ts) is keyed on its whole request body
+ * instead, which holds the mode, the claim and the terms: it never reads a reply
+ * stored for the claim text alone, and a search without terms keys exactly as before.
  */
 
 export type RetrievalCacheMode = 'write' | 'read';
@@ -84,14 +88,17 @@ export class CachedParallelSearchRetriever extends ParallelSearchRetriever {
     mkdirSync(cache.dir, { recursive: true, mode: 0o700 });
   }
 
-  /** The cache file for one claim in this search mode. */
-  cacheFile(claimText: string): string {
-    const key = createHash('sha256').update(`${this.mode}\n${claimText}`).digest('hex');
+  /** The cache file for one search in this mode: the claim text, or the whole request when it has context terms. */
+  cacheFile(claimText: string, contextTerms?: string): string {
+    const material = contextTerms === undefined || contextTerms.trim() === ''
+      ? `${this.mode}\n${claimText}`
+      : `request\n${JSON.stringify(this.requestBody(claimText, contextTerms))}`;
+    const key = createHash('sha256').update(material).digest('hex');
     return path.join(this.cache.dir, `${key}.json`);
   }
 
-  override async callAPI(claimText: string): Promise<ParallelReply> {
-    const file = this.cacheFile(claimText);
+  override async callAPI(claimText: string, contextTerms?: string): Promise<ParallelReply> {
+    const file = this.cacheFile(claimText, contextTerms);
     // A cached reply is not a new search: no usage is recorded, so nothing is billed.
     const cached = readCached(file);
     if (cached !== null) return cached;
@@ -100,7 +107,7 @@ export class CachedParallelSearchRetriever extends ParallelSearchRetriever {
     // so both judge the reply that is stored.
     const pending = inFlight.get(file);
     if (pending) return pending;
-    const search = this.searchAndStore(claimText, file);
+    const search = this.searchAndStore(claimText, file, contextTerms);
     inFlight.set(file, search);
     try {
       return await search;
@@ -109,8 +116,14 @@ export class CachedParallelSearchRetriever extends ParallelSearchRetriever {
     }
   }
 
-  private async searchAndStore(claimText: string, file: string): Promise<ParallelReply> {
-    const payload = await super.callAPI(claimText);
+  /** The second opinion's search is not stored: a read-only run makes no live search, so it gives none. */
+  override async lookUp(question: string, queries: string[]): Promise<Source[]> {
+    if (this.cache.mode === 'read') throw new RetrievalCacheMiss();
+    return super.lookUp(question, queries);
+  }
+
+  private async searchAndStore(claimText: string, file: string, contextTerms?: string): Promise<ParallelReply> {
+    const payload = await super.callAPI(claimText, contextTerms);
     if (!isCacheableReply(payload)) return payload;
     try {
       writeFileSync(file, JSON.stringify(payload), { mode: 0o600, flag: 'wx' });

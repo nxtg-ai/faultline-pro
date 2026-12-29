@@ -1,6 +1,7 @@
 import type { Claim, VerificationResult, Source } from '../types';
+import type { AboutSpeakerAnswer, ClaimQuestion, SameSubjectAnswer, SecondOpinion } from '../lib/claim-context';
 import type { LLMProvider, ImageInput, CritiqueResult, ProviderFactory, GroundedVerifyOptions, RetrievalOutcome, StatusRetriever } from './base_provider';
-import { extractClaims, verifyClaim, verifyClaimGrounded, retrieveSources, retrieveSourcesWithStatus, generateCritiqueAndPrompt, GEMINI_MODEL } from '../services/geminiService';
+import { askAboutSpeaker, askOpenFigure, askClaimQuestion, askSameSubject, askSecondOpinion, extractClaims, extractClaimContext, verifyClaim, verifyClaimGrounded, retrieveSources, retrieveSourcesWithStatus, generateCritiqueAndPrompt, GEMINI_MODEL } from '../services/geminiService';
 
 /**
  * Gemini provider — wraps the existing geminiService.ts functions
@@ -23,12 +24,36 @@ class GeminiProvider implements LLMProvider {
     return extractClaims(text, this.apiKey, image);
   }
 
+  async extractContext(text: string, claims: ReadonlyArray<{ id: string; text: string }>): Promise<unknown> {
+    return extractClaimContext(text, claims, this.apiKey);
+  }
+
   async verifyClaim(claim: Claim): Promise<VerificationResult> {
     return verifyClaim(claim, this.apiKey);
   }
 
   async verifyClaimGrounded(claim: Claim, sources: Source[], opts?: GroundedVerifyOptions): Promise<VerificationResult> {
     return verifyClaimGrounded(claim, sources, this.apiKey, opts);
+  }
+
+  async askSameSubject(claim: Claim, explanation: string, sources: Source[]): Promise<SameSubjectAnswer> {
+    return askSameSubject(claim, explanation, sources, this.apiKey);
+  }
+
+  async askAboutSpeaker(claim: Claim, explanation: string): Promise<AboutSpeakerAnswer> {
+    return askAboutSpeaker(claim, explanation, this.apiKey);
+  }
+
+  async askClaimQuestion(claim: Claim): Promise<ClaimQuestion> {
+    return askClaimQuestion(claim, this.apiKey);
+  }
+
+  async askSecondOpinion(claim: Claim, sources: Source[]): Promise<SecondOpinion> {
+    return askSecondOpinion(claim, sources, this.apiKey);
+  }
+
+  async askOpenFigure(claim: Claim, explanation: string): Promise<'yes' | 'no'> {
+    return askOpenFigure(claim, explanation, this.apiKey);
   }
 
   async generateCritiqueAndPrompt(originalText: string, failedClaims: Claim[]): Promise<CritiqueResult> {

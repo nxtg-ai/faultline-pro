@@ -816,10 +816,9 @@ export class ClaimMeter {
   voidScan(keyId: string, scanId: string, now: Date = new Date(), keep: ReadonlySet<string> = new Set()): number {
     this.ensureHydrated();
     let written = 0;
-    for (const usageId of this.usageByScan.get(usageKey(keyId, scanId)) ?? []) {
-      const usage = this.byIdentifier.get(usageId);
+    for (const usage of this.openUsage(keyId, scanId, keep)) {
+      const usageId = usage.identifier;
       const identifier = voidIdentifier(usageId);
-      if (!usage || this.byIdentifier.has(identifier) || keep.has(usage.claimId)) continue;
       const ok = this.appendRows([{
         ts: now.toISOString(),
         period: currentMonth(now),
@@ -836,6 +835,14 @@ export class ClaimMeter {
       if (ok) written += 1;
     }
     return written;
+  }
+
+  /** The usage rows of `scanId` that are not cancelled, without the claims in `keep`. */
+  openUsage(keyId: string, scanId: string, keep: ReadonlySet<string> = new Set()) {
+    this.ensureHydrated();
+    return [...(this.usageByScan.get(usageKey(keyId, scanId)) ?? [])]
+      .map((usageId) => this.byIdentifier.get(usageId))
+      .filter((usage) => usage !== undefined && !this.byIdentifier.has(voidIdentifier(usage.identifier)) && !keep.has(usage.claimId)) as UsageRecord[];
   }
 
   /** True when the record holds any row (usage or void, any period) for `keyId`. */

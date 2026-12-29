@@ -1,3 +1,5 @@
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { buildServer } from '../src/server.js';
 import { resetScanHistory, getScanHistory } from '../src/store/scan-history.js';
@@ -46,6 +48,24 @@ describe('ScanHistory — integration tests', () => {
   afterEach(async () => {
     await server.close();
     delete process.env.FAULTLINE_API_KEY;
+  });
+
+  it('keeps the preview only, not the long text it was cut from', () => {
+    setFlagsFromString('--expose_gc');
+    const gc = runInNewContext('gc') as () => void;
+    const store = getScanHistory();
+    const used = () => { gc(); return process.memoryUsage().heapUsed; };
+    const before = used();
+    for (let i = 0; i < 60; i++) {
+      // As it comes from a request: a string of its own, one million characters.
+      const text = Buffer.from(`${i} ${'word '.repeat(200_000)}`).toString();
+      store.record({
+        textPreview: text.slice(0, 100), textHash: `long-${i}`, provider: 'mock', overallRisk: 'low',
+        claimCount: 1, latencyMs: 1, timestamp: new Date().toISOString(), keyId: 'k1',
+      });
+    }
+    expect(used() - before).toBeLessThan(15_000_000);
+    expect(store.getRecent(1)[0].textPreview).toBe(`59 ${'word '.repeat(20)}`.slice(0, 100));
   });
 
   // SH1: POST /scan records a scan entry in history

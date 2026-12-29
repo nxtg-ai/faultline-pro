@@ -50,7 +50,7 @@ describe('single-provider path, unchanged', () => {
     expect(r.claims).toEqual(CLAIMS);
     const got = Object.fromEntries(Object.entries(r.verifications).map(([k, v]) => [k, stable(v)]));
     const abstained = (id: string) => ({
-      claimId: id, status: 'unverified', explanation: NO_SOURCE_EXPLANATION, sources: [], noSourceAbstain: true,
+      claimId: id, status: 'unverified', explanation: NO_SOURCE_EXPLANATION, sources: [], noSourceAbstain: true, disposition: [{ kind: 'no_source_found' }],
       provenance: { provider: 'mock', model: 'mock-v1', verifiedAt: 'T' },
     });
     expect(Object.keys(got).length).toBe(3);
@@ -63,9 +63,9 @@ describe('single-provider path, unchanged', () => {
     const prov = { provider: 'single-path-fixture', model: 'fixture-v1', verifiedAt: 'T' };
     expect(Object.keys(got).length).toBe(3);
     expect(got).toEqual({
-      c1: { claimId: 'c1', ...FIXED.c1, provenance: prov },
-      c2: { claimId: 'c2', status: 'unverified', explanation: NO_SOURCE_EXPLANATION, sources: [], noSourceAbstain: true, provenance: prov },
-      c3: { claimId: 'c3', ...FIXED.c3, provenance: prov },
+      c1: { claimId: 'c1', ...FIXED.c1, disposition: [{ kind: 'independent_source' }], provenance: prov },
+      c2: { claimId: 'c2', status: 'unverified', explanation: NO_SOURCE_EXPLANATION, sources: [], noSourceAbstain: true, disposition: [{ kind: 'no_source_found' }], provenance: prov },
+      c3: { claimId: 'c3', ...FIXED.c3, disposition: [{ kind: 'no_source_found' }], provenance: prov },
     });
   });
 });

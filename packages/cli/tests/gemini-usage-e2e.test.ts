@@ -64,11 +64,11 @@ describe('gemini SDK usage propagation (e2e through scan())', () => {
 
   it('GUE-02: thinking and tool-use prompt tokens are counted on every gemini leg, never dropped', async () => {
     const { result, legs } = await captureUsage(() => scan(TEXT, 'gemini'));
-    // The extraction, then a search and a judge for each claim checked.
+    // The extraction and the context call (both recorded as extraction), then a search and a judge for each claim checked.
     const checked = Object.keys(result.verifications).length;
     expect(checked).toBeGreaterThan(0);
     expect(legs.map((l) => l.callType).sort()).toEqual([
-      'extraction', ...Array(checked).fill('grounded-retrieve:gemini'), ...Array(checked).fill('grounded-verify:gemini'),
+      'extraction', 'extraction', ...Array(checked).fill('grounded-retrieve:gemini'), ...Array(checked).fill('grounded-verify:gemini'),
     ]);
     for (const l of legs) {
       expect(l.inputTokens).toBe(180);

@@ -25,7 +25,10 @@ import { resetScanQueue, getScanQueue } from '../src/store/scan-queue.js';
 import { resetJobStore, getJobStore } from '../src/store/jobs.js';
 import { resetScheduleStore, getScheduleStore } from '../src/store/schedules.js';
 import { recordProviderSpend, resetProviderSpendLedger } from '../src/store/provider-spend.js';
+import { Places, resetPlaces } from '../src/store/places.js';
 import { enforceProviderSpendCap } from '../src/plugins/provider-spend-cap.js';
+import { getTemplateStore } from '../src/store/templates.js';
+import { getComplianceTemplateStore } from '../src/store/compliance-templates.js';
 import type { ManagedScanCostEvent } from '../src/store/costs.js';
 import { getProvider } from '@nxtg/faultline/providers/registry.js';
 import { scan, extractForFullScan, verifyFullScan } from '@nxtg/faultline/cli/scan.js';
@@ -562,4 +565,47 @@ describe('provider spend gate: each gated route refuses a free key with no provi
     expect(res.body).not.toMatch(/provider budget exhausted/i);
     expect(scanSpy).toHaveBeenCalled();
   });
+});
+
+/**
+ * What the server has no place for is refused before a model is asked, on every route that
+ * asks one or keeps work for one (store/places.ts). A new gated route is in this test by
+ * itself; the few left out say why.
+ */
+const NO_PLACE_OF_ITS_OWN: Record<string, string> = {
+  'POST /scan/full': 'starts from an estimate, which needs a place first (full-scan-routes.test.ts)',
+  'POST /schedules/:id/trigger': 'runs a schedule that has its place already, when its turn comes (places.test.ts)',
+};
+const pdfBody = multipartBody.replace('text/plain', 'application/pdf');
+const TO_THE_MODEL: Record<string, Partial<RouteRequest>> = {
+  'POST /scan/template/:id': { url: '/scan/template/' },
+  'POST /scan/upload': { payload: pdfBody },
+  'POST /critique': {
+    payload: {
+      claims: [{ id: 'c1', text: 'The Eiffel Tower is in Berlin.', type: 'fact', importance: 3 }],
+      verifications: { c1: { claimId: 'c1', status: 'contradicted', explanation: 'It is in Paris.', sources: [] } },
+      text: 'The Eiffel Tower is in Berlin.', provider: 'mock',
+    },
+  },
+};
+
+describe('places: each route that asks a model is refused when there is none', () => {
+  afterEach(() => resetPlaces());
+
+  for (const route of GATED_ROUTES.filter((r) => NO_PLACE_OF_ITS_OWN[r] === undefined)) {
+    it(`${route}: said at once, no model asked`, async () => {
+      const none = new Places(0);
+      resetPlaces({ scans: none, queued: none, standing: none, archives: none, uploads: none });
+      const request = { ...REQUESTS[route]!, ...TO_THE_MODEL[route] };
+      if (route === 'POST /scan/template/:id') request.url += getTemplateStore().create('any', { provider: 'mock' }).id;
+      if (route === 'POST /scan/compliance/:template') request.url = `/scan/compliance/${getComplianceTemplateStore().list()[0]!.id}`;
+      const answer = await send(request, SERVER_KEY);
+      // A stream has begun by then: it says so in its last event.
+      if (route.endsWith('/scan/stream')) expect(answer.body).toContain('"reason":"busy"');
+      else expect([answer.statusCode, answer.json().reason]).toEqual([503, 'busy']);
+      expect(scan).not.toHaveBeenCalled();
+      expect(extractForFullScan).not.toHaveBeenCalled();
+      expect(verifyFullScan).not.toHaveBeenCalled();
+    });
+  }
 });

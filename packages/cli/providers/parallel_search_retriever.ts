@@ -1,9 +1,11 @@
+import { withoutLinks } from '../lib/claim-context';
 import type { Source } from '../types';
 import type { RetrievalOutcome, StatusRetriever } from './base_provider';
 import { recordUsage } from '../lib/usage-sink';
 import { RetrievalError } from './retrieval-error';
 import { outOfCreditsTag, readErrorBody } from './out-of-credits';
 import { CALL_CEILINGS } from './call-ceilings';
+import { contentWords } from '../lib/claim-context';
 
 /**
  * ParallelSearchRetriever: sources for a claim from Parallel's Search API.
@@ -91,7 +93,7 @@ function trimWord(word: string): string {
 }
 
 export function keywordQueries(claimText: string): string[] {
-  const words = claimText
+  const words = readableOf(claimText)
     .split(/\s+/)
     .map(trimWord)
     .filter((w) => w.length > 0);
@@ -104,10 +106,38 @@ export function keywordQueries(claimText: string): string[] {
   return queries.length > 0 ? queries : [claimText.trim().slice(0, 200)];
 }
 
-/** The objective: the claim, and what would confirm or refute it. */
-export function searchObjective(claimText: string): string {
-  return `Check this claim: "${claimText}". Find authoritative, primary sources that state whether it is true or false: `
+/**
+ * The claim as searched: each link read as its text, bare addresses left out. An address among
+ * the search words brings nothing back, and a claim that cites its own source read "not
+ * checked" for it (2026-12-24, 7 of 7 such searches). Only an address: searched as it stands.
+ */
+function readableOf(claimText: string): string {
+  const readable = withoutLinks(claimText).replace(/[[(<]\s*$/, '').trim();
+  return /[\p{L}\p{N}]/u.test(readable) ? readable : claimText;
+}
+
+/**
+ * The objective: the claim, and what would confirm or refute it. With context
+ * terms (the claim's context fields its text lacks, lib/claim-context.ts), they
+ * follow the quoted claim; without them the objective is exactly as before.
+ */
+export function searchObjective(claimText: string, contextTerms = ''): string {
+  const context = contextTerms.trim() === '' ? '' : ` (context from the text it was taken from: ${contextTerms.trim()})`;
+  return `Check this claim: "${readableOf(claimText)}"${context}. Find authoritative, primary sources that state whether it is true or false: `
     + 'evidence that confirms it, and evidence that refutes or contradicts it, including the dates and figures involved.';
+}
+
+/**
+ * The keyword queries for a claim and its context terms: the claim's own
+ * queries (keywordQueries), then one query of the context terms' keywords, so
+ * the terms reach the search even when the claim's own queries are full. With
+ * no context terms, exactly keywordQueries(claimText).
+ */
+export function searchQueries(claimText: string, contextTerms = ''): string[] {
+  const queries = keywordQueries(claimText);
+  if (contextTerms.trim() === '') return queries;
+  const extra = keywordQueries(contextTerms)[0];
+  return extra && !queries.includes(extra) ? [...queries, extra] : queries;
 }
 
 interface ParallelResult {
@@ -144,11 +174,21 @@ export class ParallelSearchRetriever implements StatusRetriever {
    * timeout, an unreadable payload, and a search that returned no usable result.
    * Nothing here falls back to another search.
    */
-  async retrieve(claimText: string): Promise<Source[]> {
+  async retrieve(claimText: string, contextTerms?: string): Promise<Source[]> {
+    return this.search(claimText, () => this.callAPI(claimText, contextTerms));
+  }
+
+  /** The same search for a question and its own queries. The excerpts are picked for the question. */
+  async lookUp(question: string, queries: string[]): Promise<Source[]> {
+    const body = { ...this.requestBody(question), objective: `${question} Find the primary source that states it, for exactly this subject and time.`, search_queries: queries };
+    return this.search(question, () => this.post(body));
+  }
+
+  private async search(claimText: string, call: () => Promise<ParallelPayload>): Promise<Source[]> {
     if (!this.apiKey) throw new RetrievalError('provider_error', new Error('no Parallel API key for the source search'));
     try {
-      const payload = await this.callAPI(claimText);
-      const sources = parseParallelResults(payload);
+      const payload = await call();
+      const sources = parseParallelResults(payload, PARALLEL_SEARCH_CEILING.maxResults, claimText);
       if (sources.length === 0) throw new RetrievalError('provider_error', new Error('Parallel search returned no usable result'));
       return sources;
     } catch (err) {
@@ -190,11 +230,15 @@ export class ParallelSearchRetriever implements StatusRetriever {
     return sources.length > 0 ? { status: 'hits', sources } : { status: 'zero', sources: [] };
   }
 
-  /** The request body for one claim. Exported shape for tests; only fields the reference lists. */
-  requestBody(claimText: string): Record<string, unknown> {
+  /**
+   * The request body for one claim. Exported shape for tests; only fields the
+   * reference lists. `contextTerms` adds the claim's context terms to the
+   * objective and the queries; without it the body is exactly as before.
+   */
+  requestBody(claimText: string, contextTerms?: string): Record<string, unknown> {
     return {
-      objective: searchObjective(claimText),
-      search_queries: keywordQueries(claimText),
+      objective: searchObjective(claimText, contextTerms),
+      search_queries: searchQueries(claimText, contextTerms),
       mode: this.mode,
       max_chars_total: PARALLEL_SEARCH_CEILING.maxCharsTotal,
       advanced_settings: {
@@ -205,14 +249,18 @@ export class ParallelSearchRetriever implements StatusRetriever {
   }
 
   /** One POST, aborted at the deadline. A request that answered 200 is recorded as one billed search. */
-  async callAPI(claimText: string): Promise<ParallelPayload> {
+  async callAPI(claimText: string, contextTerms?: string): Promise<ParallelPayload> {
+    return this.post(this.requestBody(claimText, contextTerms));
+  }
+
+  private async post(body: Record<string, unknown>): Promise<ParallelPayload> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new DOMException('Parallel search timed out', 'TimeoutError')), this.timeoutMs);
     try {
       const response = await fetch(PARALLEL_SEARCH_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-api-key': this.apiKey },
-        body: JSON.stringify(this.requestBody(claimText)),
+        body: JSON.stringify(body),
         signal: controller.signal,
       });
       if (!response.ok) {
@@ -253,8 +301,14 @@ function classifyParallelError(err: unknown): RetrievalOutcome {
  * returned, and the excerpts joined as the snippet the grounded judge reads.
  * A result without an http(s) url is not a source the reader can open and is
  * dropped; duplicates by url are dropped.
+ *
+ * The snippet is at most maxCharsPerResult characters. Parallel can return a
+ * longer excerpt than asked for; then, when `claimText` is given, the snippet is
+ * the claim's sentences of it (claimAwareSnippet), otherwise its head. Under the
+ * cap, or with no claim text, the snippet is the joined excerpts or their head,
+ * as before. `excerpts` is always the full list as returned.
  */
-export function parseParallelResults(payload: ParallelPayload, maxResults = PARALLEL_SEARCH_CEILING.maxResults): Source[] {
+export function parseParallelResults(payload: ParallelPayload, maxResults = PARALLEL_SEARCH_CEILING.maxResults, claimText?: string): Source[] {
   const results = Array.isArray(payload?.results) ? (payload.results as ParallelResult[]) : [];
   const sources: Source[] = [];
   const seen = new Set<string>();
@@ -267,9 +321,12 @@ export function parseParallelResults(payload: ParallelPayload, maxResults = PARA
       ? r.excerpts.filter((e): e is string => typeof e === 'string' && e.trim().length > 0).map((e) => e.trim())
       : [];
     const joined = excerpts.join(' … ');
-    const snippet = joined.length > PARALLEL_SEARCH_CEILING.maxCharsPerResult
+    const selected = joined.length > PARALLEL_SEARCH_CEILING.maxCharsPerResult && typeof claimText === 'string'
+      ? claimAwareSnippet(excerpts, claimText, PARALLEL_SEARCH_CEILING.maxCharsPerResult)
+      : null;
+    const snippet = selected ?? (joined.length > PARALLEL_SEARCH_CEILING.maxCharsPerResult
       ? `${joined.slice(0, PARALLEL_SEARCH_CEILING.maxCharsPerResult - 1)}…`
-      : joined;
+      : joined);
     const publishDate = typeof r.publish_date === 'string' && r.publish_date.trim().length > 0 ? r.publish_date.trim() : undefined;
     sources.push({
       title,
@@ -280,4 +337,207 @@ export function parseParallelResults(payload: ParallelPayload, maxResults = PARA
     if (sources.length >= maxResults) break;
   }
   return sources;
+}
+
+/**
+ * Unit words, never topic words: "94 percent" or "88 percentage points" is a
+ * figure, not a topic. Listed as contentWords gives them (a trailing "s" taken
+ * off a word longer than 3 characters) and as written.
+ */
+const UNIT_WORDS: ReadonlySet<string> = new Set([
+  'percent', 'percentage', 'percentages', 'pct', 'per', 'cent', 'point', 'points', 'pp', 'ppt', 'bps', 'basis', 'basi',
+]);
+
+/** One sentence of an excerpt: which excerpt, and where it starts and ends in it. */
+interface ExcerptSentence { excerpt: number; start: number; end: number }
+
+/**
+ * The sentences of each excerpt, in page order: split after . ! or ?, and any
+ * closing quotes or brackets right after it (” ’ " ' ) ]), followed by whitespace.
+ */
+function excerptSentences(excerpts: string[]): ExcerptSentence[] {
+  const out: ExcerptSentence[] = [];
+  excerpts.forEach((text, excerpt) => {
+    const boundary = /(?<=[.!?][”’"')\]]*)\s+/g;
+    let start = 0;
+    for (let m = boundary.exec(text); m !== null; m = boundary.exec(text)) {
+      if (m.index > start) out.push({ excerpt, start, end: m.index });
+      start = m.index + m[0].length;
+    }
+    if (start < text.length) out.push({ excerpt, start, end: text.length });
+  });
+  return out;
+}
+
+/**
+ * The chosen sentences as text, in page order: a run of consecutive sentences of
+ * one excerpt is its own text from the excerpt; runs are joined by ' … '.
+ */
+function renderSentences(excerpts: string[], sentences: ExcerptSentence[], chosen: Set<number>): string {
+  const runs: string[] = [];
+  let runStart = -1;
+  const order = [...chosen].sort((a, b) => a - b);
+  order.forEach((i, k) => {
+    if (runStart < 0) runStart = i;
+    const next = order[k + 1];
+    if (next === i + 1 && sentences[next].excerpt === sentences[i].excerpt) return;
+    const first = sentences[runStart];
+    runs.push(excerpts[first.excerpt].slice(first.start, sentences[i].end));
+    runStart = -1;
+  });
+  return runs.join(' … ');
+}
+
+/**
+ * The figures in `text`, each whole: digits with thousands separators and a
+ * decimal part kept together, a bare decimal read with its zero (".4" -> "0.4"),
+ * and a following "%" or "percent" kept as "%" ("0.4%", "2.7%", "94 percent" ->
+ * "94%", "1,200" -> "1200", "2025"). A range joined by a hyphen or an en or em
+ * dash gives both ends, the unit after it applying to both ("5–10%" -> "5%",
+ * "10%"). A number glued to a letter ("G05") is not a figure. Signs, "2025Q1"
+ * and "1,2345" are read as they come (at worst they change a sentence's order).
+ */
+const NUMBER = String.raw`(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+`;
+const FIGURE = new RegExp(String.raw`(?<![\p{L}\p{N}.,])(${NUMBER})(?:\s*[-–—]\s*(${NUMBER}))?(\s*%|\s+percent\b)?`, 'giu');
+function normaliseFigure(n: string, unit: string): string {
+  const plain = n.replace(/,/g, '');
+  return `${plain.startsWith('.') ? `0${plain}` : plain}${unit}`;
+}
+export function figuresOf(text: string): Set<string> {
+  const out = new Set<string>();
+  for (const m of text.matchAll(FIGURE)) {
+    const unit = m[3] ? '%' : '';
+    out.add(normaliseFigure(m[1], unit));
+    if (m[2]) out.add(normaliseFigure(m[2], unit));
+  }
+  return out;
+}
+
+/**
+ * The snippet of an excerpt longer than `cap`, chosen for the claim (emma-soul
+ * al:59d70d414731d231): Parallel can return far more excerpt text than asked
+ * for, and the judge reads only the snippet, so a head cut can drop the one
+ * passage about the claim.
+ *
+ * - Each sentence is scored by the claim's topic words it holds: the claim's
+ *   content words (lib/claim-context.ts contentWords) without numbers. A
+ *   sentence that only shares a number ("94% uptime") scores 0 and is never
+ *   chosen for its score.
+ * - First, the best contradiction candidate (a scoring sentence holding a
+ *   figure that is not one of the claim's, at most `cap` long; most topic words,
+ *   then the shorter, then the earlier one) is reserved, so a page with one always shows the judge
+ *   one (ruling al:77e2c5bf39aa2afb). If the result somehow holds none, null.
+ * - Then, for each of the claim's figures in claim order that no chosen
+ *   sentence holds yet, the best scoring sentence holding it (most topic
+ *   words, then shorter, then earlier), so every figure of a joined claim
+ *   reaches the judge.
+ * - Only sentences scoring 1 or more are taken, in this order, each while it
+ *   fits (one that does not fit is skipped), and a sentence whose text
+ *   (trimmed, whitespace collapsed, lowercased) is already taken is never
+ *   taken again:
+ *   1. two lists interleaved, each sentence alone: the best sentence holding a
+ *      claim figure (whole figures, see figuresOf; by the number of distinct
+ *      claim figures held, then score, then the earlier one), then the best
+ *      scoring sentence holding only other figures (by score, then the earlier
+ *      one), then the next of each, and so on: a different figure on the same
+ *      topic is what the judge needs to see a contradiction, and support
+ *      cannot crowd it out;
+ *   2. the neighbours (the sentence before, then after, in the same excerpt) of
+ *      the sentences of 1, in that order;
+ *   3. the figure-free scoring sentences, by score, then the earlier one, each
+ *      with its neighbours, or alone when the group does not fit.
+ * - A topic sentence is never dropped for holding a different figure from the
+ *   claim's: figures only order the sentences.
+ * - Budget left is filled with sentences from the head, in order, up to the
+ *   first that does not fit.
+ * - The result is in page order, runs joined by ' … ', at most `cap` characters.
+ *
+ * Null (the caller keeps the head cut) when the claim has no topic word, no
+ * sentence scores, or no scoring sentence fits.
+ */
+export function claimAwareSnippet(excerpts: string[], claimText: string, cap: number): string | null {
+  const topic = new Set([...contentWords(claimText)].filter((w) => !/^\d+$/.test(w) && !UNIT_WORDS.has(w)));
+  if (topic.size === 0) return null;
+  const claimFigures = figuresOf(claimText);
+  const sentences = excerptSentences(excerpts);
+  const byScore = (a: { i: number; score: number }, b: { i: number; score: number }) => b.score - a.score || a.i - b.i;
+  const scored = sentences.map((s, i) => {
+    const text = excerpts[s.excerpt].slice(s.start, s.end);
+    let score = 0;
+    for (const w of contentWords(text)) if (topic.has(w)) score += 1;
+    const found = figuresOf(text);
+    const held = new Set([...found].filter((f) => claimFigures.has(f)));
+    const otherFigure = [...found].some((f) => !claimFigures.has(f));
+    return { i, score, figures: held.size, held, anyFigure: found.size > 0, otherFigure, length: text.trim().length };
+  }).filter((s) => s.score > 0);
+  // Contradiction candidates (ruling al:77e2c5bf39aa2afb): a topic sentence
+  // holding a figure that is not one of the claim's, no longer than the cap.
+  // Ranked most topic words, then shorter, then earlier.
+  const byScoreShort = (a: { i: number; score: number; length: number }, b: { i: number; score: number; length: number }) =>
+    b.score - a.score || a.length - b.length || a.i - b.i;
+  const candidates = scored.filter((s) => s.otherFigure && s.length <= cap).sort(byScoreShort);
+  const tier1 = scored.filter((s) => s.figures > 0).sort((a, b) => b.figures - a.figures || byScore(a, b));
+  const otherFigures = scored.filter((s) => s.figures === 0 && s.anyFigure).sort(byScore);
+  const figureFree = scored.filter((s) => !s.anyFigure).sort(byScore);
+
+  const chosen = new Set<number>();
+  /** Chosen sentences' text, normalised: the same sentence repeated on a page is taken once. */
+  const chosenTexts = new Set<string>();
+  const norm = (i: number): string =>
+    excerpts[sentences[i].excerpt].slice(sentences[i].start, sentences[i].end).trim().replace(/\s+/g, ' ').toLowerCase();
+  const fresh = (i: number): boolean => !chosen.has(i) && !chosenTexts.has(norm(i));
+  const fits = (extra: number[]): boolean => {
+    const trial = new Set([...chosen, ...extra]);
+    return renderSentences(excerpts, sentences, trial).length <= cap;
+  };
+  const take = (extra: number[]): void => { for (const i of extra) { chosen.add(i); chosenTexts.add(norm(i)); } };
+  /** The sentence before and after `i` in its excerpt. */
+  const neighbours = (i: number): number[] =>
+    [i - 1, i + 1].filter((j) => j >= 0 && j < sentences.length && sentences[j].excerpt === sentences[i].excerpt);
+  // The two figure lists interleaved: a claim-figure sentence, then a sentence
+  // with a different figure, and so on, so support never crowds out a contradiction.
+  const figured: Array<{ i: number }> = [];
+  for (let k = 0; k < Math.max(tier1.length, otherFigures.length); k++) {
+    if (k < tier1.length) figured.push(tier1[k]);
+    if (k < otherFigures.length) figured.push(otherFigures[k]);
+  }
+  // The cherry-pick guard as an invariant (ruling al:77e2c5bf39aa2afb): before
+  // any other pick, the best contradiction candidate that fits alone is reserved.
+  for (const { i } of candidates) {
+    if (fits([i])) { take([i]); break; }
+  }
+  // Figure coverage: each of the claim's figures, in claim order, that no
+  // chosen sentence holds yet gets its best sentence (most topic words, then
+  // shorter, then earlier), so a joined claim shows the judge every figure.
+  for (const figure of claimFigures) {
+    if (scored.some((s) => chosen.has(s.i) && s.held.has(figure))) continue;
+    for (const { i } of scored.filter((s) => s.held.has(figure)).sort(byScoreShort)) {
+      if (fresh(i) && fits([i])) { take([i]); break; }
+    }
+  }
+  for (const { i } of figured) if (fresh(i) && fits([i])) take([i]);
+  for (const { i } of figured) {
+    if (!chosen.has(i)) continue;
+    for (const j of neighbours(i)) if (fresh(j) && fits([j])) take([j]);
+  }
+  for (const { i } of figureFree) {
+    // A sentence already taken as a neighbour still gets its own neighbours.
+    const group: number[] = [];
+    const texts = new Set<string>();
+    for (const j of [i, ...neighbours(i)].sort((a, b) => a - b)) {
+      if (fresh(j) && !texts.has(norm(j))) { group.push(j); texts.add(norm(j)); }
+    }
+    if (group.length > 0 && fits(group)) take(group);
+    else if (fresh(i) && fits([i])) take([i]);
+  }
+  if (chosen.size === 0) return null;
+  for (let i = 0; i < sentences.length; i++) {
+    if (!fresh(i)) continue;
+    if (!fits([i])) break;
+    take([i]);
+  }
+  // Belt for the same ruling: a page holding a contradiction candidate never
+  // gets a snippet without one; the caller's head cut stands instead.
+  if (candidates.length > 0 && !candidates.some((c) => chosen.has(c.i))) return null;
+  return renderSentences(excerpts, sentences, chosen);
 }

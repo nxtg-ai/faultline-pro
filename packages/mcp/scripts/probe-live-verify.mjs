@@ -7,8 +7,8 @@
  * truth, one well-documented falsehood, and one further truth.
  *
  * PASS requires, from a REAL provider (never mock):
- *   - at least one VERIFIED claim
- *   - at least one REFUTED claim
+ *   - at least one SUPPORTED claim
+ *   - at least one CONTRADICTED claim
  *   - evidence URLs present on the verdicts
  *
  * This probe costs provider tokens. It is deliberately NOT part of the default
@@ -149,14 +149,14 @@ function evaluate(msg) {
   const claims = Array.isArray(payload.claims) ? payload.claims : [];
   if (claims.length === 0) fail('no claims were extracted from the seeded text.');
 
-  const verified = claims.filter((c) => c.verdict === 'VERIFIED');
-  const refuted = claims.filter((c) => c.verdict === 'REFUTED');
+  const verified = claims.filter((c) => c.verdict === 'SUPPORTED');
+  const refuted = claims.filter((c) => c.verdict === 'CONTRADICTED');
   const withEvidence = claims.filter((c) => (c.evidence_urls?.length ?? 0) > 0);
 
   const lines = [
     `claims extracted : ${payload.claims_total}`,
-    `VERIFIED         : ${verified.length}`,
-    `REFUTED          : ${refuted.length}`,
+    `SUPPORTED        : ${verified.length}`,
+    `CONTRADICTED     : ${refuted.length}`,
     `with evidence    : ${withEvidence.length}`,
     `degraded         : ${payload.degraded}`,
     `unchecked        : ${payload.unchecked_count}`,
@@ -171,11 +171,11 @@ function evaluate(msg) {
         'a degraded scan cannot certify the DoD. Re-run when the provider is healthy.',
     );
   }
-  if (verified.length < 1) fail('expected at least one VERIFIED claim, got none.');
-  if (refuted.length < 1) fail('expected at least one REFUTED claim, got none.');
+  if (verified.length < 1) fail('expected at least one SUPPORTED claim, got none.');
+  if (refuted.length < 1) fail('expected at least one CONTRADICTED claim, got none.');
   if (withEvidence.length < 1) fail('expected evidence URLs on at least one verdict, got none.');
 
-  process.stdout.write('✓ DoD §4.2 PASS — live verification returned VERIFIED + REFUTED with evidence.\n');
+  process.stdout.write('✓ DoD §4.2 PASS — live verification returned SUPPORTED + CONTRADICTED with evidence.\n');
   process.exit(0);
 }
 

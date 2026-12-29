@@ -187,7 +187,7 @@ describe('the counter is wired to the engine usage sink', () => {
     const result = await scan('The Eiffel Tower was completed in 1889. Mount Everest is the highest mountain above sea level.', 'gemini');
     expect(Object.keys(result.verifications ?? {}).length).toBeGreaterThan(0);
     expect(sdk.groundedCalls).toBe(2); // one search for each of the two claims
-    expect(sdk.plainCalls).toBe(3); // extraction and two judges ran and were NOT counted
+    expect(sdk.plainCalls).toBe(4); // extraction, the context call and two judges ran and were NOT counted
     expect(getGroundingAllowanceLedger().dayCount()).toBe(2);
   });
 

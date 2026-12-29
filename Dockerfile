@@ -47,8 +47,13 @@ COPY packages/cli/package.json ./packages/cli/
 COPY packages/mcp/package.json ./packages/mcp/
 
 RUN npm ci --omit=dev --ignore-scripts && \
-    # Re-install tsx (devDep, needed at runtime since we run TS source directly)
-    npm install --ignore-scripts tsx@^4.21.0
+    # Re-install tsx (devDep, needed at runtime since we run TS source directly),
+    # at the version package-lock.json holds, so a build cannot pick up a newer one
+    npm install --ignore-scripts "tsx@$(node -p "require('./package-lock.json').packages['node_modules/tsx'].version")"
+
+# The language file for reading pictures: here from the start, not fetched with the first picture.
+RUN wget -qO- https://cdn.jsdelivr.net/npm/@tesseract.js-data/eng@1.0.0/4.0.0_best_int/eng.traineddata.gz | gunzip > eng.traineddata \
+  && echo "5dc5d8d640a212c9d6184921ba103b186f50e0fed9ee716c53e6b312b400d747  eng.traineddata" | sha256sum -c
 
 # Copy source from builder (no node_modules — already installed above)
 COPY --from=builder /build/packages ./packages
@@ -84,8 +89,11 @@ ENV NODE_ENV=production \
     HOST=0.0.0.0 \
     FAULTLINE_PROVIDER=mock
 
-# Entry point — run the TypeScript source directly via tsx
+# Entry point — run the TypeScript source directly, one process, with tsx as a loader.
+# --max-old-space-size keeps Node's own store at about 600 MB. Without it Node may take
+# 1,100 MB on the 2 GB machine (packages/api/fly.toml), beside what is kept outside that
+# store (store/places.ts) and the process that reads files (500 MB).
 # Semgrep wants a USER line; by design there is none (see above): the entrypoint
 # chowns the Fly volume as root, then execs the app as faultline via su-exec.
 # nosemgrep: dockerfile.security.missing-user-entrypoint.missing-user-entrypoint
-ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh", "node_modules/.bin/tsx", "packages/api/src/index.ts"]
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh", "node", "--max-old-space-size=550", "--import", "tsx/esm", "packages/api/src/index.ts"]

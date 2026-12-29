@@ -1,7 +1,7 @@
 /**
  * `faultline guard` — pipe agent output in, get a verdict out.
  *
- *   claude -p "..." | npx @nxtg/faultline guard --fail-on refuted
+ *   claude -p "..." | npx @nxtg/faultline guard --fail-on contradicted
  *
  * Mount 2 of the Agent-Outputs Guard. Same pipeline as `scan`, shaped for the
  * place agent output actually flows through: a pipe, a CI step, a Stop hook.
@@ -20,26 +20,43 @@
  */
 
 import type { ScanResult } from './scan.js';
-import { toClaimVerdict, isRealVerdict, isProviderUnchecked, type Verdict, type ClaimVerdict } from './verdict.js';
+import { toClaimVerdict, hasVerdict, isProviderUnchecked, type Verdict, type ClaimVerdict } from './verdict.js';
 import { auditTrail, type AuditTrail } from './audit-trail.js';
 
-/** What a `--fail-on` value gates against. */
-export type FailOn = 'refuted' | 'unsupported';
+/**
+ * What a `--fail-on` value gates against: `contradicted` or `unverified`, the
+ * API's status words. `refuted` and `unsupported`, the words before the verdict
+ * vocabulary matched the API, are kept as aliases so existing CI configs keep
+ * working: `refuted` is `contradicted`, `unsupported` is `unverified`.
+ */
+export type FailOn = 'contradicted' | 'unverified' | 'refuted' | 'unsupported';
 
-export const FAIL_ON_VALUES: readonly FailOn[] = ['refuted', 'unsupported'];
+export const FAIL_ON_VALUES: readonly FailOn[] = ['contradicted', 'unverified', 'refuted', 'unsupported'];
+
+/** The old --fail-on words and the word each now means. */
+export const FAIL_ON_ALIASES: Readonly<Record<'refuted' | 'unsupported', 'contradicted' | 'unverified'>> = {
+  refuted: 'contradicted',
+  unsupported: 'unverified',
+};
+
+/** The gate a --fail-on value means: an alias resolves to its new word. */
+export function canonicalFailOn(value: FailOn): 'contradicted' | 'unverified' {
+  return value === 'refuted' || value === 'unsupported' ? FAIL_ON_ALIASES[value] : value;
+}
 
 /**
  * Which verdicts each gate level trips on.
  *
- * `unsupported` is the STRICTER setting: it trips on REFUTED *and* on claims
- * that were checked without finding support (including MIXED, where part of
- * the evidence contradicts). It is a superset of `refuted`, not an alternative
- * to it — a caller asking to fail on unsupported certainly wants to fail on
- * outright contradiction too.
+ * `unverified` is the STRICTER setting: it trips on CONTRADICTED *and* on
+ * claims that were checked without finding support (including MIXED, where
+ * part of the evidence contradicts). It is a superset of `contradicted`, not an
+ * alternative to it — a caller asking to fail on unverified certainly wants to
+ * fail on outright contradiction too. Only a claim with a verdict trips a gate
+ * (hasVerdict): a not-checkable claim reads UNVERIFIED but never trips it.
  */
-const GATE_VERDICTS: Record<FailOn, readonly Verdict[]> = {
-  refuted: ['REFUTED'],
-  unsupported: ['REFUTED', 'UNSUPPORTED', 'MIXED'],
+const GATE_VERDICTS: Record<'contradicted' | 'unverified', readonly Verdict[]> = {
+  contradicted: ['CONTRADICTED'],
+  unverified: ['CONTRADICTED', 'UNVERIFIED', 'MIXED'],
 };
 
 export function isFailOn(value: string): value is FailOn {
@@ -83,13 +100,14 @@ export function evaluateGuard(result: ScanResult, failOn?: FailOn): GuardReport 
     };
   });
 
-  const uncheckedCount = claims.filter((c) => c.verdict === 'UNCHECKED').length;
+  // A claim with an unchecked_reason has no verdict: UNCHECKED, or a not-checkable UNVERIFIED.
+  const uncheckedCount = claims.filter((c) => c.unchecked_reason !== undefined).length;
   // Trust the engine's own flag first; fall back to our count so a missing
   // verification record still registers as degradation.
   const degraded = result.degraded === true || claims.some((c) => isProviderUnchecked(c.unchecked_reason));
 
-  const gate = failOn ? GATE_VERDICTS[failOn] : [];
-  const tripped = claims.filter((c) => gate.includes(c.verdict));
+  const gate = failOn ? GATE_VERDICTS[canonicalFailOn(failOn)] : [];
+  const tripped = claims.filter((c) => hasVerdict(c) && gate.includes(c.verdict));
 
   let exitCode = 0;
   let failureReason: GuardReport['failureReason'];
@@ -118,9 +136,9 @@ export function evaluateGuard(result: ScanResult, failOn?: FailOn): GuardReport 
 }
 
 const MARK: Record<Verdict, string> = {
-  VERIFIED: '[OK]',
-  REFUTED: '[!!]',
-  UNSUPPORTED: '[??]',
+  SUPPORTED: '[OK]',
+  CONTRADICTED: '[!!]',
+  UNVERIFIED: '[??]',
   MIXED: '[~~]',
   UNCHECKED: '[--]',
 };
@@ -222,7 +240,7 @@ export function formatGuardJson(report: GuardReport, failOn?: FailOn): string {
       claims: report.claims.map((c) => ({
         claim: c.claim,
         verdict: c.verdict,
-        real_verdict: isRealVerdict(c.verdict),
+        real_verdict: hasVerdict(c),
         evidence_url: c.evidence_url ?? null,
         evidence_urls: c.evidence_urls,
         note: c.note,
