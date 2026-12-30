@@ -7,6 +7,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- The hosted API runs on Node 22 (22.24.0). The image names that version and its digest, and the service does not start on another Node line or an older version. The tests run on the same version. Nothing changes for callers.
+
 ## [v0.13.0] — 2026-12-29
 
 The `faultline-mcp` bin starts as before: `npx -y -p @nxtg/faultline faultline-mcp`, with `FAULTLINE_API_KEY` for the hosted API.
