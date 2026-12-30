@@ -58,6 +58,7 @@ on:
           - gemini-models-unset
           - key-same
           - runtime
+          - keys-from-secrets
           - cited-pages-off
           - cited-pages-on
       spend_cap_usd:
@@ -351,6 +352,30 @@ jobs:
           [[ "$KEY_SHA12" =~ ^[0-9a-f]{12}(,[0-9a-f]{12}){0,11}$ ]] || { echo "key_sha12 must be 12 characters of 0-9a-f, or up to 12 of them with commas"; exit 1; }
           b64=$(printf '%s' "const v=(process.env.$KEY_NAME||'').trim();console.log(JSON.stringify({key:'$KEY_NAME',set:v!=='',same:'$KEY_SHA12'.split(',').map((x)=>v!==''&&require('crypto').createHash('sha256').update(v).digest('hex').startsWith(x))}))" | base64 -w0)
           flyctl ssh console -a "$APP" -C "sh -c 'f=\$(mktemp) && echo $b64 | base64 -d > \"\$f\" && node \"\$f\"; rc=\$?; rm -f \"\$f\"; exit \$rc'"
+
+      # Sets the keys of the machine from the repo secrets NEXT_<name>, all that are there, in one
+      # step: the machine starts once. Values go through stdin, names only are printed.
+      - name: Keys from the repo secrets
+        if: inputs.action == 'keys-from-secrets'
+        env:
+          NEXT_OPENAI_API_KEY: ${{ secrets.NEXT_OPENAI_API_KEY }}
+          NEXT_ANTHROPIC_API_KEY: ${{ secrets.NEXT_ANTHROPIC_API_KEY }}
+          NEXT_GEMINI_API_KEY: ${{ secrets.NEXT_GEMINI_API_KEY }}
+          NEXT_PARALLEL_API_KEY: ${{ secrets.NEXT_PARALLEL_API_KEY }}
+          NEXT_FAULTLINE_API_KEY: ${{ secrets.NEXT_FAULTLINE_API_KEY }}
+          NEXT_FAULTLINE_MEASUREMENT_KEY: ${{ secrets.NEXT_FAULTLINE_MEASUREMENT_KEY }}
+        run: |
+          python3 - > next.env <<'PY'
+          import os, re, sys
+          new = {k[5:]: v for k, v in sorted(os.environ.items()) if k.startswith('NEXT_') and v}
+          if not new: sys.exit('No repo secret NEXT_<name> is set. Nothing was changed.')
+          for k, v in new.items():
+              if not re.fullmatch(r'[A-Za-z0-9_.\-]{20,400}', v): sys.exit(f'{k}: the value has an unexpected form. Nothing was changed.')
+          if len(set(new.values())) != len(new): sys.exit('Two of the keys have the same value. Nothing was changed.')
+          for k, v in new.items(): print(f'{k}={v}')
+          print('sets: ' + ', '.join(new), file=sys.stderr)
+          PY
+          flyctl secrets import -a "$APP" < next.env; rc=$?; rm -f next.env; exit $rc
 
       # What the machine runs, in counts and versions only: this log is public.
       - name: Runtime (read-only)
