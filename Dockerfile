@@ -3,7 +3,11 @@
 # Installs all deps (including devDeps) and transpiles TypeScript via tsx.
 # tsx is a zero-config ts-node replacement that handles ESM natively in Node 20+.
 #
-FROM node:20-alpine AS builder
+# The Node image is named by version and digest, so two builds of one commit run the same Node.
+# To move it: both FROM lines here, the three in packages/api/Dockerfile, NODE_LEAST in
+# docker-entrypoint.sh and node-version in ci.yml and full-suite.yml.
+#
+FROM node:22.24.0-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS builder
 
 WORKDIR /build
 
@@ -31,7 +35,7 @@ RUN cd packages/api && npx tsc --noEmit --skipLibCheck 2>/dev/null || true
 # tsx is kept in runtime because we run TypeScript source directly
 # (no separate compile step keeps the image minimal and avoids stale JS).
 #
-FROM node:20-alpine AS runtime
+FROM node:22.24.0-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS runtime
 
 WORKDIR /app
 
@@ -71,6 +75,8 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
 RUN apk add --no-cache su-exec && \
     mkdir -p /var/log/faultline && chown faultline:faultline /var/log/faultline
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+# The start check runs here too: an image with another Node is not built.
+RUN docker-entrypoint.sh check-node
 
 # No USER line: the entrypoint starts as root, chowns the ledger directory, then
 # drops to the faultline user with su-exec before the app starts.

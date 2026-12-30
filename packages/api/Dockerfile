@@ -1,5 +1,5 @@
 # ── Stage 1: deps ────────────────────────────────────────────────────────────
-FROM node:20-alpine AS deps
+FROM node:22.24.0-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS deps
 WORKDIR /app
 
 # Copy workspace manifests for dependency install
@@ -11,7 +11,7 @@ COPY packages/sdk/package.json ./packages/sdk/ 2>/dev/null || true
 RUN npm ci --ignore-scripts
 
 # ── Stage 2: build ────────────────────────────────────────────────────────────
-FROM node:20-alpine AS build
+FROM node:22.24.0-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS build
 WORKDIR /app
 
 COPY --from=deps /app/node_modules ./node_modules
@@ -24,7 +24,7 @@ COPY . .
 RUN npx tsc --noEmit 2>&1 || true
 
 # ── Stage 3: runtime ──────────────────────────────────────────────────────────
-FROM node:20-alpine AS runtime
+FROM node:22.24.0-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS runtime
 WORKDIR /app
 
 ENV NODE_ENV=production
