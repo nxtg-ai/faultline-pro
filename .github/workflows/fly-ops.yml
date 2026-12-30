@@ -394,6 +394,31 @@ jobs:
               print(w, len(hits), hits[-3:])
           PY
 
+      # Fly's own measurements: since when they reach, and each time the machine started. Times and counts only.
+      - name: Runtime history (read-only)
+        if: inputs.action == 'runtime'
+        run: |
+          python3 - <<'PY'
+          import json, os, time, urllib.parse, urllib.request
+          tok = os.environ['FLY_API_TOKEN'].strip(); auth = tok if tok.startswith('FlyV1 ') else 'Bearer ' + tok
+          def ask(q, a, b, step):
+              u = 'https://api.fly.io/prometheus/personal/api/v1/query_range?' + urllib.parse.urlencode({'query': q, 'start': a, 'end': b, 'step': step})
+              try: return json.load(urllib.request.urlopen(urllib.request.Request(u, headers={'Authorization': auth}), timeout=60))['data']['result']
+              except Exception as e: return 'refused ' + str(getattr(e, 'code', type(e).__name__))
+          iso = lambda t: time.strftime('%Y-%m-%dT%H:%MZ', time.gmtime(t)); now = int(time.time())
+          boots, reach = [], []
+          for d in range(0, 70, 5):
+              r = ask('max(fly_instance_boot_time_seconds{app="faultline-api"}) or max(node_boot_time_seconds{app="faultline-api"}) or max(fly_instance_memory_mem_total{app="faultline-api"})', now - (d + 5) * 86400, now - d * 86400, 600)
+              if isinstance(r, str): print('window', d, r); break
+              v = [(int(t), float(x)) for s in r for t, x in s['values']]; reach += [t for t, _ in v]
+          reach.sort(); print('samples', len(reach), 'from', iso(reach[0]) if reach else None)
+          for a, b in zip(reach, reach[1:]):
+              if b - a > 1500: print('no samples', iso(a), 'to', iso(b))
+          for q in ('fly_instance_exit_code', 'fly_instance_exit_oom', 'fly_instance_up'):
+              r = ask(f'count by (exit_code, oom) ({q}{{app="faultline-api"}})', now - 60 * 86400, now, 3600)
+              print(q, r if isinstance(r, str) else [(s['metric'], len(s['values'])) for s in r])
+          PY
+
       # Whether the API opens the pages an answer cites (FAULTLINE_EVIDENCE_FETCH). "off" costs the
       # passage shown beside a source; verdicts do not use it. Each restarts the machine.
       - name: Cited pages off
