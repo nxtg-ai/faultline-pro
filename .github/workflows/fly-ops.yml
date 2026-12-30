@@ -57,6 +57,9 @@ on:
           - gemini-models-set
           - gemini-models-unset
           - key-same
+          - runtime
+          - cited-pages-off
+          - cited-pages-on
       spend_cap_usd:
         description: 'Monthly ceiling in USD for spend-cap-on, a whole number from 1 to 1000'
         required: false
@@ -348,6 +351,58 @@ jobs:
           [[ "$KEY_SHA12" =~ ^[0-9a-f]{12}$ ]] || { echo "key_sha12 must be 12 characters of 0-9a-f"; exit 1; }
           b64=$(printf '%s' "const v=(process.env.$KEY_NAME||'').trim();console.log(JSON.stringify({key:'$KEY_NAME',set:v!=='',same:v!==''&&require('crypto').createHash('sha256').update(v).digest('hex').startsWith('$KEY_SHA12')}))" | base64 -w0)
           flyctl ssh console -a "$APP" -C "sh -c 'f=\$(mktemp) && echo $b64 | base64 -d > \"\$f\" && node \"\$f\"; rc=\$?; rm -f \"\$f\"; exit \$rc'"
+
+      # What the machine runs, in counts and versions only: this log is public.
+      - name: Runtime (read-only)
+        if: inputs.action == 'runtime'
+        run: |
+          cat > runtime.js <<'JS'
+          const fs = require('fs'), v = process.versions;
+          const read = (f) => { try { return fs.readFileSync(f, 'utf8'); } catch { return ''; } };
+          const up = Number(read('/proc/uptime').split(' ')[0]);
+          const procs = fs.readdirSync('/proc').filter((n) => /^\d+$/.test(n)).map((n) => {
+            const stat = read(`/proc/${n}/stat`), rest = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+            return { name: read(`/proc/${n}/comm`).trim(), args: read(`/proc/${n}/cmdline`).split('\0').length - 1, ageS: Math.round(up - Number(rest[19]) / 100), kernel: read(`/proc/${n}/cmdline`) === '' };
+          }).filter((p) => p.name !== '' && !p.kernel);
+          const conns = {};
+          for (const f of ['tcp', 'tcp6']) for (const l of read(`/proc/net/${f}`).split('\n').slice(1)) {
+            const c = l.trim().split(/\s+/); if (c.length < 4) continue;
+            const local = parseInt(c[1].split(':')[1], 16), far = parseInt(c[2].split(':')[1], 16);
+            const k = c[3] === '0A' ? `listens ${local}` : `state ${c[3]} ${local < 32768 ? `in on ${local}` : `out to ${far}`}`;
+            conns[k] = (conns[k] ?? 0) + 1;
+          }
+          const fresh = [], since = Date.now() - up * 1000 + 60000;
+          const walk = (d, depth) => { let es = []; try { es = fs.readdirSync(d, { withFileTypes: true }); } catch { return; }
+            for (const e of es) { const f = `${d}/${e.name}`; if (e.isDirectory()) { if (depth < 9) walk(f, depth + 1); continue; }
+              try { if (fs.lstatSync(f).mtimeMs > since) fresh.push(f); } catch { /* gone */ } } };
+          for (const d of ['/app', '/tmp', '/usr', '/home', '/root', '/etc', '/var', '/bin', '/sbin', '/lib', '/opt', '/dev/shm']) walk(d, 0);
+          console.log(JSON.stringify({ node: v.node, v8: v.v8, zlibNames: Object.keys(require('zlib').constants).length, upS: Math.round(up), procs, conns, changedSinceStart: fresh.slice(0, 60), changedCount: fresh.length }, null, 1));
+          JS
+          b64=$(base64 -w0 runtime.js)
+          flyctl ssh console -a "$APP" -C "sh -c 'f=\$(mktemp) && echo $b64 | base64 -d > \"\$f\" && node \"\$f\"; rc=\$?; rm -f \"\$f\"; exit \$rc'"
+          echo "--- machine events"
+          flyctl machines list -a "$APP" --json | python3 -c "import json,sys;[print(m['id'], m.get('state'), json.dumps([{k: e.get(k) for k in ('type','status','source','timestamp')} | {'exit': ((e.get('request') or {}).get('exit_event') or {})} for e in m.get('events', [])])) for m in json.load(sys.stdin)]"
+          echo "--- log buffer, counted"
+          flyctl logs -a "$APP" --no-tail > buffer.txt || true
+          python3 - <<'PY'
+          import re
+          t = re.sub(r'\x1b\[[0-9;]*m', '', open('buffer.txt', errors='replace').read()).splitlines()
+          stamps = [m.group(0) for l in t for m in [re.match(r'\d{4}-\d\d-\d\dT[\d:]+Z', l)] if m]
+          print('lines', len(t), 'from', stamps[:1], 'to', stamps[-1:])
+          for w in ('signal', 'exit', 'OOM', 'Out of memory', 'reboot', 'Starting', 'uncaught', 'segfault', 'core dumped', 'Main child', 'error'):
+              hits = [l[:20] for l in t if w.lower() in l.lower()]
+              print(w, len(hits), hits[-3:])
+          PY
+
+      # Whether the API opens the pages an answer cites (FAULTLINE_EVIDENCE_FETCH). "off" costs the
+      # passage shown beside a source; verdicts do not use it. Each restarts the machine.
+      - name: Cited pages off
+        if: inputs.action == 'cited-pages-off'
+        run: flyctl secrets set FAULTLINE_EVIDENCE_FETCH=off -a "$APP"
+
+      - name: Cited pages on
+        if: inputs.action == 'cited-pages-on'
+        run: flyctl secrets unset FAULTLINE_EVIDENCE_FETCH -a "$APP"
 
       - name: Recent logs (buffer only, request lines)
         if: inputs.action == 'logs'
