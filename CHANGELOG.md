@@ -43,6 +43,7 @@ The `faultline-mcp` bin starts as before: `npx -y -p @nxtg/faultline faultline-m
 - Messages go to the error stream. `faultline scan ... > result.json` no longer writes an error into the file.
 - The SARIF files name the version of the command (they said 0.1.0 and 0.4.1).
 - **The action in this repository (`.github/actions/faultline-scan`) always passed its threshold.** Messages of the command went into the result file, which then could not be read and counted as 0 findings. A result that cannot be read fails the step now. The published action `nxtg-ai/faultline-action` never had this fault.
+- A text with thousands of opening brackets no longer holds up the search for a linked title.
 
 ### Fixed: the EU AI Act report
 
@@ -59,6 +60,7 @@ The `faultline-mcp` bin starts as before: `npx -y -p @nxtg/faultline faultline-m
 - **The hosted API runs on Node 22 (22.24.0), live since 2026-12-30.** The service does not start on another Node line or an older version, and the tests run on the same version. Nothing changes for callers.
 - **A normal scan of a very long text no longer waits for sentences it does not check.** The step that finds out what each sentence is about asked for every sentence of the text, also when only eight are checked: nine to eleven requests for a text of 34,000 characters, now one. A text whose sentences fit in one request sends the same request as before, and a full check still asks about every sentence. The same holds for the command with your own key.
 - An upload in which no text is found, and a PDF that is damaged or locked with a password, get `400` and one plain sentence. They got `500`.
+- A picture that is cut off or has broken bytes gets `400` and "This picture cannot be opened. It may be damaged." It got `500` and was told to try again later.
 - Each run of a schedule or a recurring job is started once.
 - What a request had reserved of a claim limit is given back when its caller leaves before the answer.
 
@@ -123,7 +125,7 @@ The `faultline-mcp` bin starts as before: `npx -y -p @nxtg/faultline faultline-m
 - **Nothing is checked that the text does not say.** A claim holding a name, a number, a size word or an address that is not in the submitted text is replaced by the sentence it came from, word for word (or left out when a kept claim already comes from that sentence, which is then re-checked unbilled). A citation keeps only the title, authors, year and venue the text itself gives, outside link addresses, with the year and authors near the title.
 - **AI-tool citation codes and invisible characters are removed before extraction.** ChatGPT's citation spans, `citeturn...`, `genui{...}`, `oaicite` and `【n†source】` marks, private-use and zero-width characters. Joiners that shape a word (Persian, Hindi, joined emoji) stay.
 - **A blank line, a list item and a markdown heading end a sentence.** A list of links, a heading or a line with no full stop was joined to the next sentence and checked with it. Headings and bare source names are not checked.
-- Link, label and marker patterns are read in linear time, so a text of brackets or a long list of links cannot hold a scan up.
+- Link, label and marker patterns are read in linear time, so a text of brackets or a long list of links cannot hold a scan up. One pattern was missed; 0.13.1 mends it.
 - **How long the hosted API keeps a deep scan's result:** one hour after you first fetched it whole, and 24 hours after its end if you have not. Before, 24 hours from its start. Keep the result when you get it; its counts stay. A claim you were never shown is not charged when the result ends, also after a restart, without you asking.
 - **What one key can have at the same time is written down** (`docs/INTEGRATION.md`): 15 scans at work, 3 files waiting, 1 archive, 20 estimates, 100 queued scans, 20 schedules and recurring jobs. More is refused at once with `busy`, before anything is spent. The last 500 finished queued scans are kept (before, 1,000), so fetch yours soon.
 - The hosted API reads texts and files in processes of their own, and keeps texts and results compressed. An ordinary phone photo and a page scanned in colour at 600 dpi can be read; a picture that is too large is told so.
