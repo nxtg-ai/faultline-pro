@@ -21,6 +21,8 @@
 
 import { scan, type ScanResult } from './scan.js';
 import { scanLocal } from './local-scan.js';
+import { callWithKey, hideKeys } from '../lib/hide-key.js';
+import { withNotice } from './practice.js';
 import { DEFAULT_VERIFY_CAP } from './verify-cap.js';
 
 /** Hosted API used when FAULTLINE_API_URL is not set explicitly. */
@@ -141,11 +143,11 @@ export async function hostedScan(
   const maxClaims = hostedClaimLimit(options);
   let res: Response;
   try {
-    res = await fetchImpl(url, {
+    res = await callWithKey(url, transport.apiKey, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-api-key': transport.apiKey },
+      headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ text, ...(provider ? { provider } : {}), ...(maxClaims !== undefined ? { maxClaims } : {}) }),
-    });
+    }, fetchImpl);
   } catch (err) {
     throw new HostedScanError(
       `could not reach ${url} — ${err instanceof Error ? err.message : String(err)}. ` +
@@ -157,7 +159,7 @@ export async function hostedScan(
     const raw = await res.text().catch(() => '');
     // A server that echoes the request (a proxy, a custom FAULTLINE_API_URL)
     // must not put the caller's key into the error text.
-    const body = raw.split(transport.apiKey).join('[redacted]');
+    const body = hideKeys(raw, transport.apiKey);
     throw new HostedScanError(explainStatus(res.status, body.slice(0, 300)), res.status);
   }
 
@@ -184,7 +186,7 @@ export async function runScan(
   options: RunScanOptions = {},
 ): Promise<ScanResult> {
   if (transport.mode === 'hosted') {
-    return hostedScan(text, provider, transport, deps.fetchImpl ?? fetch, options);
+    return withNotice(await hostedScan(text, provider, transport, deps.fetchImpl ?? fetch, options));
   }
   // Local: the user's own FAULTLINE_GROUNDING applies (scanLocal); unset, it is exactly scan().
   const limit = claimLimit(options);

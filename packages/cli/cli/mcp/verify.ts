@@ -47,7 +47,7 @@ export function autoDetectProvider(env: NodeJS.ProcessEnv = process.env): string
  */
 export const NO_KEY_MESSAGE =
   'no key: nothing was verified. Set FAULTLINE_API_KEY to a Faultline API key ' +
-  '(https://faultline.nxtg.ai/account/api-key) to verify on the hosted API, or a provider key ' +
+  '(https://nxtg.ai/contact?ref=faultline-api-key) to verify on the hosted API, or a provider key ' +
   'such as GEMINI_API_KEY to verify locally. For a SYNTHETIC demo that checks nothing, name ' +
   'provider "mock" or set FAULTLINE_PROVIDER=mock.';
 

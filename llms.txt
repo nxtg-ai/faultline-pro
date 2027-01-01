@@ -32,11 +32,11 @@ No API key required for the `mock` provider. Real verification uses:
 ## Key Differentiators
 
 - **Claim-level, not prompt-level** — Faultline forensics output; Promptfoo tests input prompts (note: Promptfoo acquired by OpenAI, March 2026 — Faultline remains independent)
-- **EU AI Act report** — Sorts what a scan found in one text by article (5, 6, 9 to 15, 50, 52, 53), by the words in the sentences. It does not assess an AI system: an article the text says nothing about can still read COMPLIANT and counts in the 0-100 score. Threshold and strict mode for CI, history per project
+- **EU AI Act report** — Sorts what a scan found in one text by article (5, 6, 9 to 15, 50, 52, 53), by the words in the sentences. It does not assess an AI system: an article the text can show nothing about reads "not assessed". An exit code for CI, history per project
 - **5 compliance report formats** — JSON, PDF (EU-branded), Markdown (GFM for PR comments), SARIF 2.1.0 (GitHub Code Scanning), HTML (standalone viewable)
 - **Weakest-link detection** — Finds the single claim that most undermines the argument's credibility
 - **Provider-agnostic** — 5 providers; runtime switching with `--provider`; auto-failover with circuit breaker
-- **SARIF output** — Native GitHub Code Scanning integration; both scan findings and compliance violations appear as code annotations
+- **SARIF output** — Native GitHub Code Scanning integration; scan findings and what the EU AI Act word check found appear as code annotations
 - **Multi-model consensus is Enterprise only**: `POST /scan/stream` with `pipelineConfig.consensus: true` returns `403 consensus_not_in_plan` below Enterprise (server-enforced)
 - **Spend controls**: a $100/month provider-spend cap with an append-only ledger (enforcement ships dormant, off in production on 2026-10-01); `POST /critique` is rate limited and covered by it
 - **Enterprise API** — REST + GraphQL; API key management; multi-tenant; GDPR Article 15/17; audit trail; webhooks
@@ -48,7 +48,7 @@ No API key required for the `mock` provider. Real verification uses:
 ## Use Cases
 
 1. **Compliance gating in CI/CD** — Block deployments when AI output contains High/Critical risk claims; SARIF annotations in GitHub
-2. **EU AI Act notes** — A report of what the scan found in a text, sorted by article. Not a conformity assessment: an article the text says nothing about can still read COMPLIANT
+2. **EU AI Act notes** — A report of what the scan found in a text, sorted by article. It assesses no AI system
 3. **LLM output QA** — Spot-check AI-generated documentation, support responses, or marketing copy for factual accuracy
 4. **Red-team support** — Find which specific claim in a document is most likely to be challenged
 5. **Multi-tenant platforms** — Per-tenant scan history, cost tracking, GDPR data export/erasure
@@ -63,11 +63,10 @@ claude -p "..." | faultline guard --fail-on refuted   # verify piped agent outpu
 faultline scan --fail-on high         # CI gate (exit 1 on High/Critical)
 faultline weakest --input <file>      # Find weakest claim only
 faultline compare --before a.txt --after b.txt  # Diff two scans
-faultline compliance-report --input scan.json --ci  # EU AI Act pass/fail gate
+faultline compliance-report --input scan.json --ci  # EU AI Act word check, exit 1 when a stop rule is met
 faultline compliance-report --input scan.json --format sarif --output compliance.sarif  # SARIF for Code Scanning
 faultline compliance-report --input scan.json --format markdown  # GFM for PR comments
 faultline compliance-report --input scan.json --format html  # Standalone HTML report
-faultline compliance-report --input scan.json --ci --threshold 80 --strict  # Require score >= 80 + all articles compliant
 faultline init                        # Setup wizard (auto-detects configured providers)
 ```
 
@@ -83,12 +82,12 @@ Key endpoints:
 - `GET /usage`: per-key usage and monthly quota; admin keys also see the provider-spend budget
 - `POST /scan/batch` — scan multiple texts
 - `POST /scan/diff` — compare two texts
-- `POST /scan/compliance-gate` — scan text + evaluate EU AI Act compliance (200=pass, 422=fail)
-- `GET /scan/:id/compliance` — evaluate compliance for existing scan (supports threshold/strict)
-- `POST /scan/compliance-diff` — compare compliance between two scans
-- `GET /scan/:id/compliance/badge` — SVG compliance badge for README embedding
-- `GET /compliance/history` — time-series compliance gate history (filter by project/since/limit)
-- `GET /compliance/trend` — compliance score direction for a project (up/down/stable)
+- `POST /scan/compliance-gate` — scan text + EU AI Act word check (200 = no stop rule met, 422 = one is met)
+- `GET /scan/:id/compliance` — the same check for a stored scan (supports threshold/strict)
+- `POST /scan/compliance-diff` — compare two scans by article
+- `GET /scan/:id/compliance/badge` — a small image: "not assessed" or "see report", no score
+- `GET /compliance/history` — history of the word checks (filter by project/since/limit)
+- `GET /compliance/trend` — direction of the old score (up/down/stable), goes with it
 - `GET /compliance/deadlines` — EU AI Act, GDPR, NIST upcoming dates
 - `GET /claims/trending` — claim frequency, emerging patterns, verdict alerts
 - `GET /npm/downloads` — npm download overview across all tracked packages
@@ -150,7 +149,7 @@ docs/
 - **Versions (2026-10-02)**: CLI 0.11.1 on npm; hosted API 0.11.1 (`GET https://faultline-api.fly.dev/health`)
 - **Tests (run 2026-10-01)**: 4,909 JavaScript/TypeScript (api 2,450; cli 2,371; mcp 49; web 39) plus 100 Python SDK tests, all passing
 - **CRUCIBLE Gate 6 mutation scores**: last measured 2026-03-21 to 2026-04-17 (`docs/mutation-testing.md`), not re-run since
-- **EU AI Act reporting**: Art. 5/6/9/10/11/12/13/14/15/50/52/53 evidence mapping, evidence strength scoring, Annex III conformity checklist, gating, SARIF, 5 output formats
+- **EU AI Act reporting**: sentences of one text sorted by article (5, 6, 9 to 15, 50, 53), exit code for CI, 5 output formats; no assessment of an AI system
 - **GDPR**: Article 15 export + Article 17 erasure implemented
 - **Security**: security headers (CSP, X-Frame-Options, nosniff), timing-safe auth, GraphQL query bounds, Mermaid XSS sanitization
 - **Web app**: https://faultline.nxtg.ai (separate repo, `faultline-web`)

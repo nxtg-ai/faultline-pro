@@ -1,10 +1,14 @@
 // Measures the extraction leg alone on the G0 inputs (docs/research/2026-11-05-extraction-cost.md).
-// Run from the repo root: GEMINI_API_KEY=... npx tsx scripts/measure-extraction-cost.mts <out.jsonl>
+// Run from the repo root: GEMINI_API_KEY=... FAULTLINE_MEASUREMENT_GEMINI_SHA12=... npx tsx scripts/measure-extraction-cost.mts <out.jsonl>
 // Writes one row per call to <out.jsonl> and the per-set means to <out>.summary.json.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { captureUsage } from '../packages/cli/lib/usage-sink.ts';
 import { extractForFullScan } from '../packages/cli/cli/scan.ts';
 import { summarizeScanUsage } from '../packages/api/src/store/consensus-cost.ts';
+import { measurementRefusal } from './lib/measurement-guard.mjs';
+
+const refusal = measurementRefusal({ geminiKey: process.env.GEMINI_API_KEY ?? '' });
+if (refusal) { console.error(refusal); process.exit(2); }
 
 const out = process.argv[2];
 const gold = readFileSync('docs/research/data/factcheck-bench-subtask4-claim-factuality.jsonl', 'utf8')

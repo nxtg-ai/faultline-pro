@@ -821,13 +821,6 @@ describe('buildEuComplianceReport()', () => {
     expect(typeof parsed.complianceScore).toBe('number');
   });
 
-  it('complianceScore appears in CI gate output', () => {
-    const report = buildEuComplianceReport(makeScan());
-    const gate = evaluateComplianceGate(report);
-    const output = renderCiGateOutput(gate, report);
-    expect(output).toContain('/100');
-  });
-
   it('defaults projectName when not provided', () => {
     const report = buildEuComplianceReport(makeScan());
     expect(typeof report.projectName).toBe('string');
@@ -1122,14 +1115,13 @@ describe('renderComplianceReportPdf()', () => {
     await expect(renderComplianceReportPdf(report)).resolves.toBeInstanceOf(Buffer);
   });
 
-  it('generates PDF with Annex III for high-risk scan', async () => {
+  it('generates a PDF for a high-risk scan', async () => {
     const scan = makeScan({ overallRisk: 'high' });
     const report = buildEuComplianceReport(scan);
     expect(report.annexIIIChecklist.applicable).toBe(true);
     const buf = await renderComplianceReportPdf(report);
     expect(buf).toBeInstanceOf(Buffer);
-    // PDF is larger with Annex III section
-    expect(buf.length).toBeGreaterThan(5000);
+    expect(buf.subarray(0, 5).toString()).toBe('%PDF-');
   });
 
   it('low-risk PDF omits Annex III section but still succeeds', async () => {
@@ -1256,7 +1248,7 @@ describe('CLI: compliance-report command', () => {
     expect(output).toContain('compliance-report');
   });
 
-  it('--ci flag: exits 0 for compliant low-risk scan', async () => {
+  it('--ci flag: exits 0 for a low-risk text', async () => {
     const scanFile = join(tmpDir, 'scan.json');
     writeFileSync(scanFile, JSON.stringify(makeScan()));
 
@@ -1264,11 +1256,11 @@ describe('CLI: compliance-report command', () => {
       'compliance-report', '--input', scanFile, '--ci',
     ]);
     expect(exitCode).toBe(0);
-    expect(output).toContain('PASS');
+    expect(output).toContain('No stop rule is met');
     expect(output).toContain('Exit code: 0');
   });
 
-  it('--ci flag: exits 1 for non-compliant scan', async () => {
+  it('--ci flag: exits 1 when a stop rule is met', async () => {
     const scan = makeScan({
       claims: [
         { id: 'c1', text: 'Wrong claim.', type: 'fact', importance: 4 },
@@ -1289,7 +1281,7 @@ describe('CLI: compliance-report command', () => {
       'compliance-report', '--input', scanFile, '--ci',
     ]);
     expect(exitCode).toBe(1);
-    expect(output).toContain('FAIL');
+    expect(output).toContain('Stop rules met:');
     expect(output).toContain('Exit code: 1');
   });
 
@@ -1316,7 +1308,7 @@ describe('CLI: compliance-report command', () => {
     ]);
     expect(output).toContain('Article 9');
     expect(output).toContain('Article 13');
-    expect(output).toContain('[PASS]');
+    expect(output).toContain(': not assessed');
   });
 
   it('--ci help text visible in usage', async () => {
@@ -1428,7 +1420,7 @@ describe('evaluateComplianceGate()', () => {
     expect(typeof gate.art6ConformityRequired).toBe('boolean');
   });
 
-  it('CG5: renderCiGateOutput mentions conformity assessment when Art. 6 triggers gate fail', () => {
+  it('CG5: renderCiGateOutput names the high-risk words when Art. 6 triggers gate fail', () => {
     const scan = makeScan({
       overallRisk: 'medium',
       complianceReport: makeComplianceReport({
@@ -1440,68 +1432,12 @@ describe('evaluateComplianceGate()', () => {
     const report = buildEuComplianceReport(scan);
     const gate = evaluateComplianceGate(report);
     const output = renderCiGateOutput(gate, report);
-    expect(output).toContain('conformity assessment required');
-    expect(output).toContain('FAIL');
+    expect(output).toContain('The text holds words of a high-risk area of Annex III (1 claim).');
+    expect(output).toContain('Exit code: 1');
   });
 });
 
 describe('renderCiGateOutput()', () => {
-  it('includes PASS for passing gate', () => {
-    const report = buildEuComplianceReport(makeScan());
-    const gate = evaluateComplianceGate(report);
-    const output = renderCiGateOutput(gate, report);
-    expect(output).toContain('PASS');
-    expect(output).toContain('Exit code: 0');
-  });
-
-  it('includes FAIL for failing gate', () => {
-    const scan = makeScan({
-      claims: [
-        { id: 'c1', text: 'X.', type: 'fact', importance: 4 },
-        { id: 'c2', text: 'Y.', type: 'fact', importance: 4 },
-        { id: 'c3', text: 'Z.', type: 'fact', importance: 4 },
-      ],
-      verifications: {
-        c1: { claimId: 'c1', status: 'contradicted', explanation: 'No.', sources: [] },
-        c2: { claimId: 'c2', status: 'contradicted', explanation: 'No.', sources: [] },
-        c3: { claimId: 'c3', status: 'contradicted', explanation: 'No.', sources: [] },
-      },
-      overallRisk: 'critical',
-    });
-    const report = buildEuComplianceReport(scan);
-    const gate = evaluateComplianceGate(report);
-    const output = renderCiGateOutput(gate, report);
-    expect(output).toContain('FAIL');
-    expect(output).toContain('Exit code: 1');
-    expect(output).toContain('non-compliant');
-  });
-
-  it('lists all articles with [PASS] or [FAIL] prefix', () => {
-    const report = buildEuComplianceReport(makeScan());
-    const gate = evaluateComplianceGate(report);
-    const output = renderCiGateOutput(gate, report);
-    for (const a of gate.articles) {
-      expect(output).toContain(a.article);
-    }
-    expect(output).toContain('[PASS]');
-  });
-
-  it('shows article pass ratio', () => {
-    const report = buildEuComplianceReport(makeScan());
-    const gate = evaluateComplianceGate(report);
-    const output = renderCiGateOutput(gate, report);
-    expect(output).toContain(`/${gate.totalArticles} passing`);
-  });
-
-  it('shows Annex III checklist for high-risk scans', () => {
-    const report = buildEuComplianceReport(makeScan({ overallRisk: 'high' }));
-    const gate = evaluateComplianceGate(report);
-    const output = renderCiGateOutput(gate, report);
-    expect(output).toContain('Annex III Conformity Assessment');
-    expect(output).toContain('Pass rate:');
-    expect(output).toContain('Article 9');
-    expect(output).toContain('Article 15');
-  });
 
   it('omits Annex III checklist for low-risk scans', () => {
     const report = buildEuComplianceReport(makeScan());
@@ -1629,7 +1565,7 @@ describe('CLI: compliance-report --diff', () => {
     const { exitCode, output } = await main([
       'compliance-report', '--diff', `${beforeFile},${afterFile}`,
     ]);
-    expect(output).toContain('Compliance Diff');
+    expect(output).toContain('two texts compared');
     expect(output).toContain('->');
     // Regressed = exit 1
     expect(exitCode).toBe(1);
@@ -1867,27 +1803,6 @@ describe('remediations in buildEuComplianceReport()', () => {
     expect(art9!.status).toBe('non-compliant');
     expect(art9!.remediations.length).toBeGreaterThan(0);
   });
-
-  it('RR18: CI gate output includes remediations when failing', () => {
-    const scan = makeScan({
-      claims: [
-        { id: 'c1', text: 'Wrong.', type: 'fact', importance: 5 },
-        { id: 'c2', text: 'Also wrong.', type: 'fact', importance: 4 },
-        { id: 'c3', text: 'Still wrong.', type: 'fact', importance: 3 },
-      ],
-      verifications: {
-        c1: { claimId: 'c1', status: 'contradicted', explanation: 'No.', sources: [] },
-        c2: { claimId: 'c2', status: 'contradicted', explanation: 'No.', sources: [] },
-        c3: { claimId: 'c3', status: 'contradicted', explanation: 'No.', sources: [] },
-      },
-      overallRisk: 'critical',
-    });
-    const report = buildEuComplianceReport(scan);
-    const gate = evaluateComplianceGate(report);
-    const output = renderCiGateOutput(gate, report);
-    expect(output).toContain('Recommended Remediations');
-    expect(output).toContain('Article 9');
-  });
 });
 
 // ── N-167: Compliance Threshold Configuration ───────────────────────────────
@@ -1969,11 +1884,11 @@ describe('evaluateComplianceGate() threshold/strict options', () => {
     expect(gate.pass).toBe(true);
   });
 
-  it('TH8: CI gate output shows threshold when set', () => {
+  it('TH8: CI gate output says what the threshold compares', () => {
     const report = buildEuComplianceReport(makeScan());
     const gate = evaluateComplianceGate(report, { threshold: 80 });
     const output = renderCiGateOutput(gate, report);
-    expect(output).toContain('threshold: 80');
+    expect(output).toContain('compares an old score that says nothing about an AI system');
   });
 
   it('TH9: CI gate output shows score below threshold message', () => {
@@ -1984,7 +1899,7 @@ describe('evaluateComplianceGate() threshold/strict options', () => {
     const report = buildEuComplianceReport(scan);
     const gate = evaluateComplianceGate(report, { threshold: 100 });
     const output = renderCiGateOutput(gate, report);
-    expect(output).toContain('below threshold');
+    expect(output).toContain('The old score is under the threshold of 100.');
   });
 
   it('TH10: strict + threshold can be combined', () => {
@@ -2029,28 +1944,6 @@ describe('evaluateComplianceGate() threshold/strict options', () => {
     const gate = evaluateComplianceGate(report, { strict: true });
     expect(gate.pass).toBe(true);
   });
-
-  it('TH14: CI gate output shows Annex III failure details for high-risk', () => {
-    // Use a scan that produces Annex III fail items (many contradictions → Art.15 fail)
-    const scan = makeScan({
-      overallRisk: 'high',
-      claims: [
-        { id: 'c1', text: 'Wrong.', type: 'fact', importance: 4 },
-        { id: 'c2', text: 'Also wrong.', type: 'fact', importance: 4 },
-        { id: 'c3', text: 'Very wrong.', type: 'fact', importance: 4 },
-      ],
-      verifications: {
-        c1: { claimId: 'c1', status: 'contradicted', explanation: 'No.', sources: [] },
-        c2: { claimId: 'c2', status: 'contradicted', explanation: 'No.', sources: [] },
-        c3: { claimId: 'c3', status: 'contradicted', explanation: 'No.', sources: [] },
-      },
-    });
-    const report = buildEuComplianceReport(scan);
-    const gate = evaluateComplianceGate(report, { strict: true });
-    const output = renderCiGateOutput(gate, report);
-    expect(output).toContain('Annex III');
-    expect(output).toContain('conformity item(s) require attention');
-  });
 });
 
 // ── N-168: Compliance Badge SVG ─────────────────────────────────────────────
@@ -2059,18 +1952,6 @@ describe('renderComplianceBadgeSvg()', () => {
   it('BG1: returns valid SVG with xmlns', () => {
     const svg = renderComplianceBadgeSvg(100, true);
     expect(svg).toContain('xmlns="http://www.w3.org/2000/svg"');
-  });
-
-  it('BG2: passing badge shows PASS and green color', () => {
-    const svg = renderComplianceBadgeSvg(95, true);
-    expect(svg).toContain('PASS');
-    expect(svg).toContain('#4c1'); // bright green for score >= 80
-  });
-
-  it('BG3: failing badge shows FAIL and red color', () => {
-    const svg = renderComplianceBadgeSvg(25, false);
-    expect(svg).toContain('FAIL');
-    expect(svg).toContain('#e05d44'); // red for score < 50
   });
 
   it('BG4: default label is "EU AI Act"', () => {
@@ -2082,21 +1963,6 @@ describe('renderComplianceBadgeSvg()', () => {
     const svg = renderComplianceBadgeSvg(80, true, { label: 'Compliance' });
     expect(svg).toContain('Compliance');
     expect(svg).not.toContain('EU AI Act');
-  });
-
-  it('BG6: score is displayed in badge', () => {
-    const svg = renderComplianceBadgeSvg(73, true);
-    expect(svg).toContain('73');
-  });
-
-  it('BG7: yellow color for failing but score >= 50', () => {
-    const svg = renderComplianceBadgeSvg(65, false);
-    expect(svg).toContain('#dfb317');
-  });
-
-  it('BG8: light green for passing but score < 80', () => {
-    const svg = renderComplianceBadgeSvg(70, true);
-    expect(svg).toContain('#a3c51c');
   });
 
   it('BG9: includes aria-label for accessibility', () => {
@@ -2225,7 +2091,7 @@ describe('CLI --ci with config file', () => {
     ]);
     // Opinion makes Art. 50 partial → score < 100 → fails threshold
     expect(exitCode).toBe(1);
-    expect(output).toContain('FAIL');
+    expect(output).toContain('under the threshold of 100');
   });
 });
 
@@ -2261,57 +2127,16 @@ describe('renderComplianceReportMarkdown()', () => {
     expect(md.length).toBeGreaterThan(0);
   });
 
-  it('MD2: contains H2 heading with PASS status', () => {
-    const md = renderComplianceReportMarkdown(makeReport(), makeGate());
-    expect(md).toContain('## ');
-    expect(md).toContain('PASS');
-    expect(md).toContain(':white_check_mark:');
-  });
-
-  it('MD3: contains H2 heading with FAIL status when gate fails', () => {
-    const md = renderComplianceReportMarkdown(makeReport(), makeGate({ pass: false, exitCode: 1 }));
-    expect(md).toContain('FAIL');
-    expect(md).toContain(':x:');
-  });
-
-  it('MD4: contains metrics table with score and risk', () => {
-    const report = makeReport();
-    const gate = makeGate();
-    const md = renderComplianceReportMarkdown(report, gate);
-    expect(md).toContain(`| **Score** | ${report.complianceScore}/100 |`);
-    expect(md).toContain('| **Overall Risk** |');
-    expect(md).toContain('| **Project** | TestProject |');
-  });
-
-  it('MD5: contains article status table with all articles', () => {
-    const md = renderComplianceReportMarkdown(makeReport(), makeGate());
-    expect(md).toContain('### Article Status');
-    expect(md).toContain('| Article | Status | Result |');
-    expect(md).toContain('Article 9');
-    expect(md).toContain('Article 13');
-    expect(md).toContain('Article 50');
-  });
-
-  it('MD6: shows threshold in metrics table when non-zero', () => {
-    const md = renderComplianceReportMarkdown(makeReport(), makeGate({ threshold: 80 }));
-    expect(md).toContain('| **Threshold** | 80 |');
-  });
-
   it('MD7: omits threshold row when threshold is 0', () => {
     const md = renderComplianceReportMarkdown(makeReport(), makeGate({ threshold: 0 }));
     expect(md).not.toContain('**Threshold**');
   });
 
-  it('MD8: includes collapsible remediations when articles have them', () => {
+  it('MD8: a backslash in the text keeps its place, and a pipe behind it stays inside its cell', () => {
     const report = makeReport();
-    // Inject remediations into an article
-    report.articleEvidence[0].remediations = ['Fix issue A', 'Fix issue B'];
-    const md = renderComplianceReportMarkdown(report, makeGate({ pass: false, exitCode: 1 }));
-    expect(md).toContain('<details>');
-    expect(md).toContain('Recommended Remediations');
-    expect(md).toContain('- Fix issue A');
-    expect(md).toContain('- Fix issue B');
-    expect(md).toContain('</details>');
+    report.projectName = 'C:\\docs \\| gap | x';
+    const row = renderComplianceReportMarkdown(report, makeGate()).split('\n').find((l) => l.startsWith('| **Project**'));
+    expect(row).toBe('| **Project** | C:\\\\docs \\\\\\| gap \\| x |');
   });
 
   it('MD9: omits remediations section when no articles have them', () => {
@@ -2335,22 +2160,7 @@ describe('renderComplianceReportMarkdown()', () => {
   it('MD11: claims analysed count matches report summary', () => {
     const report = makeReport();
     const md = renderComplianceReportMarkdown(report, makeGate());
-    expect(md).toContain(`| **Claims Analysed** | ${report.summary.totalClaimsAnalyzed} |`);
-  });
-
-  it('MD12: high-risk findings shown in metrics table', () => {
-    const report = makeReport();
-    const md = renderComplianceReportMarkdown(report, makeGate());
-    expect(md).toContain(`| **High-Risk Findings** | ${report.summary.highRiskFindings} |`);
-  });
-
-  it('MD13: shows Annex III table for high-risk reports', () => {
-    const report = buildEuComplianceReport(makeScan({ overallRisk: 'high' }), { projectName: 'TestProject' });
-    const gate = evaluateComplianceGate(report);
-    const md = renderComplianceReportMarkdown(report, gate);
-    expect(md).toContain('### Annex III Conformity Assessment');
-    expect(md).toContain('annex-iii-1');
-    expect(md).toContain('**Pass rate:**');
+    expect(md).toContain(`| **Claims** | ${report.summary.totalClaimsAnalyzed} |`);
   });
 
   it('MD14: omits Annex III for low-risk reports', () => {
@@ -2380,8 +2190,8 @@ describe('compliance-report --format markdown', () => {
     ]);
     expect(exitCode).toBe(0);
     expect(output).toContain('## ');
-    expect(output).toContain('EU AI Act Compliance');
-    expect(output).toContain('Article Status');
+    expect(output).toContain('EU AI Act word check');
+    expect(output).toContain('What the text shows');
     expect(output).toContain('Faultline Pro');
   });
 
@@ -2415,8 +2225,7 @@ describe('compliance-report --format markdown', () => {
       'compliance-report', '--input', scanPath, '--format', 'markdown', '--threshold', '80',
     ]);
     expect(exitCode).toBe(0);
-    expect(output).toContain('**Threshold**');
-    expect(output).toContain('80');
+    expect(output).toContain('The threshold compares an old score');
   });
 });
 
@@ -2508,7 +2317,7 @@ describe('renderComplianceReportSarif()', () => {
     const results = parsed.runs[0].results;
     expect(results.length).toBeGreaterThan(0);
     expect(results[0].level).toBe('warning');
-    expect(results[0].message.text).toContain('partial');
+    expect(results[0].properties.status).toBe('partial');
   });
 
   it('SF9: non-compliant article produces error result', () => {
@@ -2662,33 +2471,8 @@ describe('renderComplianceReportHtml()', () => {
 
   it('HT2: title contains project name', () => {
     const html = renderComplianceReportHtml(makeReport(), makeGate());
-    expect(html).toContain('<title>EU AI Act Compliance');
+    expect(html).toContain('<title>EU AI Act word check');
     expect(html).toContain('HTMLProject');
-  });
-
-  it('HT3: shows PASS status when gate passes', () => {
-    const html = renderComplianceReportHtml(makeReport(), makeGate());
-    expect(html).toContain('PASS');
-  });
-
-  it('HT4: shows FAIL status when gate fails', () => {
-    const html = renderComplianceReportHtml(makeReport(), makeGate({ pass: false, exitCode: 1 }));
-    expect(html).toContain('FAIL');
-  });
-
-  it('HT5: contains summary cards with score and risk', () => {
-    const report = makeReport();
-    const html = renderComplianceReportHtml(report, makeGate());
-    expect(html).toContain(`${report.complianceScore}/100`);
-    expect(html).toContain('Overall Risk');
-    expect(html).toContain('Claims');
-  });
-
-  it('HT6: contains article status table', () => {
-    const html = renderComplianceReportHtml(makeReport(), makeGate());
-    expect(html).toContain('Article Status');
-    expect(html).toContain('Article 9');
-    expect(html).toContain('Article 50');
   });
 
   it('HT7: escapes HTML in user content', () => {
@@ -2697,20 +2481,6 @@ describe('renderComplianceReportHtml()', () => {
     const html = renderComplianceReportHtml(report, makeGate());
     expect(html).not.toContain('<script>');
     expect(html).toContain('&lt;script&gt;');
-  });
-
-  it('HT8: includes remediations when articles have them', () => {
-    const report = makeReport();
-    report.articleEvidence[0].remediations = ['Fix XSS', 'Add CSRF'];
-    const html = renderComplianceReportHtml(report, makeGate());
-    expect(html).toContain('Fix XSS');
-    expect(html).toContain('Add CSRF');
-  });
-
-  it('HT9: shows threshold card when non-zero', () => {
-    const html = renderComplianceReportHtml(makeReport(), makeGate({ threshold: 80 }));
-    expect(html).toContain('Threshold');
-    expect(html).toContain('80');
   });
 
   it('HT10: omits threshold card when zero', () => {
@@ -2728,15 +2498,6 @@ describe('renderComplianceReportHtml()', () => {
   it('HT12: status badges use colored spans', () => {
     const html = renderComplianceReportHtml(makeReport(), makeGate());
     expect(html).toContain('class="badge"');
-  });
-
-  it('HT13: shows Annex III section for high-risk reports', () => {
-    const report = buildEuComplianceReport(makeScan({ overallRisk: 'high' }), { projectName: 'HTMLProject' });
-    const gate = evaluateComplianceGate(report);
-    const html = renderComplianceReportHtml(report, gate);
-    expect(html).toContain('Annex III Conformity Assessment');
-    expect(html).toContain('Pass Rate');
-    expect(html).toContain('annex-iii-1');
   });
 
   it('HT14: omits Annex III section for low-risk reports', () => {

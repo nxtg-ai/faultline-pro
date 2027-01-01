@@ -22,6 +22,7 @@ import { createGeminiProvider, createOpenAIProvider, createClaudeProvider } from
 import { OpenAIWebSearchRetriever } from '../providers/openai_web_search_retriever.js';
 import { consensusVerify, type NamedProvider } from '../consensus/consensus_engine.js';
 import type { Claim, ProviderVote, Source } from '../types.js';
+import { measurementRefusal } from '../../../scripts/lib/measurement-guard.mjs';
 
 function loadEnv(): Record<string, string> {
   const path = join(process.cwd(), '..', 'api', '.env');
@@ -36,6 +37,11 @@ function loadEnv(): Record<string, string> {
 
 const env = loadEnv();
 const geminiKey = env.GEMINI_API_KEY ?? '';
+const refusal = measurementRefusal({ geminiKey });
+if (refusal) {
+  console.error(refusal);
+  process.exit(2);
+}
 const openaiKey = env.OPENAI_API_KEY ?? '';
 const claudeKey = env.ANTHROPIC_API_KEY ?? '';
 process.env.OPENAI_API_KEY = openaiKey; // retriever reads model override from env

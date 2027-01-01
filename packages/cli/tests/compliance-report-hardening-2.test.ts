@@ -318,24 +318,24 @@ describe('N-210 D2 — renderComplianceDiffOutput trend icons', () => {
     expect(output).toContain('[ ]');
   });
 
-  it('D2-6: null before shows N/A label', () => {
+  it('D2-6: null before shows that it was not in it', () => {
     const before = makeMinimalReport({ articleEvidence: [] });
     const after = makeMinimalReport({
       articleEvidence: [makeArticle('Article 5 – Prohibited', 'non-compliant')],
     });
     const diff = diffComplianceReports(before, after);
     const output = renderComplianceDiffOutput(diff);
-    expect(output).toContain('N/A');
+    expect(output).toContain('Article 5, Prohibited AI practices: not in it -> not assessed');
   });
 
-  it('D2-7: null after shows N/A label', () => {
+  it('D2-7: null after shows that it is not in it', () => {
     const before = makeMinimalReport({
       articleEvidence: [makeArticle('Article 5 – Prohibited', 'non-compliant')],
     });
     const after = makeMinimalReport({ articleEvidence: [] });
     const diff = diffComplianceReports(before, after);
     const output = renderComplianceDiffOutput(diff);
-    expect(output).toContain('N/A');
+    expect(output).toContain('-> not in it');
   });
 
   it('D2-8: summary shows improved/regressed/unchanged counts', () => {
@@ -445,17 +445,6 @@ describe('N-210 E1 — evaluateComplianceGate nonCompliantCount without riskFail
 // ── Group E2: renderCiGateOutput conditional sections ─────────────────────────
 
 describe('N-210 E2 — renderCiGateOutput conditional sections', () => {
-  it('E2-1: threshold label shown when threshold > 0', () => {
-    const report = buildEuComplianceReport(makeScan({
-      verifications: {
-        c1: { claimId: 'c1', status: 'supported', explanation: 'OK.', sources: [{ uri: 'http://a.com', title: 'A' }] },
-        c2: { claimId: 'c2', status: 'supported', explanation: 'OK.', sources: [{ uri: 'http://b.com', title: 'B' }] },
-      },
-    }));
-    const gate = evaluateComplianceGate(report, { threshold: 75 });
-    const output = renderCiGateOutput(gate, report);
-    expect(output).toContain('threshold: 75');
-  });
 
   it('E2-2: threshold label NOT shown when threshold = 0 (default)', () => {
     const report = buildEuComplianceReport(makeScan());
@@ -464,43 +453,11 @@ describe('N-210 E2 — renderCiGateOutput conditional sections', () => {
     expect(output).not.toContain('threshold:');
   });
 
-  it('E2-3: annex III section rendered when applicable and items present', () => {
-    const scan = makeScan({ overallRisk: 'high' });
-    const report = buildEuComplianceReport(scan);
-    const gate = evaluateComplianceGate(report);
-    const output = renderCiGateOutput(gate, report);
-    // annexApplicable=true for high risk → section appears
-    expect(output).toContain('Annex III Conformity Assessment:');
-    expect(output).toContain('Pass rate:');
-  });
-
   it('E2-4: annex section NOT rendered for low risk (not applicable)', () => {
     const report = buildEuComplianceReport(makeScan());
     const gate = evaluateComplianceGate(report);
     const output = renderCiGateOutput(gate, report);
     expect(output).not.toContain('Annex III Conformity Assessment:');
-  });
-
-  it('E2-5: non-compliant count message rendered when nonCompliantCount > 0', () => {
-    const scan = makeScan({
-      overallRisk: 'low',
-      ruleFindings: [
-        { ruleId: 'bias-detection', severity: 'high', message: 'Bias.', match: 'bias', offset: 0 },
-      ],
-    });
-    const report = buildEuComplianceReport(scan);
-    const gate = evaluateComplianceGate(report);
-    const output = renderCiGateOutput(gate, report);
-    expect(output).toContain('non-compliant article(s) found');
-    expect(output).toContain(`${gate.nonCompliantCount}`);
-  });
-
-  it('E2-6: high risk message rendered when overallRisk is high', () => {
-    const scan = makeScan({ overallRisk: 'high' });
-    const report = buildEuComplianceReport(scan);
-    const gate = evaluateComplianceGate(report);
-    const output = renderCiGateOutput(gate, report);
-    expect(output).toContain('Overall risk is HIGH');
   });
 
   it('E2-7: critical risk message rendered when overallRisk is critical', () => {
@@ -523,20 +480,12 @@ describe('N-210 E2 — renderCiGateOutput conditional sections', () => {
     expect(output).toContain('CRITICAL');
   });
 
-  it('E2-8: score below threshold message rendered when threshold fails', () => {
-    const report = buildEuComplianceReport(makeScan());
-    const gate = evaluateComplianceGate(report, { threshold: 100 });
-    const output = renderCiGateOutput(gate, report);
-    expect(output).toContain('Compliance score');
-    expect(output).toContain('below threshold 100');
-  });
-
   it('E2-9: Exit code: 0 shown in passing output', () => {
     const report = buildEuComplianceReport(makeScan());
     const gate = evaluateComplianceGate(report);
     const output = renderCiGateOutput(gate, report);
     expect(output).toContain('Exit code: 0');
-    expect(output).toContain('All articles compliant');
+    expect(output).toContain('That does not say that a system meets the EU AI Act.');
   });
 
   it('E2-10: Exit code: 1 shown in failing output', () => {
@@ -545,35 +494,6 @@ describe('N-210 E2 — renderCiGateOutput conditional sections', () => {
     const gate = evaluateComplianceGate(report);
     const output = renderCiGateOutput(gate, report);
     expect(output).toContain('Exit code: 1');
-  });
-
-  it('E2-11: remediations section rendered when failing articles have remediations', () => {
-    const scan = makeScan({
-      overallRisk: 'low',
-      ruleFindings: [
-        { ruleId: 'bias-detection', severity: 'high', message: 'Bias.', match: 'bias', offset: 0 },
-      ],
-    });
-    const report = buildEuComplianceReport(scan);
-    const gate = evaluateComplianceGate(report);
-    const output = renderCiGateOutput(gate, report);
-    expect(output).toContain('Recommended Remediations:');
-  });
-
-  it('E2-12: PASS/FAIL label reflects gate result', () => {
-    const passScan = makeScan({
-      verifications: {
-        c1: { claimId: 'c1', status: 'supported', explanation: 'OK.', sources: [{ uri: 'http://a.com', title: 'A' }] },
-        c2: { claimId: 'c2', status: 'supported', explanation: 'OK.', sources: [{ uri: 'http://b.com', title: 'B' }] },
-      },
-    });
-    const passReport = buildEuComplianceReport(passScan);
-    const passGate = evaluateComplianceGate(passReport);
-    expect(renderCiGateOutput(passGate, passReport)).toContain('PASS');
-
-    const failReport = buildEuComplianceReport(makeScan({ overallRisk: 'high' }));
-    const failGate = evaluateComplianceGate(failReport);
-    expect(renderCiGateOutput(failGate, failReport)).toContain('FAIL');
   });
 });
 

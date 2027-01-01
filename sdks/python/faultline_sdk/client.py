@@ -242,7 +242,7 @@ class FaultlineClient:
         threshold: int | None = None,
         strict: bool | None = None,
     ) -> ComplianceGateResponse:
-        """Scan text and evaluate EU AI Act compliance in a single call.
+        """Scan a text and sort what was found by EU AI Act article in a single call. It assesses no AI system.
 
         Returns a :class:`~faultline_sdk.models.ComplianceGateResponse` containing
         the pass/fail gate result, full compliance report, and the stored scan ID.
@@ -266,7 +266,7 @@ class FaultlineClient:
 
             response = client.compliance_gate("AI will cure cancer by 2025.", provider="mock")
             if not response.gate.passed:
-                print(f"FAIL: {response.gate.non_compliant_count} non-compliant articles")
+                print("A stop rule is met")
         """
         body: dict[str, Any] = {"text": text}
         if provider is not None:
@@ -293,13 +293,13 @@ class FaultlineClient:
         threshold: int | None = None,
         strict: bool | None = None,
     ) -> ComplianceGateResponse:
-        """Evaluate EU AI Act compliance for an existing scan result.
+        """The EU AI Act word check of a stored scan.
 
         Args:
             scan_id: ID of a previously stored scan.
             project_name: Optional project name for the compliance report.
-            threshold: Minimum compliance score (0-100) to pass.
-            strict: When True, all articles must be compliant or N/A.
+            threshold: Compares the old score (0-100); goes in the version after 0.13.1.
+            strict: Stops at less; always stops with a real provider.
 
         Returns:
             A :class:`~faultline_sdk.models.ComplianceGateResponse`.

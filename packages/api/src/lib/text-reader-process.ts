@@ -13,7 +13,7 @@ async function answerTo(task: ReaderTask): Promise<ReaderAnswer> {
   try {
     if (task.kind === 'count') return { sentences: splitSentences(task.text).length };
     if (task.kind === 'rules') return { findings: findRules(task.text, task.ruleNames) };
-    const step = await claimsOrQuestions(task.text, task.answers, task.asksContext);
+    const step = await claimsOrQuestions(task.text, task.answers, task.asksContext, task.cap);
     if (!('claims' in step)) return step;
     return { packed: new Uint8Array(deflateRawSync(packClaims(step.claims), { level: 1 })) };
   } catch (error) {

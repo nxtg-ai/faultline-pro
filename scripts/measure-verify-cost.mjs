@@ -15,6 +15,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readAdminKey } from './accuracy-g0.mjs';
+import { measurementRefusal } from './lib/measurement-guard.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const GOLD = path.join(REPO_ROOT, 'docs/research/data/factcheck-bench-subtask4-claim-factuality.jsonl');
@@ -25,6 +26,9 @@ const args = process.argv.slice(2);
 const flag = (name, dflt) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : dflt; };
 const api = flag('--api', 'https://faultline-api.fly.dev').replace(/\/+$/, '');
 const out = flag('--out', undefined);
+
+const refusal = measurementRefusal({ api });
+if (refusal) { console.error(refusal); process.exit(2); }
 
 const key = readAdminKey(process.env, path.join(process.env.HOME, '.config/faultline/hosted-api-key.env'));
 if (!key) { console.error('no admin key'); process.exit(2); }

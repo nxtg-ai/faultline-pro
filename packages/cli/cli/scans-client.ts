@@ -3,6 +3,8 @@
  * Talks to the Faultline API server's /scans endpoints.
  */
 
+import { callWithKey, hideKeys } from '../lib/hide-key.js';
+
 export interface ScanEntry {
   id: string;
   textHash: string;
@@ -47,20 +49,14 @@ export interface ScanUsageResult {
 }
 
 async function apiFetch(url: string, apiKey: string, options?: RequestInit): Promise<unknown> {
-  const res = await fetch(url, {
-    ...options,
-    headers: {
-      'x-api-key': apiKey,
-      'content-type': 'application/json',
-      ...(options?.headers ?? {}),
-    },
-  });
+  const res = await callWithKey(url, apiKey, { ...options, headers: { 'content-type': 'application/json' } });
   const text = await res.text();
   let body: unknown;
   try { body = JSON.parse(text); } catch { body = { error: text }; }
   if (!res.ok) {
-    const msg = (body as { error?: string })?.error ?? `HTTP ${res.status}`;
-    return { error: msg };
+    const said = (body as { error?: unknown })?.error ?? `HTTP ${res.status}`;
+    const msg = typeof said === 'string' ? said : JSON.stringify(said);
+    return { error: hideKeys(msg, apiKey) };
   }
   return body;
 }

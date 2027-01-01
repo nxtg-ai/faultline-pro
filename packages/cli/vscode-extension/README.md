@@ -26,7 +26,7 @@ Inline AI claim forensics in your editor. Scan any document for unverified claim
 |---------|---------|-------------|
 | `faultline.scanOnSave` | `true` | Auto-scan on file save |
 | `faultline.provider` | `mock` | AI provider |
-| `faultline.minConfidence` | `0` | Min confidence threshold |
+| `faultline.minConfidence` | `0` | Filters the legal sorting of the claims by a fixed value, not the verdicts. Will be removed in 0.14.0 |
 | `faultline.rules` | `[]` | Rules (pii, toxicity, bias) |
 
 ## Requirements

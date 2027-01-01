@@ -11,6 +11,8 @@
  *              extension throws before reading file
  */
 
+import { spawnSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -106,6 +108,29 @@ describe('extractTextFromBuffer', () => {
     await expect(extractTextFromBuffer(buf, 'application/pdf'))
       .rejects.toThrow('PDF contains no extractable text.');
   });
+
+  it('a damaged PDF is told so in our words, whatever the PDF reader calls it; a lack of memory is not the file', async () => {
+    const named = (name: string, message: string) => Object.assign(new Error(message), { name });
+    for (const error of [named('InvalidPDFException', 'Invalid PDF structure'), named('PasswordException', 'No password given'), named('UnknownErrorException', 'Invalid root reference'), new Error('bad XRef entry')]) {
+      mockPdf.mockRejectedValue(error);
+      await expect(extractTextFromBuffer(buf, 'application/pdf')).rejects.toMatchObject({ name: 'UnreadableFileError', why: 'damaged', message: 'The PDF could not be read. It may be damaged or locked with a password.' });
+    }
+    mockPdf.mockRejectedValue(new RangeError('Array buffer allocation failed'));
+    await expect(extractTextFromBuffer(buf, 'application/pdf')).rejects.toThrow('Array buffer allocation failed');
+  });
+
+  it('an error the PDF reader throws behind its answer does not end the command; another one is not swallowed', () => {
+    const run = (late: string): number | null => spawnSync(process.execPath, ['--import', 'tsx/esm', '--input-type=module', '-e', `
+      const { extractTextFromBuffer } = await import(${JSON.stringify(pathToFileURL(join(__dirname, '../cli/extract.ts')).href)});
+      const read = extractTextFromBuffer(Buffer.from('nothing'), 'application/pdf').catch(() => {});
+      Promise.reject(${late});
+      await read;
+      await new Promise((done) => setTimeout(done, 50));
+      process.exit(7);`], { cwd: join(__dirname, '..'), stdio: 'ignore' }).status;
+    expect(run("Object.assign(new Error('End of file inside array'), { name: 'FormatError' })")).toBe(7);
+    expect(run("'FormatError: End of file inside array'")).toBe(7);
+    expect(run("new TypeError('ours')")).toBe(1);
+  }, 30_000); // starts three programs
 
   it('EX10: PDF text over 50000 chars is sliced to TEXT_LIMIT', async () => {
     mockPdf.mockResolvedValue({ text: 'A'.repeat(60000) });

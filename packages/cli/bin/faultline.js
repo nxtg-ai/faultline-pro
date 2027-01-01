@@ -2,8 +2,10 @@
 
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { execFileSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import { constants } from 'node:os';
 import { createRequire } from 'node:module';
+import { nodeNotice } from './node-notice.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const cliPath = resolve(__dirname, '..', 'cli', 'index.ts');
@@ -15,16 +17,17 @@ const cliPath = resolve(__dirname, '..', 'cli', 'index.ts');
 const pkgRequire = createRequire(import.meta.url);
 const tsxLoaderUrl = `file://${pkgRequire.resolve('tsx')}`;
 
-try {
-  execFileSync(
-    process.execPath,
-    ['--import', tsxLoaderUrl, cliPath, ...process.argv.slice(2)],
-    { stdio: 'inherit' },
-  );
-} catch (err) {
-  // execFileSync throws on non-zero exit; the child already printed output
-  if (err && typeof err === 'object' && 'status' in err) {
-    process.exit(err.status);
-  }
+const notice = nodeNotice();
+if (notice) console.error(notice);
+
+const child = spawn(process.execPath, ['--import', tsxLoaderUrl, cliPath, ...process.argv.slice(2)], { stdio: 'inherit' });
+
+// A stop of this process stops the command too: `watch` would go on scanning, on the user's key.
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => child.kill(signal));
+
+// A command that was killed did not pass: 128 + signal, as a shell says it.
+child.on('exit', (code, signal) => process.exit(code ?? 128 + (constants.signals[signal] ?? 1)));
+child.on('error', (err) => {
+  console.error(`Error: faultline could not start: ${err.message}`);
   process.exit(1);
-}
+});

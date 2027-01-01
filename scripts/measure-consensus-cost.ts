@@ -31,6 +31,7 @@
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { measurementRefusal } from './lib/measurement-guard.mjs';
 import { captureAll, extractPrompt, type CallType } from './consensus-cost/capture';
 import { LIVE_RATES, LIVE_RATES_PINNED_ON, ENGINE_DEFAULT_MODELS, MANAGED_RATES_MIRROR, liveRatesReady, type Rate } from './consensus-cost/rates';
 
@@ -265,6 +266,11 @@ async function main(): Promise<void> {
   const paid = args.has('--paid');
   if (paid && !args.has('--confirm-spend')) {
     console.error('REFUSED: --paid requires --confirm-spend (this makes real, billed API calls).');
+    process.exit(2);
+  }
+  const refusal = paid ? measurementRefusal({ geminiKey: process.env.GEMINI_API_KEY ?? '' }) : null;
+  if (refusal) {
+    console.error(refusal);
     process.exit(2);
   }
   const throttleArg = process.argv.find((a) => a.startsWith('--throttle-ms='));

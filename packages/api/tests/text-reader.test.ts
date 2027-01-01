@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { connect, type AddressInfo } from 'node:net';
 import type { FastifyInstance } from 'fastify';
-import { extractForFullScan, splitSentences } from '@nxtg/faultline/cli/scan.js';
+import { extractForFullScan, scan, splitSentences } from '@nxtg/faultline/cli/scan.js';
 import { registerProvider } from '@nxtg/faultline/providers/registry.js';
 import type { Claim } from '@nxtg/faultline/types.js';
 import { buildServer } from '../src/server.js';
@@ -55,6 +55,31 @@ describe('the text reader', () => {
     expect(apart.claims.length).toBeGreaterThan(50);
     expect(whole(apart)).toEqual(whole(here));
   });
+
+  it('asks for the context of the sentences a scan checks, as it does without the reader (1.18.11.42)', async () => {
+    const asked: string[][] = [];
+    registerProvider('reader-long', () => ({
+      name: 'reader-long', modelId: 'fixture',
+      extractClaims: async (t: string) => listed(t).map((c, i) => ({ ...c, importance: i % 25 === 24 ? 4 : 2 })),
+      extractContext: async (_: string, claims: Array<{ id: string }>) => { asked.push(claims.map((c) => c.id)); return claims.map(({ id }) => ({ id, subject: 'Output' })); },
+      verifyClaim: async (c: Claim) => ({ claimId: c.id, status: 'supported', explanation: 'ok', sources: [{ title: 't', uri: 'https://e.example' }] }),
+      generateCritiqueAndPrompt: async () => ({ critique: '', improvedPrompt: '' }),
+    }) as never);
+    const text = Array.from({ length: 200 }, (_, i) => `Output of mill ${i} rose by ${i + 3} percent in the year.`).join(' ');
+    const apart = await scan(text, 'reader-long');
+    const askedApart = asked.splice(0);
+    await stopTextReader();
+    const here = await scan(text, 'reader-long');
+    expect(askedApart).toHaveLength(1);
+    expect(askedApart[0]).toHaveLength(32);
+    expect(asked).toEqual(askedApart);
+    expect(whole(apart.claims)).toEqual(whole(here.claims));
+    // A full check still asks about every one.
+    startTextReader();
+    asked.length = 0;
+    await extractForFullScan(text, 'reader-long');
+    expect(asked.flat()).toHaveLength(200);
+  }, 20_000); // Starts the reader twice.
 
   it('refuses a text that takes too long, alone: the one that waits behind it is read', async () => {
     setReaderLimitsForTests({ ms: 400 });

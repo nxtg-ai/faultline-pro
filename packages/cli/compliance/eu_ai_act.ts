@@ -104,8 +104,13 @@ export interface ClaimRiskMapping {
   riskLevel: EURiskLevel;
   category: EURiskCategory;
   matchedPatterns: string[];
+  /** @deprecated Goes with `confidenceScore`. */
   confidence: 'high' | 'medium' | 'low';
-  /** Numeric confidence score (0.0-1.0) for the risk classification. */
+  /**
+   * @deprecated A fixed value of the legal category and the verdict, for one more version. Nobody measured it
+   * and it does not say how sure a verdict is: 0.95 prohibited, 0.9 or 0.7 high-risk area, 0.85 contradicted,
+   * 0.6 mixed, 0.3 everything else, a supported claim included.
+   */
   confidenceScore: number;
 }
 

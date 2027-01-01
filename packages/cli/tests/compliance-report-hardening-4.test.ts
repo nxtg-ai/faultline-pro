@@ -22,7 +22,6 @@ vi.stubGlobal('fetch', vi.fn());
 import {
   buildEuComplianceReport,
   evaluateComplianceGate,
-  renderCiGateOutput,
   getRemediations,
 } from '../cli/compliance-report.js';
 import type { EuAiActComplianceReport } from '../cli/compliance-report.js';
@@ -570,80 +569,6 @@ describe('N-210 H4g — buildTestCategoryMappings unacceptable riskLevel + Art.6
     const report = buildEuComplianceReport(scan);
     const art6 = report.articleEvidence.find(e => e.article.includes('Article 6'));
     expect(art6?.remediations?.some(r => r.includes('Article 49'))).toBe(true);
-  });
-});
-
-// ── Group H4h: renderCiGateOutput annex item icons + arithmetic ───────────────
-
-describe('N-210 H4h — renderCiGateOutput annex item icons and arithmetic', () => {
-  function makeAnnexReport(items: EuAiActComplianceReport['annexIIIChecklist']['items'], passRate = 0.5): EuAiActComplianceReport {
-    return makeMinimalReport({
-      overallRisk: 'high',
-      annexIIIChecklist: { applicable: true, passRate, items },
-      articleEvidence: [
-        {
-          article: 'Article 9 – Risk Management System',
-          requirement: 'R', status: 'partial',
-          findings: ['High risk.'], remediations: [],
-          evidenceCount: 0, sourceCount: 0, strengthScore: 0,
-        },
-      ],
-    });
-  }
-
-  it('H4h-1: annex item status pass → [PASS] icon in output (kills status StringLiteral)', () => {
-    const report = makeAnnexReport([
-      { id: 'a-9', article: 'Art. 9', requirement: 'Risk management', status: 'pass', evidence: 'e' },
-    ]);
-    const gate = evaluateComplianceGate(report);
-    const output = renderCiGateOutput(gate, report);
-    expect(output).toContain('[PASS]');
-    expect(output).toContain('Art. 9');
-  });
-
-  it('H4h-2: annex item status fail → [FAIL] icon in output (kills status StringLiteral)', () => {
-    const report = makeAnnexReport([
-      { id: 'a-10', article: 'Art. 10', requirement: 'Data governance', status: 'fail', evidence: 'e' },
-    ]);
-    const gate = evaluateComplianceGate(report);
-    const output = renderCiGateOutput(gate, report);
-    expect(output).toContain('[FAIL]');
-  });
-
-  it('H4h-3: annex item status partial → [PART] icon in output (kills status StringLiteral)', () => {
-    const report = makeAnnexReport([
-      { id: 'a-11', article: 'Art. 11', requirement: 'Technical doc', status: 'partial', evidence: 'e' },
-    ]);
-    const gate = evaluateComplianceGate(report);
-    const output = renderCiGateOutput(gate, report);
-    expect(output).toContain('[PART]');
-  });
-
-  it('H4h-4: passRate 0.75 → 75% shown in output (kills * 100 arithmetic)', () => {
-    const report = makeAnnexReport([
-      { id: 'a-9', article: 'Art. 9', requirement: 'Risk', status: 'pass', evidence: 'e' },
-    ], 0.75);
-    const gate = evaluateComplianceGate(report);
-    const output = renderCiGateOutput(gate, report);
-    expect(output).toContain('75%');
-  });
-
-  it('H4h-5: passRate 0.50 → 50% shown in output (kills * 100 arithmetic)', () => {
-    const report = makeAnnexReport([
-      { id: 'a-9', article: 'Art. 9', requirement: 'Risk', status: 'fail', evidence: 'e' },
-    ], 0.50);
-    const gate = evaluateComplianceGate(report);
-    const output = renderCiGateOutput(gate, report);
-    expect(output).toContain('50%');
-  });
-
-  it('H4h-6: pass rate text label present (kills StringLiteral for "Pass rate:" label)', () => {
-    const report = makeAnnexReport([
-      { id: 'a-9', article: 'Art. 9', requirement: 'Risk', status: 'pass', evidence: 'e' },
-    ], 1.0);
-    const gate = evaluateComplianceGate(report);
-    const output = renderCiGateOutput(gate, report);
-    expect(output).toContain('Pass rate:');
   });
 });
 

@@ -19,7 +19,7 @@ import { PackedJson } from './packed-json.js';
  */
 
 export type ReaderTask =
-  | { kind: 'claims'; text: string; answers: Answers; asksContext: boolean }
+  | { kind: 'claims'; text: string; answers: Answers; asksContext: boolean; cap?: number }
   | { kind: 'count'; text: string }
   | { kind: 'rules'; text: string; ruleNames?: string[] };
 
@@ -147,11 +147,11 @@ export function packedClaims(claims: readonly Claim[]): PackedJson {
 
 export const claimsFrom = (packed: PackedJson): Claim[] => unpackClaims(packed.json());
 
-const readApart: ClaimReader = async (text, provider) => {
+const readApart: ClaimReader = async (text, provider, cap) => {
   const answers: Answers = { contexts: {} };
   const asksContext = typeof provider.extractContext === 'function';
   for (;;) {
-    const step = await reader!.read({ kind: 'claims', text, answers, asksContext }, limits.ms);
+    const step = await reader!.read({ kind: 'claims', text, answers, asksContext, cap }, limits.ms);
     if ('packed' in step) {
       const packed = PackedJson.ofBytes(step.packed);
       const claims = claimsFrom(packed);

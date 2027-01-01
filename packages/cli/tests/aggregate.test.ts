@@ -272,9 +272,10 @@ describe('renderAggregatedReport()', () => {
       expect(output).toContain('## Recommended Mitigations');
     });
 
-    it('should include confidence distribution', () => {
+    it('gives no confidence figure', () => {
       const output = renderAggregatedReport(sampleReport, 'markdown');
-      expect(output).toContain('## Confidence Distribution');
+      expect(output).not.toMatch(/confidence/i);
+      expect(renderAggregatedReport(sampleReport, 'html')).not.toMatch(/confidence/i);
     });
 
     it('should include footer', () => {

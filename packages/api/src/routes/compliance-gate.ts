@@ -26,6 +26,7 @@ import {
   type EuAiActComplianceReport,
   type CiGateResult,
 } from '@nxtg/faultline/cli/compliance-report.js';
+import { REPORT_LIMITS, nothingFound, printedArticles, type PrintedArticle } from '@nxtg/faultline/cli/compliance-words.js';
 
 // ── Request/Response Schemas ─────────────────────────────────────────────────
 
@@ -61,43 +62,34 @@ interface ComplianceGateResponse {
 interface DashboardEntry {
   projectName: string;
   scanId: string;
-  complianceScore: number;
   pass: boolean;
   overallRisk: string;
   timestamp: string;
 }
 
+/**
+ * The page shows what each text shows and whether a stop rule of the gate was met.
+ * No score, no pass rate: a text cannot give them (GoPMO 1.18.11.51).
+ */
 function buildComplianceDashboardHtml(
   history: DashboardEntry[],
-  latest: { complianceScore: number; pass: boolean; overallRisk: string; projectName: string } | null,
   total: number,
-  passCount: number,
-  daysUntilArt50: number,
-  articleStatuses: Array<{ article: string; status: string; score: number }>,
-  recentScores: number[],
+  articles: PrintedArticle[],
 ): string {
-  const scoreColor = (s: number) => s >= 80 ? '#22c55e' : s >= 50 ? '#eab308' : '#ef4444';
   const riskColor = (r: string) => {
-    const map: Record<string, string> = { Low: '#22c55e', Medium: '#eab308', High: '#f97316', Critical: '#ef4444' };
-    return map[r] ?? '#6b7280';
+    const map: Record<string, string> = { low: '#22c55e', medium: '#eab308', high: '#f97316', critical: '#ef4444' };
+    return map[r.toLowerCase()] ?? '#9ca3af';
   };
-  const passRate = total > 0 ? Math.round((passCount / total) * 100) : 0;
+  const readingColor = { 'not assessed': '#9ca3af', 'evidence found': '#60a5fa', 'partial evidence': '#eab308', gap: '#ef4444' };
+  const stop = (pass: boolean) => (pass ? 'none met' : 'met');
+  const latest = history[0];
 
-  const rows = history.map(e => {
-    const date = new Date(e.timestamp).toISOString().replace('T', ' ').slice(0, 19);
-    const chip = e.pass
-      ? '<span style="background:#22c55e;color:#fff;padding:2px 8px;border-radius:4px;font-size:12px">PASS</span>'
-      : '<span style="background:#ef4444;color:#fff;padding:2px 8px;border-radius:4px;font-size:12px">FAIL</span>';
-    return `<tr>
-      <td style="padding:8px;border-bottom:1px solid #333">${esc(e.projectName)}</td>
-      <td style="padding:8px;border-bottom:1px solid #333;text-align:center"><span style="color:${scoreColor(e.complianceScore)};font-weight:bold">${e.complianceScore}</span></td>
-      <td style="padding:8px;border-bottom:1px solid #333;text-align:center">${chip}</td>
-      <td style="padding:8px;border-bottom:1px solid #333;text-align:center"><span style="color:${riskColor(e.overallRisk)}">${esc(e.overallRisk)}</span></td>
-      <td style="padding:8px;border-bottom:1px solid #333;color:#9ca3af">${date}</td>
-    </tr>`;
-  }).join('\n');
-
-  const countdownColor = daysUntilArt50 <= 30 ? '#ef4444' : daysUntilArt50 <= 90 ? '#f97316' : '#eab308';
+  const rows = history.map((e) => `<tr>
+      <td>${esc(e.projectName)}</td>
+      <td style="color:${e.pass ? '#9ca3af' : '#f97316'}">${stop(e.pass)}</td>
+      <td style="color:${riskColor(e.overallRisk)}">${esc(e.overallRisk)}</td>
+      <td style="color:#9ca3af">${new Date(e.timestamp).toISOString().replace('T', ' ').slice(0, 19)}</td>
+    </tr>`).join('\n');
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -105,90 +97,61 @@ function buildComplianceDashboardHtml(
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="refresh" content="30">
-  <title>EU AI Act Compliance Dashboard — Faultline</title>
+  <title>EU AI Act word check, Faultline</title>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
     body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #0f172a; color: #e2e8f0; padding: 24px; }
     h1 { font-size: 24px; margin-bottom: 4px; }
-    .subtitle { color: #94a3b8; margin-bottom: 24px; }
-    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 16px; margin-bottom: 32px; }
-    .card { background: #1e293b; border-radius: 12px; padding: 20px; text-align: center; }
-    .card-label { font-size: 12px; color: #94a3b8; text-transform: uppercase; letter-spacing: 1px; margin-bottom: 8px; }
-    .card-value { font-size: 32px; font-weight: 700; }
-    .card-sub { font-size: 12px; color: #64748b; margin-top: 4px; }
+    h2 { font-size: 18px; margin: 32px 0 12px; color: #f8fafc; }
+    .note { color: #cbd5e1; margin-bottom: 24px; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 16px; }
+    .card { background: #1e293b; border-radius: 12px; padding: 20px; }
+    .card-label { font-size: 13px; color: #94a3b8; margin-bottom: 8px; }
+    .card-value { font-size: 24px; font-weight: 700; }
+    .card-sub { font-size: 13px; color: #94a3b8; margin-top: 4px; }
     table { width: 100%; border-collapse: collapse; background: #1e293b; border-radius: 12px; overflow: hidden; }
-    th { padding: 12px 8px; text-align: left; background: #334155; color: #94a3b8; font-size: 12px; text-transform: uppercase; letter-spacing: 1px; }
-    .section-title { font-size: 18px; margin-bottom: 12px; color: #f8fafc; }
-    .empty { text-align: center; padding: 40px; color: #64748b; }
-    .countdown { display: inline-block; background: #1e293b; border: 1px solid ${countdownColor}; border-radius: 8px; padding: 4px 12px; font-size: 14px; color: ${countdownColor}; }
+    th { padding: 12px 8px; text-align: left; background: #334155; color: #cbd5e1; font-size: 13px; }
+    td { padding: 8px; border-bottom: 1px solid #333; vertical-align: top; }
+    .empty { text-align: center; padding: 40px; color: #94a3b8; }
   </style>
 </head>
 <body>
-  <h1>EU AI Act Compliance Dashboard</h1>
-  <p class="subtitle">
-    Faultline Pro — Forensic Compliance Intelligence
-    &nbsp;&middot;&nbsp;
-    <span class="countdown">Article 50 enforcement: ${daysUntilArt50} days</span>
-  </p>
+  <h1>EU AI Act word check</h1>
+  <p class="note">${REPORT_LIMITS}</p>
 
   <div class="cards">
     <div class="card">
-      <div class="card-label">Latest Score</div>
-      <div class="card-value" style="color:${latest ? scoreColor(latest.complianceScore) : '#64748b'}">${latest ? latest.complianceScore : '—'}</div>
-      <div class="card-sub">${latest ? esc(latest.projectName) : 'No evaluations yet'}</div>
+      <div class="card-label">Latest text</div>
+      <div class="card-value">${latest ? esc(latest.projectName) : '—'}</div>
+      <div class="card-sub">${latest ? `overall risk of the text: ${esc(latest.overallRisk)}` : 'No text checked yet'}</div>
     </div>
     <div class="card">
-      <div class="card-label">Status</div>
-      <div class="card-value" style="color:${latest?.pass ? '#22c55e' : '#ef4444'}">${latest ? (latest.pass ? 'PASS' : 'FAIL') : '—'}</div>
-      <div class="card-sub">${latest ? esc(latest.overallRisk) + ' risk' : ''}</div>
+      <div class="card-label">Stop rules of the gate</div>
+      <div class="card-value">${latest ? stop(latest.pass) : '—'}</div>
+      <div class="card-sub">for the latest text</div>
     </div>
     <div class="card">
-      <div class="card-label">Pass Rate</div>
-      <div class="card-value" style="color:${passRate >= 80 ? '#22c55e' : passRate >= 50 ? '#eab308' : '#ef4444'}">${passRate}%</div>
-      <div class="card-sub">${passCount} of ${total} evaluations</div>
-    </div>
-    <div class="card">
-      <div class="card-label">Countdown</div>
-      <div class="card-value" style="color:${countdownColor}">${daysUntilArt50}</div>
-      <div class="card-sub">days to Art. 50 enforcement</div>
+      <div class="card-label">Texts checked</div>
+      <div class="card-value">${total}</div>
     </div>
   </div>
 
-  <h2 class="section-title" style="margin-top:32px">Score Trend</h2>
-  <div style="display:flex;align-items:flex-end;gap:4px;height:60px;margin-bottom:32px;background:#1e293b;border-radius:12px;padding:16px">
-    ${recentScores.length > 0 ? recentScores.map(s => {
-      const h = Math.max(4, (s / 100) * 40);
-      return `<div style="width:24px;height:${h}px;background:${scoreColor(s)};border-radius:4px" title="${s}"></div>`;
-    }).join('') : '<span style="color:#64748b">No data</span>'}
-  </div>
+  ${articles.length > 0 ? `
+  <h2>Articles (latest text)</h2>
+  <table>
+    <thead><tr><th>Article</th><th>What the text shows</th><th>Found in the text</th></tr></thead>
+    <tbody>${articles.map((a) => `<tr>
+      <td>${esc(a.name)}</td>
+      <td style="color:${readingColor[a.reading]}">${a.reading}</td>
+      <td>${a.hints.length > 0 ? esc(a.hints.join('; ')) : nothingFound(a.number)}</td>
+    </tr>`).join('')}</tbody>
+  </table>` : ''}
 
-  ${articleStatuses.length > 0 ? `
-  <h2 class="section-title">Article Compliance (Latest Scan)</h2>
-  <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:12px;margin-bottom:32px">
-    ${articleStatuses.map(a => {
-      const color = a.status === 'compliant' ? '#22c55e' : a.status === 'partial' ? '#eab308' : a.status === 'gap' ? '#ef4444' : '#6b7280';
-      const label = a.status === 'compliant' ? 'COMPLIANT' : a.status === 'partial' ? 'PARTIAL' : a.status === 'gap' ? 'GAP' : a.status.toUpperCase();
-      return `<div style="background:#1e293b;border-radius:8px;padding:16px;border-left:4px solid ${color}">
-        <div style="font-size:13px;color:#94a3b8;margin-bottom:4px">${esc(a.article)}</div>
-        <div style="font-size:16px;font-weight:600;color:${color}">${label}</div>
-        <div style="font-size:12px;color:#64748b;margin-top:4px">Strength: ${(a.score * 100).toFixed(0)}%</div>
-      </div>`;
-    }).join('')}
-  </div>` : ''}
-
-  <h2 class="section-title">Recent Evaluations</h2>
+  <h2>Recent texts</h2>
   ${history.length > 0 ? `<table>
-    <thead>
-      <tr>
-        <th>Project</th>
-        <th style="text-align:center">Score</th>
-        <th style="text-align:center">Gate</th>
-        <th style="text-align:center">Risk</th>
-        <th>Evaluated</th>
-      </tr>
-    </thead>
+    <thead><tr><th>Project</th><th>Stop rules</th><th>Risk of the text</th><th>Checked</th></tr></thead>
     <tbody>${rows}</tbody>
-  </table>` : '<div class="empty">No compliance evaluations recorded yet. Use POST /scan/compliance-gate to evaluate.</div>'}
+  </table>` : '<div class="empty">No text checked yet. POST /scan/compliance-gate checks one.</div>'}
 </body>
 </html>`;
 }
@@ -214,10 +177,10 @@ export async function complianceGateRoutes(fastify: FastifyInstance): Promise<vo
       preHandler: [requireApiKey, rateLimitScan, enforceMonthlyCap, enforceProviderSpendCap, reserveClaims(engineVerifyCap())],
       schema: {
         tags: ['Compliance'],
-        summary: 'Scan text and evaluate EU AI Act compliance gate (pass/fail)',
+        summary: 'Scan a text and sort what was found by EU AI Act article',
         description:
-          'Scans the provided text, generates an EU AI Act compliance report, and evaluates ' +
-          'a pass/fail gate. Fails if any article is non-compliant or overall risk is high/critical.',
+          'It assesses no AI system. 200: no stop rule of the gate is met. 422: one is met. ' +
+          'Read `reading` and `hints` of each article; `status` and `complianceScore` are old and will be removed in 0.14.0.',
         body: POST_BODY_SCHEMA,
       },
     },
@@ -284,7 +247,7 @@ export async function complianceGateRoutes(fastify: FastifyInstance): Promise<vo
       preHandler: [requireApiKey],
       schema: {
         tags: ['Compliance'],
-        summary: 'Evaluate EU AI Act compliance for an existing scan result',
+        summary: 'EU AI Act word check of a stored scan',
         params: {
           type: 'object',
           properties: { id: { type: 'string' } },
@@ -324,7 +287,7 @@ export async function complianceGateRoutes(fastify: FastifyInstance): Promise<vo
       preHandler: [requireApiKey],
       schema: {
         tags: ['Compliance'],
-        summary: 'Compare EU AI Act compliance between two scans',
+        summary: 'Compare two scans by EU AI Act article',
         body: {
           type: 'object',
           required: ['beforeId', 'afterId'],
@@ -362,7 +325,7 @@ export async function complianceGateRoutes(fastify: FastifyInstance): Promise<vo
       preHandler: [requireApiKey],
       schema: {
         tags: ['Compliance'],
-        summary: 'Generate an SVG compliance badge for a scan result',
+        summary: 'A small image: "not assessed" or "see report"',
         params: {
           type: 'object',
           properties: { id: { type: 'string' } },
@@ -405,7 +368,7 @@ export async function complianceGateRoutes(fastify: FastifyInstance): Promise<vo
       preHandler: [requireApiKey],
       schema: {
         tags: ['Compliance'],
-        summary: 'Query compliance gate history (time-series)',
+        summary: 'History of the EU AI Act word checks',
         querystring: {
           type: 'object',
           properties: {
@@ -436,7 +399,7 @@ export async function complianceGateRoutes(fastify: FastifyInstance): Promise<vo
       preHandler: [requireApiKey],
       schema: {
         tags: ['Compliance'],
-        summary: 'Get compliance score trend for a project',
+        summary: 'Direction of the old score for a project',
         querystring: {
           type: 'object',
           required: ['projectName'],
@@ -460,7 +423,7 @@ export async function complianceGateRoutes(fastify: FastifyInstance): Promise<vo
       preHandler: [requireApiKey],
       schema: {
         tags: ['Compliance'],
-        summary: 'Export compliance history for audit trail (CSV or JSON)',
+        summary: 'Export the history of the word checks (CSV or JSON)',
         querystring: {
           type: 'object',
           properties: {
@@ -506,7 +469,7 @@ export async function complianceGateRoutes(fastify: FastifyInstance): Promise<vo
       preHandler: [requireApiKey],
       schema: {
         tags: ['Compliance'],
-        summary: 'EU AI Act compliance dashboard (HTML)',
+        summary: 'EU AI Act word check of recent texts (HTML)',
       },
     },
     async (request, reply) => {
@@ -514,50 +477,26 @@ export async function complianceGateRoutes(fastify: FastifyInstance): Promise<vo
       const scope = scanHistoryKeyScope(request);
       const history = store.query({ limit: 20, keyId: scope });
       const latest = history.length > 0 ? history[history.length - 1] : null;
-      const all = store.query({ keyId: scope });
-      const total = all.length;
-      const passCount = all.filter(e => e.pass).length;
+      const total = store.query({ keyId: scope }).length;
 
-      // Article 50 enforcement date: 2026-08-02
-      const daysUntilArt50 = Math.ceil((new Date('2026-08-02').getTime() - Date.now()) / 86_400_000);
-
-      // Map store entries (recordedAt) to DashboardEntry (timestamp) and reverse for newest-first display
-      const dashboardHistory = [...history].reverse().map(e => ({
+      // Newest first.
+      const recent = [...history].reverse().map((e) => ({
         projectName: e.projectName,
         scanId: e.scanId,
-        complianceScore: e.complianceScore,
         pass: e.pass,
         overallRisk: e.overallRisk,
         timestamp: e.recordedAt,
       }));
 
-      const latestEntry = latest
-        ? {
-            complianceScore: latest.complianceScore,
-            pass: latest.pass,
-            overallRisk: latest.overallRisk,
-            projectName: latest.projectName,
-          }
-        : null;
-
-      // Fetch per-article breakdown from the latest scan (if available)
-      let articleStatuses: Array<{ article: string; status: string; score: number }> = [];
-      if (latest) {
-        const scan = ownedScan(latest.scanId, request.keyId);
-        if (scan) {
-          const result = scan.result as unknown as Parameters<typeof buildEuComplianceReport>[0];
-          const report = buildEuComplianceReport(result, { projectName: latest.projectName });
-          articleStatuses = report.articleEvidence.map(a => ({
-            article: a.article,
-            status: a.status,
-            score: a.strengthScore ?? 0,
-          }));
-        }
+      // The articles of the latest text, while its scan is still kept.
+      let articles: PrintedArticle[] = [];
+      const scan = latest ? ownedScan(latest.scanId, request.keyId) : undefined;
+      if (latest && scan) {
+        const result = scan.result as unknown as Parameters<typeof buildEuComplianceReport>[0];
+        articles = printedArticles(buildEuComplianceReport(result, { projectName: latest.projectName }).articleEvidence);
       }
 
-      const recentScores = all.slice(-10).map(e => e.complianceScore);
-
-      const html = buildComplianceDashboardHtml(dashboardHistory, latestEntry, total, passCount, daysUntilArt50, articleStatuses, recentScores);
+      const html = buildComplianceDashboardHtml(recent, total, articles);
       return reply.header('Content-Type', 'text/html; charset=utf-8').send(html);
     },
   );

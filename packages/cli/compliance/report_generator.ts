@@ -6,6 +6,7 @@ import {
   mapClaimToRiskCategory,
 } from './eu_ai_act';
 
+/** @deprecated Counts of the fixed values in `confidenceScore`. Goes with it. */
 export interface ConfidenceDistribution {
   high: number;   // score >= 0.8
   medium: number;  // 0.5 <= score < 0.8

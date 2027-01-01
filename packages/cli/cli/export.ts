@@ -34,9 +34,16 @@ export function applyFilter(entries: HistoryEntry[], filter: ExportFilter): Hist
     const toStr = filter.to.length === 10 ? filter.to + 'T23:59:59.999Z' : filter.to;
     results = results.filter(e => e.timestamp <= toStr);
   }
-  if (filter.provider) results = results.filter(e => e.provider === filter.provider);
+  if (filter.provider) results = results.filter(e => isProvider(e.provider, filter.provider!));
   if (filter.risk)     results = results.filter(e => e.overallRisk === filter.risk);
   return results;
+}
+
+/** The history stores the long name ("Google Gemini"), the option takes the short one too ("gemini", "claude"). */
+function isProvider(stored: string, asked: string): boolean {
+  const name = stored.toLowerCase();
+  const wanted = asked.toLowerCase();
+  return name === wanted || name.split(/[\s,+/]+/).includes(wanted);
 }
 
 // ── CSV helpers ───────────────────────────────────────────────────────────────

@@ -61,7 +61,7 @@ const messages = {
       'Unsupported file type: {{mime}}. Supported: {{supported}}',
     'api.err.extracted_empty': 'Extracted text is empty.',
     // CLI report
-    'report.header': '=== FAULTLINE COMPLIANCE REPORT ===',
+    'report.header': '=== FAULTLINE REPORT ===',
     'report.end': '=== END REPORT ===',
     'report.label.provider': 'Provider:',
     'report.label.overall_risk': 'Overall Risk:',

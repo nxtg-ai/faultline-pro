@@ -34,23 +34,23 @@ describe('GET /compliance/dashboard', () => {
     expect(res.headers['content-type']).toContain('text/html');
   });
 
-  it('CD2: includes EU AI Act heading', async () => {
+  it('CD2: says what the page is and is not', async () => {
     const res = await server.inject({
       method: 'GET',
       url: '/compliance/dashboard',
       headers: AUTH,
     });
-    expect(res.body).toContain('EU AI Act Compliance Dashboard');
+    expect(res.body).toContain('<h1>EU AI Act word check</h1>');
+    expect(res.body).toContain('It does not assess an AI system.');
   });
 
-  it('CD3: shows Article 50 enforcement countdown', async () => {
+  it('CD3: gives no countdown, no score, no pass', async () => {
     const res = await server.inject({
       method: 'GET',
       url: '/compliance/dashboard',
       headers: AUTH,
     });
-    expect(res.body).toContain('Article 50 enforcement');
-    expect(res.body).toMatch(/\d+ days/);
+    expect(res.body).not.toMatch(/enforcement|days|score|pass|compliant/i);
   });
 
   it('CD4: shows empty state when no history', async () => {
@@ -59,7 +59,7 @@ describe('GET /compliance/dashboard', () => {
       url: '/compliance/dashboard',
       headers: AUTH,
     });
-    expect(res.body).toContain('No compliance evaluations');
+    expect(res.body).toContain('No text checked yet');
   });
 
   it('CD5: shows history entries after recording', async () => {
@@ -80,11 +80,11 @@ describe('GET /compliance/dashboard', () => {
       headers: AUTH,
     });
     expect(res.body).toContain('test-project');
-    expect(res.body).toContain('85');
-    expect(res.body).toContain('PASS');
+    expect(res.body).toContain('none met');
+    expect(res.body).not.toMatch(/85|PASS/);
   });
 
-  it('CD6: shows FAIL chip for failing evaluation', async () => {
+  it('CD6: says that a stop rule was met', async () => {
     getComplianceHistoryStore().record({
       projectName: 'failing-project',
       scanId: 'scan-2',
@@ -101,11 +101,12 @@ describe('GET /compliance/dashboard', () => {
       url: '/compliance/dashboard',
       headers: AUTH,
     });
-    expect(res.body).toContain('FAIL');
+    expect(res.body).toContain('>met<');
     expect(res.body).toContain('High');
+    expect(res.body).not.toContain('FAIL');
   });
 
-  it('CD7: shows pass rate percentage', async () => {
+  it('CD7: counts the texts, newest first', async () => {
     getComplianceHistoryStore().record({
       projectName: 'p1', scanId: 's1', complianceScore: 90, pass: true,
       overallRisk: 'Low', nonCompliantCount: 0, totalArticles: 8, threshold: 70,
@@ -120,8 +121,9 @@ describe('GET /compliance/dashboard', () => {
       url: '/compliance/dashboard',
       headers: AUTH,
     });
-    expect(res.body).toContain('50%');
-    expect(res.body).toContain('1 of 2');
+    expect(res.body).toMatch(/Texts checked<\/div>\s*<div class="card-value">2</);
+    expect(res.body.indexOf('<td>p2</td>')).toBeLessThan(res.body.indexOf('<td>p1</td>'));
+    expect(res.body).not.toContain('50%');
   });
 
   it('CD8: returns 401 without API key', async () => {
@@ -159,7 +161,7 @@ describe('GET /compliance/dashboard', () => {
     expect(res.body).toContain('&lt;script&gt;');
   });
 
-  it('CD11: shows article status grid when history has scan data', async () => {
+  it('CD11: shows the articles of the latest text', async () => {
     // First create a scan via the compliance gate
     const scanRes = await server.inject({
       method: 'POST', url: '/scan/compliance-gate',
@@ -172,32 +174,8 @@ describe('GET /compliance/dashboard', () => {
       method: 'GET', url: '/compliance/dashboard',
       headers: { 'x-api-key': 'test-secret' },
     });
-    expect(res.body).toContain('Article Compliance');
-    expect(res.body).toContain('Article');
-  });
-
-  it('CD12: shows score trend bars', async () => {
-    // Record several scores
-    for (let i = 0; i < 5; i++) {
-      getComplianceHistoryStore().record({
-        projectName: 'sparkline-test',
-        scanId: `s-${i}`,
-        complianceScore: 50 + i * 10,
-        pass: i > 1,
-        overallRisk: i > 2 ? 'Low' : 'Medium',
-        nonCompliantCount: i > 2 ? 0 : 2,
-        totalArticles: 8,
-        threshold: 70,
-      });
-    }
-
-    const res = await server.inject({
-      method: 'GET', url: '/compliance/dashboard',
-      headers: { 'x-api-key': 'test-secret' },
-    });
-    expect(res.body).toContain('Score Trend');
-    // Check bars are rendered (height style)
-    expect(res.body).toMatch(/height:\d+px/);
+    expect(res.body).toContain('Articles (latest text)');
+    expect(res.body).toMatch(/Article 12, Record-keeping<\/td>\s*<td[^>]*>not assessed</);
   });
 
   it('CD13: no article grid when no scan data', async () => {
@@ -205,6 +183,6 @@ describe('GET /compliance/dashboard', () => {
       method: 'GET', url: '/compliance/dashboard',
       headers: { 'x-api-key': 'test-secret' },
     });
-    expect(res.body).not.toContain('Article Compliance');
+    expect(res.body).not.toContain('Articles (latest text)');
   });
 });

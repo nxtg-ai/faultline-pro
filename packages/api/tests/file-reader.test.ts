@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { deflateSync } from 'node:zlib';
 import PDFDocument from 'pdfkit';
+import { buildServer } from '../src/server.js';
 import { readFilesApart, textOfFile, warnWithoutLanguageFile } from '../src/lib/file-reader.js';
 
 beforeAll(() => { readFilesApart(true); });
@@ -77,6 +78,20 @@ describe('a file read apart', () => {
   }, 20_000);
 
   it('says what was wrong with a file that is none', async () => {
-    await expect(textOfFile(Buffer.from('nothing'), 'application/pdf')).rejects.toThrow(/PDF|pdf/);
+    await expect(textOfFile(Buffer.from('nothing'), 'application/pdf')).rejects.toMatchObject({ name: 'Error', message: 'This file cannot be opened. It may be damaged or locked with a password. Nothing was checked and nothing was charged.' });
   }, 20_000);
+
+  it('a file that gives no text is answered 400, with the sentence that fits', async () => {
+    const drawing = await new Promise<Buffer>((done) => { const doc = new PDFDocument(); const parts: Buffer[] = []; doc.on('data', (part: Buffer) => parts.push(part)); doc.on('end', () => done(Buffer.concat(parts))); doc.rect(10, 10, 50, 50).stroke(); doc.end(); });
+    vi.stubEnv('FAULTLINE_API_KEY', 'k');
+    const app = buildServer();
+    const send = (file: Buffer) => { const form = new FormData(); form.append('file', new Blob([file], { type: 'application/pdf' }), 'a.pdf'); return new Response(form); };
+    for (const [file, words] of [[drawing, 'PDF contains no extractable text.'], [Buffer.from('nothing'), 'This file cannot be opened.']] as const) {
+      const request = send(file);
+      const answer = await app.inject({ method: 'POST', url: '/scan/upload', headers: { 'x-api-key': 'k', 'content-type': request.headers.get('content-type')! }, payload: Buffer.from(await request.arrayBuffer()) });
+      expect([answer.statusCode, answer.json().error]).toEqual([400, expect.stringContaining(words)]);
+    }
+    await app.close();
+    vi.unstubAllEnvs();
+  }, 40_000);
 });

@@ -1,4 +1,21 @@
-# EU AI Act Compliance Coverage
+# EU AI Act word check: what is found, and what is printed
+
+**Read this first (0.13.1).** The report sorts the sentences of one text by the words in them. It does not assess an AI system. What a person reads comes from `packages/cli/cli/compliance-words.ts`:
+
+| Article | Can read | From |
+|---|---|---|
+| 5 | gap, else it is not listed | words of a prohibited practice |
+| 6 | partial evidence, not assessed | words of a high-risk area of Annex III |
+| 15 | gap, partial evidence, not assessed | contradicted claims (a gap above 30 %); a finding of the rule for commands and odd characters is partial evidence |
+| 50 | partial evidence, not assessed | opinions; words of biometric sorting (kept in the data under "Article 52", its number in a draft of the Act). No rule looks for emotion reading or made-up media today |
+| 9 to 14, 53 | not assessed, always | a text cannot show them; what was found stands below as a hint |
+
+Everything below describes the **old machine fields** (`status`, `complianceScore`, `annexIIIChecklist`). The gate still counts with them, so no exit code changed. They will be removed in 0.14.0. `compliant` there never meant that a duty is met.
+
+---
+
+## The old machine fields
+
 
 Reference document for `packages/cli/cli/compliance-report.ts` — `buildEuComplianceReport()`.
 

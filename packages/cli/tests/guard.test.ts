@@ -26,7 +26,7 @@ function scanResult(
   const ids = Object.keys(verifications);
   return {
     input: 'text',
-    provider: 'Mock Provider',
+    provider: 'Google Gemini',
     claims: ids.map((id, i) => ({
       id,
       text: `Claim ${id}`,
@@ -251,6 +251,13 @@ describe('formatGuardJson', () => {
     expect(parsed.fail_on).toBe('refuted');
     expect(parsed.claims[0].verdict).toBe('CONTRADICTED');
     expect(parsed.claims[0].real_verdict).toBe(true);
+  });
+
+  it('says that results of the practice provider are made up', () => {
+    const made = { ...scanResult({ c1: verification({ claimId: 'c1', status: 'supported' }) }), provider: 'Mock Provider' };
+    const parsed = JSON.parse(formatGuardJson(evaluateGuard(made), undefined));
+    expect(parsed.synthetic).toBe(true);
+    expect(parsed.claims[0].real_verdict).toBe(false);
   });
 
   it('marks UNCHECKED as not a real verdict', () => {

@@ -1,6 +1,7 @@
 import type { EvidenceOptions } from '../evidence/passage.js';
 import type { IndependentEvidenceOptions } from '../evidence/independent.js';
 import type { DoiCheckOptions } from '../evidence/doi.js';
+import { kindOf } from './text-file.js';
 import { groundingFromEnv, type GroundingMode } from './grounding.js';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -102,6 +103,8 @@ export interface ScanOptions {
 // ─────────────────────────────────────────────────────────────────────────────
 
 export interface ScanResult {
+  /** One line that stands on top of every printed form. Only the prepared demo sets it: nothing was checked. */
+  notice?: string;
   /** The first 200 UTF-16 code units of the scanned text: a preview, not the record. */
   input: string;
   /**
@@ -1409,8 +1412,8 @@ function contextWindow(text: string, first: number, last: number): string {
   return from <= CONTEXT_OPENING_CHARS ? around : `${text.slice(0, CONTEXT_OPENING_CHARS)}\n\n${CUT_MARK}\n\n${around}`;
 }
 
-/** The context calls for the claims at `indexes`: in the order of the text, CONTEXT_CALL_CLAIMS at most in one, and in a long text only claims that stand near each other. */
-function contextCalls(text: string, claims: Claim[], indexes: number[]): ContextCall[] {
+/** The context calls for the claims at `indexes`: in the order of the text, CONTEXT_CALL_CLAIMS at most in one, and in a long text only claims that stand near each other. With `only`, the calls for those of them: their places still come from the whole list, since a reworded claim that matches no sentence is placed by the claim before it. */
+function contextCalls(text: string, claims: Claim[], indexes: number[], only?: ReadonlySet<number>): ContextCall[] {
   const { sentences } = layoutOf(text);
   const starts = sentenceStarts(text, sentences);
   let last = 0;
@@ -1421,13 +1424,37 @@ function contextCalls(text: string, claims: Claim[], indexes: number[]): Context
     return { i, at: last, end: last + (at < 0 ? 0 : sentences[at]!.length) };
   });
   const whole = text.length <= CONTEXT_TEXT_CHARS;
-  const groups: Array<typeof placed> = [];
-  for (const p of placed.sort((a, b) => a.at - b.at)) {
-    const group = groups.at(-1);
-    if (group === undefined || group.length >= CONTEXT_CALL_CLAIMS || (!whole && p.at - group[0]!.at > CONTEXT_SPAN_CHARS)) groups.push([p]);
-    else group.push(p);
-  }
-  return groups.map((g) => ({ text: whole ? text : contextWindow(text, g[0]!.at, Math.max(...g.map((p) => p.end))), indexes: g.map((p) => p.i) }));
+  const grouped = (list: typeof placed): Array<typeof placed> => {
+    const groups: Array<typeof placed> = [];
+    for (const p of list) {
+      const group = groups.at(-1);
+      if (group === undefined || group.length >= CONTEXT_CALL_CLAIMS || (!whole && p.at - group[0]!.at > CONTEXT_SPAN_CHARS)) groups.push([p]);
+      else group.push(p);
+    }
+    return groups;
+  };
+  const inOrder = [...placed].sort((a, b) => a.at - b.at);
+  const all = grouped(inOrder);
+  // What a call of the whole list would have shown around each claim: a heading far above it stays in sight.
+  const seen = new Map(whole || only === undefined ? [] : all.flatMap((g) => {
+    const reach = { from: g[0]!.at, to: Math.max(...g.map((p) => p.end)) };
+    return g.map((p) => [p.i, reach] as const);
+  }));
+  return (only === undefined ? all : grouped(inOrder.filter((p) => only.has(p.i)))).map((g) => ({
+    text: whole ? text : contextWindow(text, Math.min(...g.map((p) => seen.get(p.i)?.from ?? p.at)), Math.max(...g.map((p) => seen.get(p.i)?.to ?? p.end))),
+    indexes: g.map((p) => p.i),
+  }));
+}
+
+/** "It" and "that" point a sentence or two back, and what they mean there is carried on (addSentenceBefore). */
+const CONTEXT_SENTENCES_BEFORE = 3;
+
+/** Of the claims at `indexes`, the checked ones and those of the sentences right before a checked one. */
+function aroundChecked(sentences: string[], claims: Claim[], indexes: number[], checked: ReadonlySet<number>): Set<number> {
+  const places = new Map(indexes.map((i) => [i, sentenceIndexesOfClaimWithFallback(sentences, claims[i]!.text)]));
+  const wanted = new Set<number>();
+  for (const i of checked) for (const at of places.get(i) ?? []) for (let n = at - CONTEXT_SENTENCES_BEFORE; n <= at; n += 1) wanted.add(n);
+  return new Set(indexes.filter((i) => checked.has(i) || places.get(i)!.some((at) => wanted.has(at))));
 }
 
 /** The claim without the fields only the scan's own code may set (context, ownLink). */
@@ -1452,7 +1479,10 @@ const THIN_REPLY = { claims: 6, share: 1 / 3 };
  *    text holds twice never does.
  * 3. One call to the extraction provider's `extractContext` takes the whole text and
  *    all claims; a long text or many claims take several (contextCalls). A provider
- *    without it makes no call.
+ *    without it makes no call. A scan that checks only some claims (`checked`, their places
+ *    in `claims`) and would need several calls asks only about those and the claims of the
+ *    CONTEXT_SENTENCES_BEFORE sentences before each (aroundChecked): 353 claims took nine calls
+ *    for the eight that were checked. Where one call is enough, it is the same call as ever.
  * 4. Each reply entry is matched to its claim by id, shape-checked
  *    (contextShapeOf), then checked against the text the call was given
  *    (checkExtractedContext): a field that is not an exact substring of it is dropped.
@@ -1464,6 +1494,7 @@ export async function addClaimContext(
   text: string,
   claims: Claim[],
   provider: Pick<LLMProvider, 'extractContext'>,
+  checked?: ReadonlySet<number>,
   concurrency: number = CONTEXT_CALL_CONCURRENCY,
 ): Promise<Claim[]> {
   const clean = claims.map(withoutEngineFields);
@@ -1506,7 +1537,8 @@ export async function addClaimContext(
     const answered = call.indexes.filter((i) => withContext[i]!.context !== undefined).length;
     return call.indexes.length < THIN_REPLY.claims || answered >= call.indexes.length * THIN_REPLY.share;
   };
-  const pending = contextCalls(text, clean, indexes);
+  const all = contextCalls(text, clean, indexes);
+  const pending = checked === undefined || all.length <= 1 ? all : contextCalls(text, clean, indexes, aroundChecked(sentences, clean, indexes, checked));
   // At most `concurrency` context calls in flight at once.
   const worker = async (): Promise<void> => {
     for (let next = pending.shift(); next !== undefined; next = pending.shift()) {
@@ -1628,7 +1660,7 @@ export function markFirstPersonSources(text: string, claims: Claim[]): Claim[] {
  * own-link mark (markOwnLinks), then the first-person source mark
  * (markFirstPersonSources).
  */
-async function claimsOfText(input: string, provider: ExtractionProvider, concurrency?: number): Promise<Claim[]> {
+async function claimsOfText(input: string, provider: ExtractionProvider, concurrency?: number, cap?: number): Promise<Claim[]> {
   try {
     // AI-tool leftovers (citation codes, invisible characters) are not the writer's words: no model and no sentence sees them.
     const text = stripAiMarkup(input);
@@ -1642,7 +1674,9 @@ async function claimsOfText(input: string, provider: ExtractionProvider, concurr
     // A reply whose facts were read out of addresses is no failed extraction.
     const dropped = facts(extracted) - facts(stated);
     const covered = facts(own) === 0 && dropped > 0 ? sentencesInstead(text, own, dropped) : guaranteeFactCoverage(text, own);
-    return markSourceSentences(text, markFirstPersonSources(text, markOwnLinks(text, await addClaimContext(text, covered, provider, concurrency))));
+    // With a cap, the claims the scan will check: the pick looks at citation, re-check and importance only, none of which the steps below change.
+    const checked = cap === undefined ? undefined : new Set(rankEligibleClaims(covered).slice(0, cap).map((c) => covered.indexOf(c)));
+    return markSourceSentences(text, markFirstPersonSources(text, markOwnLinks(text, await addClaimContext(text, covered, provider, checked, concurrency))));
   } finally {
     forgetTexts();
   }
@@ -1650,13 +1684,13 @@ async function claimsOfText(input: string, provider: ExtractionProvider, concurr
 
 type ExtractionProvider = Pick<LLMProvider, 'extractClaims' | 'extractContext'>;
 
-/** Makes the claims of a text, asking `provider` what a model must answer. */
-export type ClaimReader = (text: string, provider: ExtractionProvider) => Promise<Claim[]>;
+/** Makes the claims of a text, asking `provider` what a model must answer. `cap`: how many of them the scan checks; without it, all. */
+export type ClaimReader = (text: string, provider: ExtractionProvider, cap?: number) => Promise<Claim[]>;
 
 /** Finds what the local rules find in a text. */
 export type RuleReader = (text: string, ruleNames?: string[]) => Promise<Finding[]>;
 
-const claimsHere: ClaimReader = (text, provider) => claimsOfText(text, provider);
+const claimsHere: ClaimReader = (text, provider, cap) => claimsOfText(text, provider, undefined, cap);
 const rulesHere: RuleReader = async (text, ruleNames) => findRules(text, ruleNames);
 let readClaims = claimsHere;
 let readRules = rulesHere;
@@ -1685,12 +1719,14 @@ export interface Answers {
  * One step in making the claims of `text` where no model can be asked: the claims, when
  * `answers` holds all that is needed, else what to ask next. It starts from the beginning
  * each time, so nothing is kept between two steps: there are at most five, the last with
- * the claims. `asksContext` says whether the provider has extractContext.
+ * the claims. `asksContext` says whether the provider has extractContext, `cap` how many
+ * claims the scan checks (ClaimReader).
  */
 export async function claimsOrQuestions(
   text: string,
   answers: Answers,
   asksContext: boolean,
+  cap?: number,
 ): Promise<{ claims: Claim[] } | { extract: string } | { contexts: ContextQuestion[] }> {
   let extract: string | undefined;
   const contexts: ContextQuestion[] = [];
@@ -1718,7 +1754,7 @@ export async function claimsOrQuestions(
         return answer;
       },
     } : {}),
-  }, Infinity).then((claims) => ({ claims }));
+  }, Infinity, cap).then((claims) => ({ claims }));
   // Nothing in claimsOfText waits for anything but the two calls above: once it has come to rest, all it asks is known.
   const rest = new Promise<undefined>((resolve) => { setImmediate(() => resolve(undefined)); });
   const done = await Promise.race([made, rest]);
@@ -1813,7 +1849,8 @@ export async function scan(
   const { extractionProvider, verifier } = resolveScanProviders(providerName, pipelineConfig, { grounding: options?.grounding });
 
   onProgress?.('Extracting claims...');
-  let claims = await readClaims(text, extractionProvider);
+  const verifyCap = resolveVerifyCap(options?.verifyCap);
+  let claims = await readClaims(text, extractionProvider, options?.mode === 'full' ? undefined : verifyCap);
 
   if (options?.mode === 'full') {
     return runFullVerification(claims, verifier, {
@@ -1824,7 +1861,6 @@ export async function scan(
     });
   }
 
-  const verifyCap = resolveVerifyCap(options?.verifyCap);
   const rankedEligible = rankEligibleClaims(claims);
   const toVerify = rankedEligible.slice(0, verifyCap);
   const verification = buildVerificationSummary(rankedEligible, toVerify, verifyCap);
@@ -1971,6 +2007,10 @@ export interface BatchScanResult {
   filesSkipped: number;
   /** Files counted in filesSkipped because claim extraction failed: nothing in them was checked. */
   extractionFailures: Array<{ file: string; reason: ExtractionErrorReason }>;
+  /** Pictures, PDFs and other files that hold no plain text, counted in filesSkipped. */
+  notText?: string[];
+  /** Files that could not be read as text, counted in filesSkipped: nothing in them was checked, so a gate does not pass. */
+  notRead?: string[];
   results: Array<{ file: string; result: ScanResult }>;
   summary: BatchSummary;
 }
@@ -2033,27 +2073,38 @@ export async function batchScan(
   providerName?: string,
   minConfidence?: number,
   globPattern?: string,
+  ruleNames?: string[],
 ): Promise<BatchScanResult> {
   const files = collectFiles(dir, globPattern || null);
   const results: Array<{ file: string; result: ScanResult }> = [];
   const extractionFailures: BatchScanResult['extractionFailures'] = [];
+  const notText: string[] = [];
+  const notRead: string[] = [];
   let filesSkipped = 0;
 
   for (const file of files) {
     try {
-      const text = readFileSync(file, 'utf-8').trim();
+      const bytes = readFileSync(file);
+      const kind = kindOf(file, bytes);
+      if (kind !== 'text') {
+        filesSkipped++;
+        (kind === 'other' ? notText : notRead).push(relative(dir, file));
+        continue;
+      }
+      const text = bytes.toString('utf-8').trim();
       if (!text) {
         filesSkipped++;
         continue;
       }
       // A local batch: the user's own FAULTLINE_GROUNDING, else exactly the call it was before.
       const result = groundingFromEnv() === 'parallel'
-        ? await scan(text, providerName, minConfidence, undefined, undefined, undefined, undefined, { grounding: 'parallel' })
-        : await scan(text, providerName, minConfidence);
+        ? await scan(text, providerName, minConfidence, ruleNames, undefined, undefined, undefined, { grounding: 'parallel' })
+        : await scan(text, providerName, minConfidence, ruleNames);
       results.push({ file: relative(dir, file), result });
     } catch (err) {
       filesSkipped++;
       if (isExtractionError(err)) extractionFailures.push({ file: relative(dir, file), reason: err.reason });
+      else notRead.push(relative(dir, file));
     }
   }
 
@@ -2065,6 +2116,8 @@ export async function batchScan(
     filesScanned: results.length,
     filesSkipped,
     extractionFailures,
+    ...(notText.length > 0 ? { notText } : {}),
+    ...(notRead.length > 0 ? { notRead } : {}),
     results,
     summary,
   };

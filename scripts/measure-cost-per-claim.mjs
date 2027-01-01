@@ -49,6 +49,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { readRunKey, UNLABELLED_WARNING } from './accuracy-g0.mjs';
+import { measurementRefusal } from './lib/measurement-guard.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const CORPUS_PATH = path.join(REPO_ROOT, 'docs/research/data/factcheck-bench-subtask4-claim-factuality.jsonl');
@@ -420,6 +421,11 @@ export async function main(argv = process.argv.slice(2)) {
       return EXIT.USAGE;
     }
     throw err;
+  }
+  const refusal = opts.dryRun ? null : measurementRefusal({ api: opts.api });
+  if (refusal) {
+    writeLine(process.stderr, refusal);
+    return EXIT.USAGE;
   }
   const { exitCode, report } = await run(opts);
   if (report) writeLine(process.stdout, JSON.stringify(opts.dryRun ? report : { ...report, cells: report.cells.map(({ provider, k, nSent, nPriced, costPerClaimUsd }) => ({ provider, k, nSent, nPriced, costPerClaimUsd })) }, null, 1));

@@ -138,8 +138,8 @@ describe('isWatchedFile', () => {
     expect(isWatchedFile('config.json')).toBe(false);
   });
 
-  it('should reject .txt files', () => {
-    expect(isWatchedFile('notes.txt')).toBe(false);
+  it('should accept .txt files: a text is what most people write', () => {
+    expect(isWatchedFile('notes.txt')).toBe(true);
   });
 
   it('should reject .css files', () => {
@@ -167,8 +167,8 @@ describe('isWatchedFile', () => {
 });
 
 describe('WATCHED_EXTENSIONS', () => {
-  it('should contain exactly 6 extensions', () => {
-    expect(WATCHED_EXTENSIONS.size).toBe(6);
+  it('should contain exactly 7 extensions', () => {
+    expect(WATCHED_EXTENSIONS.size).toBe(7);
   });
 
   it('should contain all required extensions', () => {

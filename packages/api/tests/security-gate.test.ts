@@ -328,7 +328,7 @@ describe('security-gate CLI and committed files', () => {
     // Starts node, as SG-40 does.
   }, 30_000);
 
-  it('SG-42 security/baseline.json is valid: 131 bearer entries, every one with a disposition and reason', () => {
+  it('SG-42 security/baseline.json is valid: 145 bearer entries, every one with a disposition and reason', () => {
     const baseline = JSON.parse(readFileSync(join(REPO_ROOT, 'security/baseline.json'), 'utf8'));
     // 99 at install (2026-10-02) + 6 false positives in fp's ops scripts, triaged 2026-10-12
     // (vendor-consent-watch.py x3, stripe-revenue-evidence.py x3; reason in each entry)
@@ -340,7 +340,10 @@ describe('security-gate CLI and committed files', () => {
     // + 8 false positives, triaged 2026-12-23, in study scripts run by hand (request-capture.mjs x4, context-fields-study.mjs x3,
     //   request-identity.mjs x1: operator's own paths, a placeholder key), - 1 no longer found (grounding-allowance-check.mjs).
     // + 4 false positives, triaged 2026-12-24 (test-changed.mjs reads files of its own checkout).
-    expect(baseline.entries.length).toBe(131);
+    // + 13 false positives, triaged 2026-12-29 (text on the user's own terminal x4, the key guard of the
+    //   measuring scripts x6, HTML and Markdown escaping x3).
+    // + 1 false positive, triaged 2026-12-30 (the Node notice of the command).
+    expect(baseline.entries.length).toBe(145);
     for (const e of baseline.entries) {
       expect(e.tool).toBe('bearer');
       expect(e.disposition).toMatch(/^(accepted-pre-existing|false-positive|open)$/);
@@ -348,7 +351,7 @@ describe('security-gate CLI and committed files', () => {
       expect(e.fp).not.toMatch(/^\d+$/);
     }
     const specific = baseline.entries.filter((e: { disposition: string }) => e.disposition !== 'accepted-pre-existing');
-    expect(specific).toHaveLength(44);
+    expect(specific).toHaveLength(58);
     // The 4 raw_html_using_user_input entries (scans.ts, keys.ts) were OPEN until the
     // fix/scan-history-tenant-scope change escaped them. Bearer 2.1.1 still reports them
     // (it does not recognise esc()), so they stay baselined as false positives marked FIXED.

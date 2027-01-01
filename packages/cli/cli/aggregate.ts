@@ -6,12 +6,16 @@
  */
 
 import type { ScanResult } from './scan.js';
+import { CLI_VERSION } from './version.js';
+import { mark, noticeOf } from './practice.js';
 import type { ComplianceReport, ConfidenceDistribution, EURiskSummary, TriggeredArticle } from '../compliance/report_generator.js';
 import type { EURiskLevel, ClaimRiskMapping } from '../compliance/eu_ai_act.js';
 import type { Finding } from '../rules/index.js';
 import type { AnalysisState } from '../types.js';
 
 export interface AggregatedReport {
+  /** Set when the practice provider made one of the results up. */
+  notice?: string;
   generatedAt: string;
   filesAnalyzed: number;
   totalFindings: number;
@@ -165,7 +169,13 @@ export function aggregate(fileResults: Array<{ file: string; result: ScanResult 
     triggeredArticles.push({ article, ...data });
   }
 
+  const made = fileResults.filter(({ result }) => noticeOf(result) !== undefined);
+  const notice = made.length > 0
+    ? `${noticeOf(made[0]!.result)}${made.length < fileResults.length ? ` This is so for ${made.length} of the ${fileResults.length} files: ${made.map((m) => m.file).join(', ')}.` : ''}`
+    : undefined;
+
   return {
+    ...(notice !== undefined ? { notice } : {}),
     generatedAt: new Date().toISOString(),
     filesAnalyzed: fileResults.length,
     totalFindings,
@@ -226,11 +236,11 @@ export function renderAggregatedReport(report: AggregatedReport, format: Aggrega
     case 'json':
       return JSON.stringify(report, null, 2);
     case 'markdown':
-      return renderAggregatedMarkdown(report);
+      return mark(renderAggregatedMarkdown(report), 'markdown', report.notice);
     case 'html':
-      return renderAggregatedHtml(report);
+      return mark(renderAggregatedHtml(report), 'html', report.notice);
     case 'sarif':
-      return renderAggregatedSarif(report);
+      return mark(renderAggregatedSarif(report), 'sarif', report.notice);
     default:
       return JSON.stringify(report, null, 2);
   }
@@ -261,17 +271,6 @@ function renderAggregatedMarkdown(report: AggregatedReport): string {
   lines.push(`| ${riskBadge('limited')} | ${report.euRiskSummary.limited} |`);
   lines.push(`| ${riskBadge('minimal')} | ${report.euRiskSummary.minimal} |`);
   lines.push(`| **Total** | **${report.euRiskSummary.totalClaims}** |`);
-  lines.push('');
-
-  // Confidence distribution
-  const cd = report.confidenceDistribution;
-  lines.push('## Confidence Distribution');
-  lines.push('');
-  lines.push('| Band | Count |');
-  lines.push('|------|-------|');
-  lines.push(`| High (≥0.8) | ${cd.high} |`);
-  lines.push(`| Medium (0.5–0.8) | ${cd.medium} |`);
-  lines.push(`| Low (<0.5) | ${cd.low} |`);
   lines.push('');
 
   // Rule findings summary
@@ -330,8 +329,6 @@ function renderAggregatedMarkdown(report: AggregatedReport): string {
 }
 
 function renderAggregatedHtml(report: AggregatedReport): string {
-  const cd = report.confidenceDistribution;
-
   const heatmapRows = report.riskHeatmap.map(e =>
     `<tr>
       <td>${escapeHtml(e.file)}</td>
@@ -415,16 +412,6 @@ function renderAggregatedHtml(report: AggregatedReport): string {
   </tbody>
 </table>
 
-<h2>Confidence Distribution</h2>
-<table>
-  <thead><tr><th>Band</th><th>Count</th></tr></thead>
-  <tbody>
-    <tr><td>High (&ge;0.8)</td><td>${cd.high}</td></tr>
-    <tr><td>Medium (0.5&ndash;0.8)</td><td>${cd.medium}</td></tr>
-    <tr><td>Low (&lt;0.5)</td><td>${cd.low}</td></tr>
-  </tbody>
-</table>
-
 ${rs.total > 0 ? `<h2>Rule Findings Summary</h2>
 <table>
   <thead><tr><th>Severity</th><th>Count</th></tr></thead>
@@ -467,7 +454,7 @@ function renderAggregatedSarif(report: AggregatedReport): string {
     tool: {
       driver: {
         name: 'Faultline',
-        version: '0.1.0',
+        version: CLI_VERSION,
         informationUri: 'https://github.com/nxtg-ai/faultline-pro',
       },
     },
@@ -493,7 +480,7 @@ function renderAggregatedSarif(report: AggregatedReport): string {
     tool: {
       driver: {
         name: 'Faultline',
-        version: '0.1.0',
+        version: CLI_VERSION,
         informationUri: 'https://github.com/nxtg-ai/faultline-pro',
       },
     },

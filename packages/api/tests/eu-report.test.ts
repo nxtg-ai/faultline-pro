@@ -2,6 +2,12 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { buildServer } from '../src/server.js';
 import type { FastifyInstance } from 'fastify';
 
+/** The part of a scan's own compliance report that the PDF reads. `high`: claims with words of a high-risk area. */
+const complianceReport = (high: string[]) => ({
+  euRiskSummary: { unacceptable: 0, high: high.length, limited: 0, minimal: 0, totalClaims: 1, highestTier: 'minimal' },
+  claimMappings: high.map((claimId) => ({ claimId, claimText: 'x', riskLevel: 'high', matchedPatterns: ['recidivism'] })),
+});
+
 const MOCK_HIGH_RISK_RESULT = {
   input: 'AI predicts recidivism with 95% accuracy.',
   provider: 'mock',
@@ -14,7 +20,7 @@ const MOCK_HIGH_RISK_RESULT = {
     c2: { claimId: 'c2', status: 'contradicted', explanation: 'Studies disagree.', sources: [{ title: 'COMPAS Study', uri: 'https://example.com/compas' }] },
   },
   overallRisk: 'critical',
-  complianceReport: { riskTier: 'unacceptable', findings: ['High-risk classification applies'] },
+  complianceReport: complianceReport(['c1']),
   ruleFindings: [],
 };
 
@@ -26,7 +32,7 @@ const MOCK_LOW_RISK_RESULT = {
     c1: { claimId: 'c1', status: 'supported', explanation: 'Observable.', sources: [] },
   },
   overallRisk: 'low',
-  complianceReport: { riskTier: 'minimal', findings: [] },
+  complianceReport: complianceReport([]),
   ruleFindings: [],
 };
 

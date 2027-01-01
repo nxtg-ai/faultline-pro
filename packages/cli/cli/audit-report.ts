@@ -15,6 +15,8 @@ import { createRequire } from 'node:module';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { extname, resolve } from 'node:path';
 import { auditTrail } from './audit-trail.js';
+import { pdfSafe } from './pdf-text.js';
+import { mark, noticeOf } from './practice.js';
 import { isNotCheckable, NOT_CHECKABLE_EXPLANATION, REFERENCE_UNNAMED_EXPLANATION } from '../lib/verdict-guard.js';
 import { OUT_OF_CREDITS_VERIFY_MESSAGE, sanitizeVerifyError } from '../services/verify-error.js';
 import type { VerificationResult } from '../types.js';
@@ -159,6 +161,8 @@ export interface TypeCount {
 }
 
 export interface AuditReportModel {
+  /** Set when the practice provider made the scan up: printed first. */
+  notice?: string;
   version: string;
   provider: string;
   overallRisk: string | null;
@@ -412,6 +416,7 @@ export function buildAuditReport(scan: unknown): AuditReportModel {
   const generatedAt = typeof compliance?.generatedAt === 'string' ? compliance.generatedAt : null;
   const degradedFlag = typeof root.degraded === 'boolean' ? root.degraded : null;
 
+  const notice = noticeOf(root);
   return {
     version: toolVersion(),
     provider: typeof root.provider === 'string' && root.provider.trim() ? root.provider : 'not recorded',
@@ -430,6 +435,7 @@ export function buildAuditReport(scan: unknown): AuditReportModel {
     judgeModel: recordedJudgeModel(root),
     engineCommit: recordedEngineCommit(root),
     syntheticExample: root.syntheticExample === true,
+    ...(notice !== undefined ? { notice } : {}),
   };
 }
 
@@ -759,7 +765,7 @@ export function renderAuditMarkdown(model: AuditReportModel): string {
     lines.push(`| ${r.label} | ${r.value} | [${r.ciLow}, ${r.ciHigh}] | ${r.where} | ${r.scoreFile} |`);
   }
   lines.push('');
-  return lines.join('\n');
+  return mark(lines.join('\n'), 'markdown', model.notice);
 }
 
 function escapeHtml(s: string): string {
@@ -819,7 +825,7 @@ ${unchecked.map((c) => `<tr><td><strong>${escapeHtml(c.id)}</strong> ${escapeHtm
     ? '<p class="banner">This scan left claims unchecked after a provider error. An unchecked claim is not a finding that the claim is unsupported.</p>'
     : '';
 
-  return `<!DOCTYPE html>
+  return mark(`<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -896,19 +902,9 @@ ${ACCURACY_READINGS.map((r) => `<tr><td>${escapeHtml(r.label)}</td><td>${r.value
 </table>
 </body>
 </html>
-`;
+`, 'html', model.notice);
 }
 
-/** Standard-font PDFs cannot carry every Unicode scalar. Map the ones that matter; replace the rest. */
-export function pdfSafe(s: string): string {
-  return s
-    .replace(/\u2014|\u2013/g, '-')
-    .replace(/\u2018|\u2019/g, "'")
-    .replace(/\u201C|\u201D/g, '"')
-    .replace(/\u2026/g, '...')
-    .replace(/\u2022/g, '*')
-    .replace(/[^\n\r\t\x20-\x7E\u00A0-\u00FF]/g, '?');
-}
 
 function pdfStamp(generatedAt: string | null): Date {
   if (generatedAt) {
@@ -952,6 +948,7 @@ export async function renderAuditPdf(model: AuditReportModel): Promise<Buffer> {
       if (opts?.gap) doc.moveDown(opts.gap);
     };
 
+    if (model.notice) write(model.notice, { bold: true, gap: 0.6 });
     write('AI output audit', { size: 18, bold: true, gap: 0.3 });
     write('Claim-level record of one Faultline scan. Prepared from the scan file alone.', { gap: 0.6 });
     if (model.syntheticExample) {
@@ -1092,7 +1089,7 @@ export function reportFormat(filePath: string): 'markdown' | 'html' | 'pdf' | nu
 
 function summary(model: AuditReportModel): string {
   const b = model.byBucket;
-  return `Claims: ${model.claims.length}. Supported: ${b.supported}. Contradicted: ${b.contradicted}. Mixed: ${b.mixed}. Unsupported: ${b.unsupported}. Unchecked: ${b.unchecked}.`;
+  return `${model.notice ? `${model.notice}\n` : ''}Claims: ${model.claims.length}. Supported: ${b.supported}. Contradicted: ${b.contradicted}. Mixed: ${b.mixed}. Unsupported: ${b.unsupported}. Unchecked: ${b.unchecked}.`;
 }
 
 /** The scan's verdict for each claim id, as this report classifies it. */

@@ -1,9 +1,30 @@
-import { readFileSync, existsSync } from 'node:fs';
+import { existsSync } from 'node:fs';
+import { CLI_VERSION } from './version.js';
 import { resolve } from 'node:path';
 import type { ScanResult } from './scan.js';
 import type { Claim, VerificationResult } from '../types.js';
 import type { Finding } from '../rules/base_rule.js';
 import type { ClaimRiskMapping } from '../compliance/eu_ai_act.js';
+import { pdfSafe } from './pdf-text.js';
+import { entryProblem, readJson } from './config.js';
+import { mark, noticeOf } from './practice.js';
+import {
+  DEFAULT_PROJECT,
+  NO_STOP_RULE,
+  REPORT_LIMITS,
+  THRESHOLD_NOTE,
+  articleNumber,
+  nothingFound,
+  nothingFoundSentence,
+  printedArticles,
+  printedName,
+  printedNumber,
+  printedProject,
+  readArticle,
+  stopRulesMet,
+  type Reading,
+  type TextFacts,
+} from './compliance-words.js';
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -12,7 +33,16 @@ export type EvidenceStatus = 'compliant' | 'non-compliant' | 'partial' | 'gap' |
 export interface EuArticleEvidence {
   article: string;
   requirement: string;
+  /** What the text shows about the article. This is what every printed form says. */
+  reading?: Reading;
+  /** What was found in the text, in plain counts. A report of an older version has neither. */
+  hints?: string[];
+  /**
+   * @deprecated The old word, removed in 0.14.0. It reads `compliant` when the text holds nothing
+   * about an article, and the gate and the score still count with it. Read `reading`.
+   */
   status: EvidenceStatus;
+  /** @deprecated Goes with `status`. Read `hints`. */
   findings: string[];
   remediations: string[];
   owaspRef?: string;
@@ -20,7 +50,7 @@ export interface EuArticleEvidence {
   evidenceCount: number;
   /** Number of verification sources backing the evidence. */
   sourceCount: number;
-  /** Confidence strength of the article assessment (0.0–1.0). Higher = more evidence. */
+  /** @deprecated A weight of the old score. It grows with the number of claims and sources and measures nothing else. */
   strengthScore: number;
 }
 
@@ -57,6 +87,12 @@ export interface AnnexIIIChecklist {
 }
 
 export interface EuAiActComplianceReport {
+  /** Set when the practice provider made the scan up: printed first. */
+  notice?: string;
+  /** What this report is and is not, in one line. */
+  note?: string;
+  /** What was found in the text, as counts. `reading`, `hints` and the words of the stop rules come from it. */
+  found?: TextFacts;
   generatedAt: string;
   documentRef: string;
   projectName: string;
@@ -69,7 +105,9 @@ export interface EuAiActComplianceReport {
     voiceAudioDisclosure: string;
   };
   testCategoryMappings: TestCategoryMapping[];
+  /** @deprecated Counts with the old `status`. `--threshold` still compares it in this version. */
   complianceScore: number;
+  /** @deprecated Made of the old `status` words. */
   annexIIIChecklist: AnnexIIIChecklist;
   summary: {
     compliantArticles: number;
@@ -238,16 +276,34 @@ export function loadComplianceConfig(configPath?: string): ComplianceConfig | nu
   if (configPath) {
     const p = resolve(configPath);
     if (!existsSync(p)) return null;
-    try { return JSON.parse(readFileSync(p, 'utf-8')); } catch { return null; }
+    try { return readJson(p) as ComplianceConfig; } catch { return null; }
   }
 
   for (const name of CONFIG_FILENAMES) {
     const p = resolve(name);
     if (existsSync(p)) {
-      try { return JSON.parse(readFileSync(p, 'utf-8')); } catch { return null; }
+      try { return readJson(p) as ComplianceConfig; } catch { return null; }
     }
   }
   return null;
+}
+
+/** Why the settings of the report cannot be used. A lost `strict` or `threshold` would let a gate pass. */
+export function complianceConfigProblem(configPath?: string): { stop?: string; note?: string } {
+  const path = configPath ?? CONFIG_FILENAMES.find((name) => existsSync(resolve(name)));
+  if (path === undefined) return {};
+  if (!existsSync(resolve(path))) return { stop: `there is no settings file ${path}.` };
+  let raw: unknown;
+  try {
+    raw = readJson(resolve(path));
+  } catch (err) {
+    return { stop: `the settings file ${path} cannot be read: ${(err as Error).message}.` };
+  }
+  return entryProblem(raw, {
+    projectName: [(v) => typeof v === 'string', 'text'],
+    threshold: [(v) => typeof v === 'number' || (typeof v === 'string' && /^\d+(\.\d+)?$/.test(v)), 'a number'],
+    strict: [(v) => typeof v === 'boolean' || v === 'true', 'true or false'],
+  }, path);
 }
 
 // ── Remediation Recommendations ─────────────────────────────────────────────
@@ -633,7 +689,7 @@ export function buildEuComplianceReport(
     interpretationClaims.length > 0 ? 'partial' : 'compliant';
 
   // ── Article Evidence Array ─────────────────────────────────────────────────
-  const articleEvidence: EuArticleEvidence[] = [];
+  const articleEvidence: Array<Omit<EuArticleEvidence, 'reading' | 'hints'>> = [];
 
   // Article 5 (prohibited) — only if triggered
   const unacceptableCount = complianceReport.euRiskSummary.unacceptable;
@@ -1108,13 +1164,44 @@ export function buildEuComplianceReport(
     items: annexApplicable ? annexItems : [],
   };
 
+  const facts: TextFacts = {
+    claims: claims.length,
+    contradicted: contradictedClaims.length,
+    supported: supportedClaims.length,
+    open: unverifiedClaims.length,
+    importantOpen: highImportanceUnverified.length,
+    mixed: mixedClaims.length,
+    interpretations: interpretationClaims.length,
+    opinions: opinionClaims.length,
+    prohibitedWords: unacceptableCount,
+    // Words of a prohibited practice are counted above; the old mapping holds both.
+    highRiskWords: highRiskMappings.filter((m) => m.riskLevel === 'high').length,
+    personalData: piiFindings.length,
+    bias: biasFindings.length,
+    injection: injectionFindings.length,
+    emotion: emotionFindings.length,
+    synthetic: syntheticFindings.length,
+    biometric: biometricMappings.length,
+    fewExplained: docCoverage < 0.7,
+    realProvider: gpaiProvider !== null,
+  };
+
+  const notice = noticeOf(scan);
   return {
+    ...(notice !== undefined ? { notice } : {}),
+    note: REPORT_LIMITS,
+    found: facts,
     generatedAt: new Date().toISOString(),
     documentRef,
-    projectName: opts.projectName || 'Untitled AI System Assessment',
+    projectName: opts.projectName || DEFAULT_PROJECT,
     provider,
     overallRisk,
-    articleEvidence,
+    articleEvidence: articleEvidence.map(({ article, requirement, ...old }) => ({
+      article,
+      requirement,
+      ...readArticle(article, facts),
+      ...old,
+    })),
     article50Disclosure,
     testCategoryMappings,
     complianceScore,
@@ -1147,6 +1234,8 @@ export interface CiGateResult {
   exitCode: 0 | 1;
   complianceScore: number;
   threshold: number;
+  /** Whether --strict was on. */
+  strict?: boolean;
   /** True when Art. 6 triggered the Annex III checklist (domain content detected) but
    *  overall risk is not yet high/critical — conformity assessment obligation is active. */
   art6ConformityRequired: boolean;
@@ -1201,6 +1290,7 @@ export function evaluateComplianceGate(
     exitCode: pass ? 0 : 1,
     complianceScore: report.complianceScore,
     threshold,
+    strict,
     art6ConformityRequired,
   };
 }
@@ -1209,81 +1299,30 @@ export function evaluateComplianceGate(
  * Render CI gate output as a human-readable summary for terminal/CI logs.
  */
 export function renderCiGateOutput(gate: CiGateResult, report: EuAiActComplianceReport): string {
-  const lines: string[] = [];
-  lines.push('');
-  lines.push(`EU AI Act Compliance Gate — ${gate.pass ? 'PASS' : 'FAIL'}`);
-  lines.push('='.repeat(50));
-  lines.push(`Overall Risk: ${report.overallRisk.toUpperCase()}`);
-  const thresholdLabel = gate.threshold > 0 ? ` (threshold: ${gate.threshold})` : '';
-  lines.push(`Score:        ${report.complianceScore}/100${thresholdLabel}`);
-  lines.push(`Project:      ${report.projectName}`);
-  lines.push(`Document:     ${report.documentRef}`);
-  lines.push('');
+  const stops = stopRulesMet(gate, report);
+  const lines: string[] = [
+    '',
+    `EU AI Act word check: ${stops.length > 0 ? 'a stop rule is met' : 'no stop rule is met'}`,
+    '='.repeat(50),
+    REPORT_LIMITS,
+    '',
+    `Overall risk of the text: ${report.overallRisk.toUpperCase()}`,
+    `Project:                  ${printedProject(report.projectName)}`,
+    `Document:                 ${report.documentRef}`,
+    '',
+  ];
 
-  for (const a of gate.articles) {
-    const icon = a.pass ? '[PASS]' : '[FAIL]';
-    lines.push(`  ${icon} ${a.article} — ${a.status.toUpperCase()}`);
+  for (const a of printedArticles(report.articleEvidence)) {
+    lines.push(`  ${a.name}: ${a.reading}`);
+    for (const h of a.hints) lines.push(`      ${h}`);
   }
-
   lines.push('');
-  lines.push(`Articles: ${gate.totalArticles - gate.nonCompliantCount}/${gate.totalArticles} passing`);
+  if (gate.threshold > 0) lines.push(THRESHOLD_NOTE, '');
 
-  // Annex III conformity checklist (shown when applicable)
-  if (report.annexIIIChecklist.applicable && report.annexIIIChecklist.items.length > 0) {
-    lines.push('Annex III Conformity Assessment:');
-    for (const item of report.annexIIIChecklist.items) {
-      const icon = item.status === 'pass' ? '[PASS]' :
-                   item.status === 'fail' ? '[FAIL]' :
-                   item.status === 'partial' ? '[PART]' : '[N/A ]';
-      lines.push(`  ${icon} ${item.article} — ${item.requirement}`);
-    }
-    lines.push(`  Pass rate: ${Math.round(report.annexIIIChecklist.passRate * 100)}%`);
-    lines.push('');
-  }
-
-  if (!gate.pass) {
-    lines.push('');
-    if (gate.nonCompliantCount > 0) {
-      lines.push(`${gate.nonCompliantCount} non-compliant article(s) found.`);
-    }
-    if (report.overallRisk === 'high' || report.overallRisk === 'critical') {
-      lines.push(`Overall risk is ${report.overallRisk.toUpperCase()} — gate fails on high/critical risk.`);
-    }
-    if (gate.threshold > 0 && report.complianceScore < gate.threshold) {
-      lines.push(`Compliance score ${report.complianceScore} is below threshold ${gate.threshold}.`);
-    }
-    if (gate.art6ConformityRequired) {
-      lines.push('Article 6: Annex III high-risk domain content detected — conformity assessment required before deployment.');
-    }
-    if (report.annexIIIChecklist.applicable) {
-      const failing = report.annexIIIChecklist.items.filter(i => i.status === 'fail' || i.status === 'not-assessed');
-      if (failing.length > 0) {
-        lines.push(`Annex III: ${failing.length} conformity item(s) require attention (${failing.map(f => f.article).join(', ')}).`);
-      }
-    }
-
-    // Show remediations for failing articles
-    const failingArticles = report.articleEvidence.filter(ev => ev.remediations.length > 0);
-    if (failingArticles.length > 0) {
-      lines.push('');
-      lines.push('Recommended Remediations:');
-      for (const ev of failingArticles) {
-        lines.push(`  ${ev.article}:`);
-        for (const rem of ev.remediations) {
-          lines.push(`    - ${rem}`);
-        }
-      }
-    }
-
-    lines.push('');
-    lines.push('Exit code: 1');
-  } else {
-    lines.push('');
-    lines.push('All articles compliant. Risk within threshold.');
-    lines.push('Exit code: 0');
-  }
-
-  return lines.join('\n');
+  if (stops.length > 0) lines.push('Stop rules met:', ...stops.map((m) => `  - ${m}`));
+  else lines.push(NO_STOP_RULE);
+  lines.push(`Exit code: ${gate.exitCode}`);
+  return mark(lines.join('\n'), 'text', report.notice);
 }
 
 // ── Compliance Diff ──────────────────────────────────────────────────────────
@@ -1291,6 +1330,9 @@ export function renderCiGateOutput(gate: CiGateResult, report: EuAiActCompliance
 export type ArticleTrend = 'improved' | 'regressed' | 'unchanged' | 'new' | 'removed';
 
 export interface ArticleDiff {
+  /** What the text shows about the article, before and after. */
+  beforeReading: Reading | null;
+  afterReading: Reading | null;
   article: string;
   before: EvidenceStatus | null;
   after: EvidenceStatus | null;
@@ -1298,6 +1340,8 @@ export interface ArticleDiff {
 }
 
 export interface ComplianceDiffResult {
+  /** Set when the practice provider made one of the two scans up. */
+  notice?: string;
   before: { documentRef: string; overallRisk: string; generatedAt: string };
   after: { documentRef: string; overallRisk: string; generatedAt: string };
   riskTrend: 'improved' | 'regressed' | 'unchanged';
@@ -1333,6 +1377,9 @@ export function diffComplianceReports(
   const afterMap = new Map(after.articleEvidence.map(a => [a.article, a.status]));
 
   const allArticles = new Set([...beforeMap.keys(), ...afterMap.keys()]);
+  const readings = (rep: EuAiActComplianceReport) => new Map(rep.articleEvidence.map((a) => [a.article, a.reading ?? 'not assessed' as Reading]));
+  const beforeReadings = readings(before);
+  const afterReadings = readings(after);
   const articles: ArticleDiff[] = [];
   let improved = 0;
   let regressed = 0;
@@ -1355,14 +1402,25 @@ export function diffComplianceReports(
       else { trend = 'unchanged'; unchanged++; }
     }
 
-    articles.push({ article, before: b, after: a, trend });
+    articles.push({
+      article,
+      beforeReading: beforeReadings.get(article) ?? null,
+      afterReading: afterReadings.get(article) ?? null,
+      before: b,
+      after: a,
+      trend,
+    });
   }
 
   const bRisk = RISK_RANK[before.overallRisk] ?? 1;
   const aRisk = RISK_RANK[after.overallRisk] ?? 1;
   const riskTrend = aRisk < bRisk ? 'improved' : aRisk > bRisk ? 'regressed' : 'unchanged';
 
+  const made = before.notice ?? after.notice;
+  const only = before.notice === undefined ? 'second' : after.notice === undefined ? 'first' : undefined;
+  const notice = made === undefined || only === undefined ? made : `${made} This is so for the ${only} of the two scans only.`;
   return {
+    ...(notice !== undefined ? { notice } : {}),
     before: { documentRef: before.documentRef, overallRisk: before.overallRisk, generatedAt: before.generatedAt },
     after: { documentRef: after.documentRef, overallRisk: after.overallRisk, generatedAt: after.generatedAt },
     riskTrend,
@@ -1379,8 +1437,10 @@ export function diffComplianceReports(
 export function renderComplianceDiffOutput(diff: ComplianceDiffResult): string {
   const lines: string[] = [];
   lines.push('');
-  lines.push(`EU AI Act Compliance Diff`);
+  lines.push(`EU AI Act word check: two texts compared`);
   lines.push('='.repeat(50));
+  lines.push(REPORT_LIMITS);
+  lines.push('');
   lines.push(`Before: ${diff.before.documentRef} (risk: ${diff.before.overallRisk})`);
   lines.push(`After:  ${diff.after.documentRef} (risk: ${diff.after.overallRisk})`);
   lines.push(`Risk trend: ${diff.riskTrend.toUpperCase()}`);
@@ -1391,14 +1451,16 @@ export function renderComplianceDiffOutput(diff: ComplianceDiffResult): string {
                  a.trend === 'regressed' ? '[-]' :
                  a.trend === 'new' ? '[N]' :
                  a.trend === 'removed' ? '[R]' : '[ ]';
-    const bLabel = a.before?.toUpperCase() ?? 'N/A';
-    const aLabel = a.after?.toUpperCase() ?? 'N/A';
-    lines.push(`  ${icon} ${a.article}: ${bLabel} -> ${aLabel}`);
+    const before = a.beforeReading ?? 'not in it';
+    const after = a.afterReading ?? 'not in it';
+    // The exit code counts with the old rules, so a step they see is said, also when the reading stays.
+    const old = before !== after ? '' : a.trend === 'improved' ? ' (better by the old rule)' : a.trend === 'regressed' ? ' (worse by the old rule)' : '';
+    lines.push(`  ${icon} ${printedName(a.article)}${articleNumber(a.article) === 52 ? ' (old number 52)' : ''}: ${before} -> ${after}${old}`);
   }
 
   lines.push('');
   lines.push(`Summary: ${diff.improved} improved, ${diff.regressed} regressed, ${diff.unchanged} unchanged`);
-  return lines.join('\n');
+  return mark(lines.join('\n'), 'text', diff.notice);
 }
 
 // ── JSON Renderer ─────────────────────────────────────────────────────────────
@@ -1409,79 +1471,42 @@ export function renderComplianceReportJson(report: EuAiActComplianceReport): str
 
 // ── Markdown Renderer (for GitHub PR comments) ─────────────────────────────
 
+const mdCell = (v: string): string => v.replace(/[\\|]/g, '\\$&').replace(/\s+/g, ' ');
+
 /**
- * Render a compliance report as a GitHub-flavored Markdown summary.
- * Ideal for posting as a PR comment in CI pipelines.
+ * Render the report as GitHub-flavored Markdown, for a comment on a pull request.
  */
 export function renderComplianceReportMarkdown(
   report: EuAiActComplianceReport,
   gate: CiGateResult,
 ): string {
-  const icon = gate.pass ? ':white_check_mark:' : ':x:';
-  const status = gate.pass ? 'PASS' : 'FAIL';
-  const lines: string[] = [];
-
-  lines.push(`## ${icon} EU AI Act Compliance — ${status}`);
-  lines.push('');
-  lines.push(`| Metric | Value |`);
-  lines.push(`|--------|-------|`);
-  lines.push(`| **Score** | ${report.complianceScore}/100 |`);
-  lines.push(`| **Overall Risk** | ${report.overallRisk.toUpperCase()} |`);
-  lines.push(`| **Project** | ${report.projectName} |`);
-  lines.push(`| **Claims Analysed** | ${report.summary.totalClaimsAnalyzed} |`);
-  lines.push(`| **High-Risk Findings** | ${report.summary.highRiskFindings} |`);
-  if (gate.threshold > 0) {
-    lines.push(`| **Threshold** | ${gate.threshold} |`);
-  }
-  lines.push('');
-
-  lines.push('### Article Status');
-  lines.push('');
-  lines.push('| Article | Status | Result |');
-  lines.push('|---------|--------|--------|');
-  for (const a of gate.articles) {
-    const aIcon = a.pass ? ':white_check_mark:' : ':x:';
-    lines.push(`| ${a.article} | ${a.status.toUpperCase()} | ${aIcon} |`);
-  }
-  lines.push('');
-
-  // Add remediations for failing articles
-  const failing = report.articleEvidence.filter(ev => ev.remediations.length > 0);
-  if (failing.length > 0) {
-    lines.push('<details>');
-    lines.push('<summary>Recommended Remediations</summary>');
-    lines.push('');
-    for (const ev of failing) {
-      lines.push(`**${ev.article}**`);
-      for (const rem of ev.remediations) {
-        lines.push(`- ${rem}`);
-      }
-      lines.push('');
-    }
-    lines.push('</details>');
-    lines.push('');
-  }
-
-  // Annex III conformity checklist
-  if (report.annexIIIChecklist.applicable && report.annexIIIChecklist.items.length > 0) {
-    lines.push('### Annex III Conformity Assessment');
-    lines.push('');
-    lines.push('| # | Article | Requirement | Status |');
-    lines.push('|---|---------|-------------|--------|');
-    for (const item of report.annexIIIChecklist.items) {
-      const sIcon = item.status === 'pass' ? ':white_check_mark:' :
-                    item.status === 'fail' ? ':x:' :
-                    item.status === 'partial' ? ':warning:' : ':grey_question:';
-      lines.push(`| ${item.id} | ${item.article} | ${item.requirement} | ${sIcon} ${item.status.toUpperCase()} |`);
-    }
-    lines.push('');
-    lines.push(`**Pass rate:** ${Math.round(report.annexIIIChecklist.passRate * 100)}%`);
-    lines.push('');
-  }
-
+  const stops = stopRulesMet(gate, report);
+  const lines: string[] = [
+    `## EU AI Act word check: ${stops.length > 0 ? 'a stop rule is met' : 'no stop rule is met'}`,
+    '',
+    `> ${REPORT_LIMITS}`,
+    '',
+    '| | |',
+    '|---|---|',
+    `| **Overall risk of the text** | ${report.overallRisk.toUpperCase()} |`,
+    `| **Project** | ${mdCell(printedProject(report.projectName))} |`,
+    `| **Claims** | ${report.summary.totalClaimsAnalyzed} |`,
+    '',
+    '### Articles',
+    '',
+    '| Article | What the text shows | Found in the text |',
+    '|---|---|---|',
+    ...printedArticles(report.articleEvidence).map(
+      (a) => `| ${mdCell(a.name)} | ${a.reading} | ${a.hints.length > 0 ? mdCell(a.hints.join('; ')) : nothingFound(a.number)} |`,
+    ),
+    '',
+  ];
+  if (stops.length > 0) lines.push('### Stop rules met', '', ...stops.map((m) => `- ${m}`), '');
+  else lines.push(NO_STOP_RULE, '');
+  if (gate.threshold > 0) lines.push(THRESHOLD_NOTE, '');
   lines.push(`---`);
-  lines.push(`*Generated by [Faultline Pro](https://github.com/nxtg-ai/faultline-pro) — ${report.documentRef}*`);
-  return lines.join('\n');
+  lines.push(`*Generated by [Faultline Pro](https://github.com/nxtg-ai/faultline-pro), ${report.documentRef}*`);
+  return mark(lines.join('\n'), 'markdown', report.notice);
 }
 
 // ── SARIF 2.1.0 Compliance Renderer ─────────────────────────────────────────
@@ -1534,9 +1559,9 @@ export function renderComplianceReportSarif(
     const articleSlug = ev.article.toLowerCase().replace(/[^a-z0-9]+/g, '-');
     const ruleId = `faultline/eu-ai-act/${articleSlug}`;
 
-    const message = ev.findings.length > 0
-      ? `${ev.article}: ${ev.status} — ${ev.findings[0]}`
-      : `${ev.article}: ${ev.status}`;
+    const message = `${printedName(ev.article)}: ${ev.reading ?? 'not assessed'}. ${
+      ev.hints?.length ? `Found in the text: ${ev.hints.join('; ')}.` : nothingFoundSentence(printedNumber(ev.article))
+    } ${REPORT_LIMITS}`;
 
     const result: Record<string, unknown> = {
       ruleId,
@@ -1551,6 +1576,7 @@ export function renderComplianceReportSarif(
       }],
       properties: {
         article: ev.article,
+        reading: ev.reading,
         status: ev.status,
         ...(ev.remediations.length > 0 && { remediations: ev.remediations }),
       },
@@ -1566,7 +1592,7 @@ export function renderComplianceReportSarif(
       tool: {
         driver: {
           name: 'Faultline Pro',
-          version: '0.4.1',
+          version: CLI_VERSION,
           informationUri: 'https://github.com/nxtg-ai/faultline-pro',
           rules: ruleDefinitions,
         },
@@ -1605,7 +1631,7 @@ export function renderComplianceReportSarif(
         id: ruleId,
         name: item.id.replace(/-/g, ''),
         shortDescription: { text: `Annex III: ${item.article} — ${item.requirement}` },
-        fullDescription: { text: item.evidence },
+        fullDescription: { text: `A line of the old checklist. ${REPORT_LIMITS}` },
         defaultConfiguration: { level },
         properties: { tags: ['eu-ai-act', 'annex-iii', 'conformity'] },
       });
@@ -1615,7 +1641,7 @@ export function renderComplianceReportSarif(
         ruleId,
         ruleIndex: sarif.runs[0].tool.driver.rules.length - 1,
         level,
-        message: { text: `Annex III conformity gap: ${item.article} — ${item.requirement} (${item.status})` },
+        message: { text: `Checklist line ${item.id}, ${item.article}: open. The text cannot settle it. ${REPORT_LIMITS}` },
         locations: [{
           physicalLocation: {
             artifactLocation: { uri: 'input', uriBaseId: '%SRCROOT%' },
@@ -1632,7 +1658,7 @@ export function renderComplianceReportSarif(
     }
   }
 
-  return JSON.stringify(sarif, null, 2);
+  return mark(JSON.stringify(sarif, null, 2), 'sarif', report.notice);
 }
 
 // ── HTML Compliance Renderer ────────────────────────────────────────────────
@@ -1641,16 +1667,12 @@ function escapeHtml(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
-function htmlStatusColor(status: EvidenceStatus): string {
-  switch (status) {
-    case 'compliant': return '#16a34a';
-    case 'partial': return '#ca8a04';
-    case 'gap': return '#ea580c';
-    case 'non-compliant': return '#dc2626';
-    case 'not-applicable': return '#6b7280';
-    default: return '#6b7280';
-  }
-}
+const READING_COLOR: Record<Reading, string> = {
+  'not assessed': '#6b7280',
+  'evidence found': '#1d4ed8',
+  'partial evidence': '#a16207',
+  gap: '#b91c1c',
+};
 
 /**
  * Render an EU AI Act compliance report as a standalone HTML page.
@@ -1663,27 +1685,19 @@ export function renderComplianceReportHtml(
   report: EuAiActComplianceReport,
   gate: CiGateResult,
 ): string {
-  const statusIcon = gate.pass ? '&#x2705;' : '&#x274C;';
-  const statusText = gate.pass ? 'PASS' : 'FAIL';
-
-  const articleRows = report.articleEvidence.map(ev => {
-    const badge = `<span class="badge" style="background:${htmlStatusColor(ev.status)}">${escapeHtml(ev.status)}</span>`;
-    const remList = ev.remediations.length > 0
-      ? `<ul>${ev.remediations.map(r => `<li>${escapeHtml(r)}</li>`).join('')}</ul>`
-      : '—';
-    return `<tr><td>${escapeHtml(ev.article)}</td><td>${badge}</td><td>${escapeHtml(ev.requirement)}</td><td>${remList}</td></tr>`;
+  const stops = stopRulesMet(gate, report);
+  const articleRows = printedArticles(report.articleEvidence).map((a) => {
+    const badge = `<span class="badge" style="background:${READING_COLOR[a.reading]}">${a.reading}</span>`;
+    const found = a.hints.length > 0 ? `<ul>${a.hints.map((h) => `<li>${escapeHtml(h)}</li>`).join('')}</ul>` : nothingFound(a.number);
+    return `<tr><td>${escapeHtml(a.name)}</td><td>${badge}</td><td>${found}</td></tr>`;
   }).join('\n');
 
-  const thresholdCard = gate.threshold > 0
-    ? `<div class="summary-card"><div class="label">Threshold</div><div class="value">${gate.threshold}</div></div>`
-    : '';
-
-  return `<!DOCTYPE html>
+  return mark(`<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>EU AI Act Compliance — ${escapeHtml(report.projectName)}</title>
+<title>EU AI Act word check: ${escapeHtml(printedProject(report.projectName))}</title>
 <style>
   * { margin: 0; padding: 0; box-sizing: border-box; }
   body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f8fafc; color: #1e293b; padding: 2rem; max-width: 960px; margin: 0 auto; }
@@ -1699,64 +1713,53 @@ export function renderComplianceReportHtml(
   .summary-card .value { font-size: 1.25rem; font-weight: 700; margin-top: 0.25rem; }
   ul { padding-left: 1.5rem; margin-bottom: 0.5rem; }
   li { margin-bottom: 0.25rem; font-size: 0.8rem; }
-  footer { margin-top: 2rem; font-size: 0.75rem; color: #94a3b8; text-align: center; }
+  p.note { margin-bottom: 1rem; font-weight: 600; }
+  footer { margin-top: 2rem; font-size: 0.75rem; color: #64748b; text-align: center; }
 </style>
 </head>
 <body>
-<h1>${statusIcon} EU AI Act Compliance — ${statusText}</h1>
+<h1>EU AI Act word check</h1>
+<p class="note">${REPORT_LIMITS}</p>
 
 <div class="summary-grid">
-  <div class="summary-card"><div class="label">Score</div><div class="value">${report.complianceScore}/100</div></div>
-  <div class="summary-card"><div class="label">Overall Risk</div><div class="value">${escapeHtml(report.overallRisk.toUpperCase())}</div></div>
-  <div class="summary-card"><div class="label">Project</div><div class="value">${escapeHtml(report.projectName)}</div></div>
+  <div class="summary-card"><div class="label">Overall risk of the text</div><div class="value">${escapeHtml(report.overallRisk.toUpperCase())}</div></div>
+  <div class="summary-card"><div class="label">Project</div><div class="value">${escapeHtml(printedProject(report.projectName))}</div></div>
   <div class="summary-card"><div class="label">Claims</div><div class="value">${report.summary.totalClaimsAnalyzed}</div></div>
-  <div class="summary-card"><div class="label">High-Risk</div><div class="value">${report.summary.highRiskFindings}</div></div>
-  ${thresholdCard}
 </div>
 
-<h2>Article Status</h2>
+<h2>Articles</h2>
 <table>
-  <thead><tr><th>Article</th><th>Status</th><th>Requirement</th><th>Remediations</th></tr></thead>
+  <thead><tr><th>Article</th><th>What the text shows</th><th>Found in the text</th></tr></thead>
   <tbody>${articleRows}</tbody>
 </table>
 
-${report.annexIIIChecklist.applicable && report.annexIIIChecklist.items.length > 0 ? `
-<h2>Annex III Conformity Assessment</h2>
-<div class="summary-grid">
-  <div class="summary-card"><div class="label">Applicable</div><div class="value">Yes</div></div>
-  <div class="summary-card"><div class="label">Pass Rate</div><div class="value">${Math.round(report.annexIIIChecklist.passRate * 100)}%</div></div>
-</div>
-<table>
-  <thead><tr><th>#</th><th>Article</th><th>Requirement</th><th>Status</th><th>Evidence</th></tr></thead>
-  <tbody>${report.annexIIIChecklist.items.map(item => {
-    const color = item.status === 'pass' ? '#16a34a' : item.status === 'fail' ? '#dc2626' : item.status === 'partial' ? '#ca8a04' : '#6b7280';
-    return `<tr><td>${escapeHtml(item.id)}</td><td>${escapeHtml(item.article)}</td><td>${escapeHtml(item.requirement)}</td><td><span class="badge" style="background:${color}">${escapeHtml(item.status)}</span></td><td>${escapeHtml(item.evidence)}</td></tr>`;
-  }).join('\n')}</tbody>
-</table>` : ''}
+${stops.length > 0
+    ? `<h2>Stop rules met</h2>\n<ul>${stops.map((m) => `<li>${escapeHtml(m)}</li>`).join('')}</ul>`
+    : `<p>${NO_STOP_RULE}</p>`}
+${gate.threshold > 0 ? `<p>${THRESHOLD_NOTE}</p>` : ''}
 
 <footer>Generated by Faultline Pro &mdash; ${escapeHtml(report.documentRef)}</footer>
 </body>
-</html>`;
+</html>`, 'html', report.notice);
 }
 
 // ── Badge SVG Renderer ──────────────────────────────────────────────────────
 
 /**
- * Generate a shields.io-style SVG badge showing EU AI Act compliance status.
+ * A small SVG image. It shows no score and no pass: a text cannot give one. Its
+ * address stays, so a page that shows it does not break. `_score` is not read.
  */
 export function renderComplianceBadgeSvg(
-  score: number,
+  _score: number,
   pass: boolean,
   opts: { label?: string } = {},
 ): string {
-  const label = opts.label ?? 'EU AI Act';
-  const value = pass ? `${score}%20PASS` : `${score}%20FAIL`;
-  const displayValue = pass ? `${score} PASS` : `${score} FAIL`;
-  const color = pass
-    ? (score >= 80 ? '#4c1' : '#a3c51c')
-    : (score >= 50 ? '#dfb317' : '#e05d44');
+  const written = opts.label ?? 'EU AI Act';
+  const label = escapeHtml(written);
+  const displayValue = pass ? 'not assessed' : 'see report';
+  const color = pass ? '#6b7280' : '#a16207';
 
-  const labelWidth = Math.max(label.length * 6.5 + 10, 60);
+  const labelWidth = Math.max(written.length * 6.5 + 10, 60);
   const valueWidth = Math.max(displayValue.length * 6.8 + 10, 60);
   const totalWidth = labelWidth + valueWidth;
 
@@ -1790,29 +1793,6 @@ const GRAY = '#6b7280';
 const RED = '#dc2626';
 const GREEN = '#16a34a';
 const AMBER = '#d97706';
-const BLUE_MUTED = '#1d4ed8';
-
-function statusColor(status: EvidenceStatus): string {
-  switch (status) {
-    case 'compliant': return GREEN;
-    case 'non-compliant': return RED;
-    case 'partial': return AMBER;
-    case 'gap': return AMBER;
-    case 'not-applicable': return GRAY;
-    default: return GRAY;
-  }
-}
-
-function statusLabel(status: EvidenceStatus): string {
-  switch (status) {
-    case 'compliant': return 'COMPLIANT';
-    case 'non-compliant': return 'NON-COMPLIANT';
-    case 'partial': return 'PARTIAL';
-    case 'gap': return 'GAP';
-    case 'not-applicable': return 'N/A';
-    default: return 'UNKNOWN';
-  }
-}
 
 function riskBadgeColor(risk: string): string {
   if (risk === 'critical' || risk === 'high') return RED;
@@ -1820,9 +1800,12 @@ function riskBadgeColor(risk: string): string {
   return GREEN;
 }
 
+/** `claims`: the claims of the text with their verdicts, printed after the articles. */
 export async function renderComplianceReportPdf(
   report: EuAiActComplianceReport,
+  claims: Array<{ text: string; verdict: string }> = [],
 ): Promise<Buffer> {
+  const printed = printedArticles(report.articleEvidence);
   const PDFDocumentModule = await import('pdfkit');
   const PDFDocument = PDFDocumentModule.default;
 
@@ -1842,14 +1825,17 @@ export async function renderComplianceReportPdf(
     }
 
     function addPageFooter(pageLabel: string) {
+      // Text under the bottom margin starts a new page, so the margin goes for these two calls.
+      const margin = doc.page.margins.bottom;
+      doc.page.margins.bottom = 0;
       doc.rect(0, doc.page.height - 30, pageWidth, 30).fill('#f0f4ff');
-      doc.font('Helvetica').fontSize(9).fillColor(GRAY)
-        .text(
-          `Faultline Pro — EU AI Act Compliance Evidence Report | ${pageLabel} | Reg. (EU) 2024/1689`,
-          0,
-          doc.page.height - 20,
-          { align: 'center' },
-        );
+      doc.font('Helvetica').fontSize(8).fillColor(GRAY)
+        .text(`Faultline Pro, ${pageLabel}. ${REPORT_LIMITS}`, 0, doc.page.height - 20, {
+          width: pageWidth,
+          align: 'center',
+          lineBreak: false,
+        });
+      doc.page.margins.bottom = margin;
     }
 
     function sectionHeader(title: string) {
@@ -1869,21 +1855,23 @@ export async function renderComplianceReportPdf(
     doc.moveDown(3);
 
     doc.font('Helvetica-Bold').fontSize(10).fillColor(EU_BLUE)
-      .text('EUROPEAN UNION ARTIFICIAL INTELLIGENCE ACT — Reg. (EU) 2024/1689', { align: 'center' });
+      .text('One text, sorted by the articles of Regulation (EU) 2024/1689', { align: 'center' });
     doc.font('Helvetica-Bold').fontSize(20).fillColor(DARK)
-      .text('Compliance Evidence Report', { align: 'center' });
+      .text('EU AI Act word check', { align: 'center' });
     doc.font('Helvetica').fontSize(11).fillColor(GRAY)
-      .text('Articles 5/9/10/11/12/13/14/50 · Annex III Conformity Assessment', { align: 'center' });
+      .text(REPORT_LIMITS, { align: 'center' });
+    if (report.notice) doc.font('Helvetica-Bold').fontSize(11).fillColor(RED).text(pdfSafe(report.notice), { align: 'center' });
 
     doc.moveDown(1.5);
 
     // Risk badge
     const badgeColor = riskBadgeColor(report.overallRisk);
-    const badgeLabel = `OVERALL RISK: ${report.overallRisk.toUpperCase()}`;
+    const badgeLabel = `OVERALL RISK OF THE TEXT: ${report.overallRisk.toUpperCase()}`;
     const badgeX = (pageWidth - 220) / 2;
-    doc.roundedRect(badgeX, doc.y, 220, 30, 4).fill(badgeColor);
+    const badgeTop = doc.y;
+    doc.roundedRect(badgeX, badgeTop, 220, 30, 4).fill(badgeColor);
     doc.font('Helvetica-Bold').fontSize(10).fillColor('#ffffff')
-      .text(badgeLabel, badgeX, doc.y - 20, { width: 220, align: 'center' });
+      .text(badgeLabel, badgeX, badgeTop + 10, { width: 220, align: 'center' });
 
     doc.moveDown(2);
 
@@ -1891,23 +1879,21 @@ export async function renderComplianceReportPdf(
     const boxX = 80;
     const boxW = pageWidth - 160;
     const metaTop = doc.y;
-    doc.roundedRect(boxX, metaTop, boxW, 140, 6).strokeColor('#e5e7eb').stroke();
+    doc.roundedRect(boxX, metaTop, boxW, 120, 6).strokeColor('#e5e7eb').stroke();
     const innerTop = metaTop + 16;
-    const labels = ['Document Ref', 'Project', 'Assessment Date', 'Provider', 'Claims Analysed', 'High-Risk Findings'];
+    const labels = ['Document', 'Project', 'Date', 'Checked by', 'Claims'];
     const values = [
       report.documentRef,
-      report.projectName,
+      pdfSafe(printedProject(report.projectName)),
       report.generatedAt.split('T')[0],
-      report.provider,
+      pdfSafe(report.provider),
       String(report.summary.totalClaimsAnalyzed),
-      String(report.summary.highRiskFindings),
     ];
     labels.forEach((label, i) => {
       doc.font('Helvetica').fontSize(9.5).fillColor(GRAY).text(label, boxX + 20, innerTop + i * 20);
       const val = values[i];
-      const valColor = i === 5 && report.summary.highRiskFindings > 0 ? RED : DARK;
-      doc.font('Helvetica-Bold').fontSize(9.5).fillColor(valColor)
-        .text(val, boxX + 175, innerTop + i * 20);
+      doc.font('Helvetica-Bold').fontSize(9.5).fillColor(DARK)
+        .text(val, boxX + 175, innerTop + i * 20, { width: boxW - 195, height: 12, ellipsis: true });
     });
 
     doc.moveDown(9);
@@ -1918,9 +1904,9 @@ export async function renderComplianceReportPdf(
     addPageHeader();
     doc.moveDown(1.5);
 
-    sectionHeader('1. Article Evidence');
+    sectionHeader('Articles');
 
-    for (const ev of report.articleEvidence) {
+    for (const a of printed) {
       if (doc.y > doc.page.height - 130) {
         doc.addPage();
         addPageHeader();
@@ -1928,19 +1914,15 @@ export async function renderComplianceReportPdf(
       }
 
       // Article badge + title
-      const color = statusColor(ev.status);
-      const label = statusLabel(ev.status);
-      doc.roundedRect(50, doc.y, 90, 15, 3).fill(color);
+      const top = doc.y;
+      doc.roundedRect(50, top, 100, 15, 3).fill(READING_COLOR[a.reading]);
       doc.font('Helvetica-Bold').fontSize(8).fillColor('#ffffff')
-        .text(label, 52, doc.y - 11, { width: 86, align: 'center' });
+        .text(a.reading, 52, top + 4, { width: 96, align: 'center' });
       doc.font('Helvetica-Bold').fontSize(10.5).fillColor(DARK)
-        .text(ev.article, 150, doc.y - 12);
-      doc.moveDown(0.3);
-      doc.font('Helvetica').fontSize(9).fillColor(GRAY)
-        .text(ev.requirement, 50, doc.y, { width: pageWidth - 100 });
+        .text(a.name, 160, top + 2, { width: pageWidth - 210 });
       doc.moveDown(0.3);
 
-      for (const finding of ev.findings) {
+      for (const finding of a.hints.length > 0 ? a.hints : [nothingFoundSentence(a.number)]) {
         if (doc.y > doc.page.height - 80) {
           doc.addPage();
           addPageHeader();
@@ -1950,165 +1932,34 @@ export async function renderComplianceReportPdf(
           .text(`• ${finding}`, 60, doc.y, { width: pageWidth - 120 });
         doc.moveDown(0.2);
       }
-      if (ev.remediations.length > 0) {
-        if (doc.y > doc.page.height - 80) {
+      doc.moveDown(0.5);
+    }
+
+    addPageFooter(report.documentRef);
+
+    if (claims.length > 0) {
+      doc.addPage();
+      addPageHeader();
+      doc.moveDown(1.5);
+      sectionHeader('Claims and verdicts');
+      if (claims.some((c) => pdfSafe(c.text).replace(/[^?]/g, '').length > c.text.replace(/[^?]/g, '').length)) {
+        doc.font('Helvetica').fontSize(9).fillColor(GRAY)
+          .text('Letters this PDF cannot show stand as "?". The JSON form has them all.', 50, doc.y, { width: pageWidth - 100 });
+        doc.moveDown(0.5);
+      }
+      claims.forEach((c, i) => {
+        if (doc.y > doc.page.height - 90) {
+          addPageFooter(report.documentRef);
           doc.addPage();
           addPageHeader();
           doc.moveDown(1);
         }
-        doc.font('Helvetica-Bold').fontSize(8.5).fillColor(AMBER)
-          .text('Remediations:', 60, doc.y);
-        doc.moveDown(0.15);
-        for (const rem of ev.remediations) {
-          if (doc.y > doc.page.height - 60) {
-            doc.addPage();
-            addPageHeader();
-            doc.moveDown(1);
-          }
-          doc.font('Helvetica').fontSize(8.5).fillColor(DARK)
-            .text(`→ ${rem}`, 70, doc.y, { width: pageWidth - 130 });
-          doc.moveDown(0.15);
-        }
-        doc.moveDown(0.2);
-      }
-      if (ev.owaspRef) {
-        doc.font('Helvetica').fontSize(8.5).fillColor(BLUE_MUTED)
-          .text(`  Ref: ${ev.owaspRef}`, 60, doc.y, { width: pageWidth - 120 });
-        doc.moveDown(0.2);
-      }
-      doc.moveDown(0.5);
-    }
-
-    addPageFooter(report.documentRef);
-
-    // ── TEST CATEGORY MAPPINGS ───────────────────────────────────────────────
-    if (report.testCategoryMappings.length > 0) {
-      doc.addPage();
-      addPageHeader();
-      doc.moveDown(1.5);
-
-      sectionHeader('2. Test Category → EU Article Mappings');
-
-      // Table header
-      const colX = { cat: 50, count: 220, article: 265, status: 460 };
-      const headerY = doc.y;
-      doc.rect(50, headerY, pageWidth - 100, 18).fill('#f0f4ff');
-      doc.font('Helvetica-Bold').fontSize(8.5).fillColor(EU_BLUE);
-      doc.text('CLAIM CATEGORY', colX.cat + 2, headerY + 4);
-      doc.text('COUNT', colX.count + 2, headerY + 4);
-      doc.text('EU ARTICLE', colX.article + 2, headerY + 4);
-      doc.text('STATUS', colX.status + 2, headerY + 4);
-
-      let rowY = headerY + 22;
-      for (const row of report.testCategoryMappings) {
-        if (rowY > doc.page.height - 80) {
-          doc.addPage();
-          addPageHeader();
-          rowY = 60;
-        }
-        doc.moveTo(50, rowY - 1).lineTo(pageWidth - 50, rowY - 1).strokeColor('#f3f4f6').stroke();
-        doc.font('Helvetica').fontSize(8.5).fillColor(DARK).text(row.category, colX.cat + 2, rowY, { width: 165 });
-        doc.font('Helvetica').fontSize(8.5).fillColor(GRAY).text(String(row.claimCount), colX.count + 2, rowY);
-        doc.font('Helvetica').fontSize(8.5).fillColor(EU_BLUE).text(row.euArticle, colX.article + 2, rowY, { width: 190 });
-        doc.font('Helvetica-Bold').fontSize(8.5).fillColor(statusColor(row.status))
-          .text(statusLabel(row.status), colX.status + 2, rowY);
-        rowY += 20;
-      }
-
-      doc.moveDown(2);
+        doc.font('Helvetica-Bold').fontSize(9).fillColor(DARK).text(`${i + 1}. ${c.verdict}`, 50, doc.y, { width: pageWidth - 100 });
+        doc.font('Helvetica').fontSize(9).fillColor(DARK).text(pdfSafe(c.text), 62, doc.y, { width: pageWidth - 112 });
+        doc.moveDown(0.5);
+      });
       addPageFooter(report.documentRef);
     }
-
-    // ── ANNEX III CONFORMITY ASSESSMENT ────────────────────────────────────
-    if (report.annexIIIChecklist.applicable && report.annexIIIChecklist.items.length > 0) {
-      doc.addPage();
-      addPageHeader();
-      doc.moveDown(1.5);
-
-      sectionHeader('3. Annex III Conformity Assessment');
-
-      doc.font('Helvetica').fontSize(9.5).fillColor(GRAY)
-        .text('High-risk AI systems require a conformity assessment under Annex III of the EU AI Act (Reg. 2024/1689).', 50, doc.y, { width: pageWidth - 100 });
-      doc.moveDown(0.5);
-
-      // Pass rate badge
-      const passRate = Math.round(report.annexIIIChecklist.passRate * 100);
-      const prColor = passRate >= 80 ? GREEN : passRate >= 50 ? AMBER : RED;
-      doc.roundedRect(50, doc.y, 180, 20, 3).fill(prColor);
-      doc.font('Helvetica-Bold').fontSize(9).fillColor('#ffffff')
-        .text(`PASS RATE: ${passRate}%`, 52, doc.y - 14, { width: 176, align: 'center' });
-      doc.moveDown(1);
-
-      // Table header
-      const annexColX = { id: 50, article: 120, req: 200, status: 430 };
-      const annexHeaderY = doc.y;
-      doc.rect(50, annexHeaderY, pageWidth - 100, 18).fill('#f0f4ff');
-      doc.font('Helvetica-Bold').fontSize(8.5).fillColor(EU_BLUE);
-      doc.text('#', annexColX.id + 2, annexHeaderY + 4);
-      doc.text('ARTICLE', annexColX.article + 2, annexHeaderY + 4);
-      doc.text('REQUIREMENT', annexColX.req + 2, annexHeaderY + 4);
-      doc.text('STATUS', annexColX.status + 2, annexHeaderY + 4);
-
-      let annexRowY = annexHeaderY + 22;
-      for (const item of report.annexIIIChecklist.items) {
-        if (annexRowY > doc.page.height - 80) {
-          doc.addPage();
-          addPageHeader();
-          annexRowY = 60;
-        }
-        doc.moveTo(50, annexRowY - 1).lineTo(pageWidth - 50, annexRowY - 1).strokeColor('#f3f4f6').stroke();
-        doc.font('Helvetica').fontSize(8.5).fillColor(GRAY).text(item.id, annexColX.id + 2, annexRowY, { width: 65 });
-        doc.font('Helvetica').fontSize(8.5).fillColor(DARK).text(item.article, annexColX.article + 2, annexRowY, { width: 75 });
-        doc.font('Helvetica').fontSize(8).fillColor(DARK).text(item.requirement, annexColX.req + 2, annexRowY, { width: 225 });
-        const sColor = item.status === 'pass' ? GREEN : item.status === 'fail' ? RED : item.status === 'partial' ? AMBER : GRAY;
-        doc.font('Helvetica-Bold').fontSize(8.5).fillColor(sColor)
-          .text(item.status.toUpperCase(), annexColX.status + 2, annexRowY);
-        annexRowY += 22;
-      }
-
-      doc.moveDown(2);
-      addPageFooter(report.documentRef);
-    }
-
-    // ── APPENDIX ─────────────────────────────────────────────────────────────
-    doc.addPage();
-    addPageHeader();
-    doc.moveDown(1.5);
-
-    const appendixNum = report.annexIIIChecklist.applicable ? '4' : '3';
-    sectionHeader(`${appendixNum}. Appendix — OWASP Agentic AI 2026 Cross-References`);
-
-    const owaspRefs = [
-      { id: 'A01', name: 'Prompt Injection', euArticle: 'Art. 9 – Risk Management', note: 'Adversarial prompts that cause unintended AI behaviour require risk controls.' },
-      { id: 'A02', name: 'Insecure Output Handling', euArticle: 'Art. 13 – Transparency', note: 'AI outputs that are not verified or sanitised violate transparency obligations.' },
-      { id: 'A03', name: 'Excessive Agency', euArticle: 'Art. 14 – Human Oversight', note: 'AI systems acting beyond intended scope require human oversight mechanisms.' },
-      { id: 'A06', name: 'Sensitive Information Disclosure', euArticle: 'Art. 9 + GDPR', note: 'PII or sensitive data in AI outputs requires data governance controls.' },
-      { id: 'A10', name: 'Model Theft / Supply Chain', euArticle: 'Art. 9 – Risk Management', note: 'Supply chain integrity must be addressed in the risk management system.' },
-    ];
-
-    for (const ref of owaspRefs) {
-      doc.roundedRect(50, doc.y, 50, 15, 3).fill(BLUE_MUTED);
-      doc.font('Helvetica-Bold').fontSize(8).fillColor('#ffffff')
-        .text(ref.id, 52, doc.y - 11, { width: 46, align: 'center' });
-      doc.font('Helvetica-Bold').fontSize(10).fillColor(DARK).text(ref.name, 110, doc.y - 12);
-      doc.font('Helvetica').fontSize(8.5).fillColor(EU_BLUE)
-        .text(`EU: ${ref.euArticle}`, 110, doc.y, { width: pageWidth - 160 });
-      doc.moveDown(0.2);
-      doc.font('Helvetica').fontSize(9).fillColor(GRAY)
-        .text(ref.note, 110, doc.y, { width: pageWidth - 160 });
-      doc.moveDown(0.8);
-    }
-
-    doc.moveDown(0.5);
-    sectionHeader('Article 50 Voice / Audio Disclosure (Placeholder)');
-
-    doc.font('Helvetica').fontSize(10).fillColor(AMBER)
-      .text(report.article50Disclosure.voiceAudioDisclosure, 50, doc.y, { width: pageWidth - 100 });
-    doc.moveDown(0.5);
-    doc.font('Helvetica').fontSize(9).fillColor(GRAY)
-      .text(report.article50Disclosure.note, 50, doc.y, { width: pageWidth - 100 });
-
-    addPageFooter(report.documentRef);
 
     doc.end();
   });

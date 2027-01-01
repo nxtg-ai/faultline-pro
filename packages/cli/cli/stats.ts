@@ -9,6 +9,7 @@
  */
 import { mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { callWithKey } from '../lib/hide-key.js';
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -58,7 +59,7 @@ export interface StatsOptions {
   rangeDays?: number;
   /** Show managed-key scan cost percentiles instead of npm stats */
   costs?: boolean;
-  /** Faultline API base URL for --costs (default: FAULTLINE_API_URL or http://localhost:3000) */
+  /** Faultline API base URL for --costs (default: FAULTLINE_API_URL or http://localhost:3010) */
   apiUrl?: string;
   /** Faultline API key for --costs (default: FAULTLINE_API_KEY) */
   apiKey?: string;
@@ -272,10 +273,7 @@ export async function fetchScanCostPercentiles(
   days = 30,
 ): Promise<CostPercentiles | { error: string }> {
   try {
-    const res = await fetch(`${apiUrl}/costs/percentiles?days=${days}`, {
-      headers: { 'x-api-key': apiKey },
-      signal: AbortSignal.timeout(5000),
-    });
+    const res = await callWithKey(`${apiUrl}/costs/percentiles?days=${days}`, apiKey, { signal: AbortSignal.timeout(5000) });
     if (!res.ok) return { error: `API returned HTTP ${res.status}` };
     return res.json() as Promise<CostPercentiles>;
   } catch (err) {
@@ -307,12 +305,12 @@ export function renderCostStats(result: CostPercentiles): string {
  */
 export async function statsCommand(opts: StatsOptions = {}): Promise<StatsResult> {
   if (opts.costs) {
-    const apiUrl = opts.apiUrl ?? process.env.FAULTLINE_API_URL ?? 'http://localhost:3000';
+    const apiUrl = opts.apiUrl ?? process.env.FAULTLINE_API_URL ?? 'http://localhost:3010';
     const apiKey = opts.apiKey ?? process.env.FAULTLINE_API_KEY ?? '';
     if (!apiKey) {
       return {
         exitCode: 1,
-        output: 'Error: --api-key or FAULTLINE_API_KEY is required for --costs.\n\nUsage: faultline stats --costs --api-url http://localhost:3000 --api-key <key>',
+        output: 'Error: --api-key or FAULTLINE_API_KEY is required for --costs.\n\nUsage: faultline stats --costs --api-url http://localhost:3010 --api-key <key>',
       };
     }
     const result = await fetchScanCostPercentiles(apiUrl, apiKey);

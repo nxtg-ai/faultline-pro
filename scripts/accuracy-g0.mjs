@@ -74,6 +74,7 @@ import { spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { measurementRefusal } from './lib/measurement-guard.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -892,6 +893,11 @@ export async function main(argv = process.argv.slice(2)) {
     options = parseArgs(argv);
   } catch (error) {
     writeLine(process.stderr, `REFUSED: ${error.message}`);
+    return EXIT.REFUSED;
+  }
+  const refusal = measurementRefusal({ api: options.api });
+  if (refusal) {
+    writeLine(process.stderr, refusal);
     return EXIT.REFUSED;
   }
   return runAccuracy(options);

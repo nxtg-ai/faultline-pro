@@ -28,7 +28,7 @@ inputs:
     required: false
     default: 'critical'
   min-confidence:
-    description: 'Minimum confidence score (0.0-1.0) to include findings'
+    description: 'Filters the legal sorting of the claims by a fixed value, not the verdicts (0.0-1.0). It will be removed in 0.14.0.'
     required: false
     default: '0.0'
   rules:
@@ -42,24 +42,24 @@ inputs:
   node-version:
     description: 'Node.js version to use'
     required: false
-    default: '20'
+    default: '22'
   compliance-gate:
-    description: 'Run EU AI Act compliance gate after scan (true/false). Fails workflow if non-compliant or high/critical risk.'
+    description: 'Sort what the scan found by EU AI Act article (true/false) and fail the workflow when a stop rule is met. It assesses no AI system.'
     required: false
     default: 'false'
   compliance-sarif:
-    description: 'Generate and upload compliance SARIF to GitHub Code Scanning (true/false). Requires compliance-gate: true.'
+    description: 'Upload the EU AI Act word check as SARIF to GitHub Code Scanning (true/false). Requires compliance-gate: true.'
     required: false
     default: 'true'
   compliance-threshold:
-    description: 'Minimum compliance score (0–100) to pass. Default: 0 (only non-compliant articles fail).'
+    description: 'Compares an old score that says nothing about an AI system. It will be removed in 0.14.0. Default: 0 (off).'
     required: false
   compliance-strict:
-    description: 'Require all articles to be compliant or not-applicable (true/false)'
+    description: 'Stop at less (true/false). With a real provider this always stops: an old rule counts the provider itself. It goes with the old score.'
     required: false
     default: 'false'
   project-name:
-    description: 'Project name for the EU AI Act compliance report'
+    description: 'Project name for the EU AI Act word check'
     required: false
 
 outputs:
@@ -79,7 +79,7 @@ outputs:
     description: 'Path to the generated report file'
     value: ${{ steps.scan.outputs.report_path }}
   compliance-status:
-    description: 'EU AI Act compliance gate result: pass or fail (only set when compliance-gate is true)'
+    description: 'pass: no stop rule of the EU AI Act word check was met; fail: one was. Not a statement that a system meets the Act (only set when compliance-gate is true)'
     value: ${{ steps.compliance.outputs.compliance-status }}
 
 runs:
@@ -115,111 +115,7 @@ runs:
         INPUT_NODE_VERSION: ${{ inputs.node-version }}
         ACTION_PATH: ${{ github.action_path }}
       run: |
-        # Derive file extension from output format (safe — only matches known literals)
-        case "$INPUT_OUTPUT_FORMAT" in
-          sarif)    EXT="sarif.json" ;;
-          html)     EXT="html" ;;
-          markdown) EXT="md" ;;
-          *)        EXT="json" ;;
-        esac
-        REPORT_PATH="${RUNNER_TEMP}/faultline-report.${EXT}"
-
-        # Build command args
-        ARGS=""
-
-        if [ -n "$INPUT_TEMPLATES" ]; then
-          ARGS="scan --templates $INPUT_TEMPLATES"
-        elif [ -n "$INPUT_DIR" ]; then
-          ARGS="scan --dir $INPUT_DIR"
-        elif [ -n "$INPUT_INPUT" ]; then
-          ARGS="scan --input $INPUT_INPUT"
-        else
-          echo "::error::One of 'input', 'dir', or 'templates' must be specified"
-          exit 1
-        fi
-
-        ARGS="$ARGS --provider $INPUT_PROVIDER"
-        ARGS="$ARGS --output-format $INPUT_OUTPUT_FORMAT"
-
-        if [ "$INPUT_MIN_CONFIDENCE" != "0.0" ]; then
-          ARGS="$ARGS --min-confidence $INPUT_MIN_CONFIDENCE"
-        fi
-
-        if [ -n "$INPUT_RULES" ]; then
-          ARGS="$ARGS --rules $INPUT_RULES"
-        fi
-
-        echo "::group::Faultline scan"
-        echo "Running: faultline $ARGS"
-
-        # Run scan, capture output
-        if command -v faultline &> /dev/null; then
-          faultline $ARGS > "$REPORT_PATH" 2>&1 || true
-        else
-          node "$ACTION_PATH"/../../../bin/faultline.js $ARGS > "$REPORT_PATH" 2>&1 || true
-        fi
-        echo "::endgroup::"
-
-        echo "report_path=$REPORT_PATH" >> "$GITHUB_OUTPUT"
-
-        # Parse counts from SARIF or JSON output
-        if [ "$INPUT_OUTPUT_FORMAT" = "sarif" ]; then
-          FINDINGS_COUNT=$(node -e "
-            const fs = require('fs');
-            try {
-              const sarif = JSON.parse(fs.readFileSync('$REPORT_PATH', 'utf-8'));
-              console.log(sarif.runs?.[0]?.results?.length ?? 0);
-            } catch { console.log(0); }
-          ")
-          CRITICAL_COUNT=$(node -e "
-            const fs = require('fs');
-            try {
-              const sarif = JSON.parse(fs.readFileSync('$REPORT_PATH', 'utf-8'));
-              const results = sarif.runs?.[0]?.results ?? [];
-              console.log(results.filter(r => r.level === 'error').length);
-            } catch { console.log(0); }
-          ")
-          HIGH_COUNT=$(node -e "
-            const fs = require('fs');
-            try {
-              const sarif = JSON.parse(fs.readFileSync('$REPORT_PATH', 'utf-8'));
-              const results = sarif.runs?.[0]?.results ?? [];
-              console.log(results.filter(r => r.level === 'error').length);
-            } catch { console.log(0); }
-          ")
-        else
-          FINDINGS_COUNT=$(node -e "
-            const fs = require('fs');
-            try {
-              const data = JSON.parse(fs.readFileSync('$REPORT_PATH', 'utf-8'));
-              const rules = data.ruleFindings?.length ?? 0;
-              const verifs = Object.values(data.verifications ?? {}).filter(v => v.status !== 'supported').length;
-              console.log(rules + verifs);
-            } catch { console.log(0); }
-          ")
-          CRITICAL_COUNT=$(node -e "
-            const fs = require('fs');
-            try {
-              const data = JSON.parse(fs.readFileSync('$REPORT_PATH', 'utf-8'));
-              const rules = (data.ruleFindings ?? []).filter(f => f.severity === 'critical').length;
-              console.log(rules);
-            } catch { console.log(0); }
-          ")
-          HIGH_COUNT=$(node -e "
-            const fs = require('fs');
-            try {
-              const data = JSON.parse(fs.readFileSync('$REPORT_PATH', 'utf-8'));
-              const rules = (data.ruleFindings ?? []).filter(f => f.severity === 'high').length;
-              console.log(rules);
-            } catch { console.log(0); }
-          ")
-        fi
-
-        echo "findings_count=$FINDINGS_COUNT" >> "$GITHUB_OUTPUT"
-        echo "critical_count=$CRITICAL_COUNT" >> "$GITHUB_OUTPUT"
-        echo "high_count=$HIGH_COUNT" >> "$GITHUB_OUTPUT"
-
-        echo "::notice::Faultline scan complete: $FINDINGS_COUNT findings ($CRITICAL_COUNT critical, $HIGH_COUNT high)"
+        bash "$ACTION_PATH/scan.sh"
 
     - name: Check Threshold
       id: threshold
@@ -273,13 +169,13 @@ runs:
         fi
 
     - name: Upload SARIF (if applicable)
-      if: inputs.output-format == 'sarif' && always()
+      if: inputs.output-format == 'sarif' && steps.scan.outputs.one_text == 'one' && always()
       uses: github/codeql-action/upload-sarif@9418214df1f2c4b8128c770156c409013b07d6b9 # v3
       with:
         sarif_file: ${{ steps.scan.outputs.report_path }}
       continue-on-error: true
 
-    - name: EU AI Act Compliance Gate
+    - name: EU AI Act word check
       id: compliance
       if: inputs.compliance-gate == 'true'
       shell: bash
@@ -288,43 +184,10 @@ runs:
         INPUT_THRESHOLD: ${{ inputs.compliance-threshold }}
         INPUT_STRICT: ${{ inputs.compliance-strict }}
         INPUT_COMPLIANCE_SARIF: ${{ inputs.compliance-sarif }}
-        REPORT_PATH: ${{ steps.scan.outputs.report_path }}
-      run: |
-        echo "::group::EU AI Act Compliance Gate"
-        # Determine scan input file
-        if [ -f "$REPORT_PATH" ]; then
-          SCAN_INPUT="$REPORT_PATH"
-        else
-          echo "::warning::No scan result found. Running fresh scan for compliance check."
-          SCAN_INPUT="/tmp/fp-compliance-scan.json"
-          faultline scan --dir . --provider mock --output-format json > "$SCAN_INPUT" 2>/dev/null || true
-        fi
-        # Build gate args
-        CR_ARGS="compliance-report --input $SCAN_INPUT --ci"
-        if [ -n "$INPUT_PROJECT_NAME" ]; then CR_ARGS="$CR_ARGS --project-name $INPUT_PROJECT_NAME"; fi
-        if [ -n "$INPUT_THRESHOLD" ]; then CR_ARGS="$CR_ARGS --threshold $INPUT_THRESHOLD"; fi
-        if [ "$INPUT_STRICT" = "true" ]; then CR_ARGS="$CR_ARGS --strict"; fi
-        CR_ARGS="$CR_ARGS --output ${RUNNER_TEMP}/eu-compliance-report.json"
-        OUTPUT=$(faultline $CR_ARGS) || EXIT_CODE=$?
-        EXIT_CODE=${EXIT_CODE:-0}
-        echo "$OUTPUT"
-        # Generate compliance SARIF for Code Scanning
-        if [ "$INPUT_COMPLIANCE_SARIF" = "true" ]; then
-          SARIF_ARGS="compliance-report --input $SCAN_INPUT --format sarif"
-          if [ -n "$INPUT_PROJECT_NAME" ]; then SARIF_ARGS="$SARIF_ARGS --project-name $INPUT_PROJECT_NAME"; fi
-          if [ -n "$INPUT_THRESHOLD" ]; then SARIF_ARGS="$SARIF_ARGS --threshold $INPUT_THRESHOLD"; fi
-          if [ "$INPUT_STRICT" = "true" ]; then SARIF_ARGS="$SARIF_ARGS --strict"; fi
-          faultline $SARIF_ARGS --output "${RUNNER_TEMP}/compliance.sarif" || true
-        fi
-        echo "::endgroup::"
-        if [ "$EXIT_CODE" -eq 0 ]; then
-          echo "compliance-status=pass" >> "$GITHUB_OUTPUT"
-          echo "::notice::EU AI Act Compliance Gate: PASS"
-        else
-          echo "compliance-status=fail" >> "$GITHUB_OUTPUT"
-          echo "::error::EU AI Act Compliance Gate: FAIL — non-compliant articles or high/critical risk detected"
-          exit 1
-        fi
+        SCAN_JSON: ${{ steps.scan.outputs.scan_json }}
+        ONE_TEXT: ${{ steps.scan.outputs.one_text }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: bash "$ACTION_PATH/word-check.sh"
 
     - name: Upload Compliance SARIF to GitHub Code Scanning
       if: inputs.compliance-gate == 'true' && inputs.compliance-sarif == 'true' && always()

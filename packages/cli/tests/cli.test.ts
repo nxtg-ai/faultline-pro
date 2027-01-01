@@ -13,7 +13,7 @@ vi.mock('@google/genai', () => ({
 // Mock fetch for Claude provider
 vi.stubGlobal('fetch', vi.fn());
 
-import { main } from '../cli/index';
+import { MIN_CONFIDENCE_NOTE, main } from '../cli/index';
 import { renderReport, renderReportAs } from '../cli/report';
 import type { ScanResult, BatchScanResult } from '../cli/scan';
 
@@ -112,6 +112,29 @@ describe('CLI: main()', () => {
       expect(filteredResult.complianceReport.claimMappings.length).toBeLessThanOrEqual(allMappings);
     });
 
+    it('says once what --min-confidence really filters, and not without it', async () => {
+      const inputFile = join(tmpDir, 'input.txt');
+      writeFileSync(inputFile, 'Water boils at 100 degrees.');
+      const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+      const said = () => stderr.mock.calls.map((c) => String(c[0])).join('').split(MIN_CONFIDENCE_NOTE).length - 1;
+      try {
+        await main(['scan', '--input', inputFile, '--provider', 'mock']);
+        expect(said()).toBe(0);
+        const { exitCode } = await main(['scan', '--input', inputFile, '--provider', 'mock', '--min-confidence', '0.5']);
+        expect(exitCode).toBe(0);
+        expect(said()).toBe(1);
+        // From a named template too, whose value is read later.
+        const cwd = process.cwd();
+        writeFileSync(join(tmpDir, '.faultlinerc.json'), JSON.stringify({ templates: { t: { provider: 'mock', 'min-confidence': 0.9 } } }));
+        process.chdir(tmpDir);
+        try { await main(['scan', '--input', inputFile, '--template', 't']); } finally { process.chdir(cwd); }
+        expect(said()).toBe(2);
+        expect(MIN_CONFIDENCE_NOTE).toMatch(/legal category.*not by how sure.*The verdicts stay/);
+      } finally {
+        stderr.mockRestore();
+      }
+    });
+
     it('should reject invalid --min-confidence values', async () => {
       const inputFile = join(tmpDir, 'input.txt');
       writeFileSync(inputFile, 'Test.');
@@ -141,7 +164,7 @@ describe('CLI: main()', () => {
       writeFileSync(inputFile, 'Water boils at 100 degrees.');
       const { exitCode, output } = await main(['scan', '--input', inputFile, '--provider', 'mock', '--output-format', 'markdown']);
       expect(exitCode).toBe(0);
-      expect(output).toContain('# Faultline Compliance Report');
+      expect(output).toContain('# Faultline report');
       expect(output).toContain('## EU AI Act Risk Summary');
     });
 
@@ -151,7 +174,7 @@ describe('CLI: main()', () => {
       const { exitCode, output } = await main(['scan', '--input', inputFile, '--provider', 'mock', '--output-format', 'html']);
       expect(exitCode).toBe(0);
       expect(output).toContain('<!DOCTYPE html>');
-      expect(output).toContain('Faultline Compliance Report');
+      expect(output).toContain('Faultline report');
       expect(output).toContain('</html>');
     });
 
@@ -642,7 +665,7 @@ describe('CLI: main()', () => {
       // Then render report
       const { exitCode, output } = await main(['report', '--input', resultFile]);
       expect(exitCode).toBe(0);
-      expect(output).toContain('FAULTLINE COMPLIANCE REPORT');
+      expect(output).toContain('FAULTLINE REPORT');
       expect(output).toContain('Overall Risk:');
       expect(output).toContain('EU Risk Tier:');
       expect(output).toContain('END REPORT');
@@ -657,7 +680,7 @@ describe('CLI: main()', () => {
 
       const { exitCode, output } = await main(['report', '--input', resultFile, '--output-format', 'markdown']);
       expect(exitCode).toBe(0);
-      expect(output).toContain('# Faultline Compliance Report');
+      expect(output).toContain('# Faultline report');
     });
 
     it('should render HTML report with --output-format html', async () => {
@@ -745,7 +768,7 @@ describe('CLI: renderReport()', () => {
 
   it('should include header and footer', () => {
     const output = renderReport(mockScanResult);
-    expect(output).toContain('=== FAULTLINE COMPLIANCE REPORT ===');
+    expect(output).toContain('=== FAULTLINE REPORT ===');
     expect(output).toContain('=== END REPORT ===');
   });
 
@@ -766,7 +789,7 @@ describe('CLI: renderReport()', () => {
     expect(output).toContain('voluntary codes');
   });
 
-  it('should include confidence distribution section', () => {
+  it('gives no confidence counts, also when the data has them', () => {
     const withConfidence: ScanResult = {
       ...mockScanResult,
       complianceReport: {
@@ -775,13 +798,10 @@ describe('CLI: renderReport()', () => {
       },
     };
     const output = renderReport(withConfidence);
-    expect(output).toContain('Confidence Distribution');
-    expect(output).toContain('High (>=0.8):   2');
-    expect(output).toContain('Medium (0.5-0.8): 1');
-    expect(output).toContain('Low (<0.5):     0');
+    expect(output).not.toMatch(/confidence|0\.8/i);
   });
 
-  it('should show per-claim confidence scores when claimMappings exist', () => {
+  it('gives no confidence figure beside a claim', () => {
     const withMappings: ScanResult = {
       ...mockScanResult,
       complianceReport: {
@@ -800,7 +820,7 @@ describe('CLI: renderReport()', () => {
       },
     };
     const output = renderReport(withMappings);
-    expect(output).toContain('confidence: 0.30');
+    expect(output).not.toMatch(/confidence|0\.3/i);
   });
 });
 
@@ -842,7 +862,7 @@ describe('CLI: renderReportAs()', () => {
   describe('markdown format', () => {
     it('should have h1 title', () => {
       const output = renderReportAs(mockData, 'markdown');
-      expect(output).toContain('# Faultline Compliance Report');
+      expect(output).toContain('# Faultline report');
     });
 
     it('should include risk summary table', () => {
@@ -851,19 +871,16 @@ describe('CLI: renderReportAs()', () => {
       expect(output).toContain('| Risk Level | Count |');
     });
 
-    it('should include confidence distribution table', () => {
+    it('gives no confidence counts', () => {
       const output = renderReportAs(mockData, 'markdown');
-      expect(output).toContain('## Confidence Distribution');
-      expect(output).toContain('High');
-      expect(output).toContain('Medium');
-      expect(output).toContain('Low');
+      expect(output).not.toMatch(/confidence/i);
     });
 
-    it('should include claim verifications table with confidence scores', () => {
+    it('lists the claims with their verdicts and no figure', () => {
       const output = renderReportAs(mockData, 'markdown');
       expect(output).toContain('## Claim Verifications');
       expect(output).toContain('c1');
-      expect(output).toContain('0.30');
+      expect(output).not.toContain('0.30');
     });
 
     it('should include triggered articles table', () => {
@@ -906,7 +923,7 @@ describe('CLI: renderReportAs()', () => {
 
     it('should include the title', () => {
       const output = renderReportAs(mockData, 'html');
-      expect(output).toContain('<title>Faultline Compliance Report</title>');
+      expect(output).toContain('<title>Faultline report</title>');
     });
 
     it('should include provider info', () => {
@@ -921,16 +938,16 @@ describe('CLI: renderReportAs()', () => {
       expect(output).toContain('Minimal');
     });
 
-    it('should include confidence distribution', () => {
+    it('gives no confidence counts', () => {
       const output = renderReportAs(mockData, 'html');
-      expect(output).toContain('Confidence Distribution');
+      expect(output).not.toMatch(/confidence/i);
     });
 
     it('should include claim verifications', () => {
       const output = renderReportAs(mockData, 'html');
       expect(output).toContain('Claim Verifications');
       expect(output).toContain('c1');
-      expect(output).toContain('0.30');
+      expect(output).not.toContain('0.30');
     });
 
     it('should include triggered articles', () => {
@@ -992,7 +1009,7 @@ describe('CLI: renderReportAs()', () => {
       const parsed = JSON.parse(renderReportAs(mockData, 'sarif'));
       const driver = parsed.runs[0].tool.driver;
       expect(driver.name).toBe('Faultline');
-      expect(driver.version).toBe('0.1.0');
+      expect(driver.version).toMatch(/^\d+\.\d+\.\d+/);
       expect(driver.informationUri).toContain('github.com');
     });
 

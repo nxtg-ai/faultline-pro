@@ -41,9 +41,9 @@ on:
           - full
           - verify-subsample
       engine:
-        description: 'deployed = the live Fly engine; branch = start the API from the dispatched ref on this runner (ruling 67cd2d8b: verdict-logic changes are measured on a branch before deploy)'
+        description: 'branch = start the API from the dispatched ref on this runner (ruling 67cd2d8b: verdict-logic changes are measured on a branch before deploy). deployed = the live engine: refused, because a run there spends the budget that serves customers'
         required: true
-        default: deployed
+        default: branch
         type: choice
         options:
           - deployed
